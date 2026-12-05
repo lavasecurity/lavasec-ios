@@ -601,10 +601,11 @@ final class ProtectionScopeDisclosureTests: XCTestCase {
     /// DEVICE-DNS FALLBACK MODE REPLACES THE NAMED PRIMARY, so the disclosure must name the
     /// network rather than the provider the user picked.
     ///
-    /// `DNSResolverRuntimePlan.make` computes `usesDeviceDNSFallbackMode` and then sets
-    /// `effectiveTransport = .deviceDNS` with the captured device resolvers as the addresses — the
-    /// selection is out of the path entirely — and `ResolverTierTwo.resolve`, reading that same
-    /// effective transport, answers `.none` so the device rung is not disclosed twice.
+    /// `DNSResolverRuntimePlan.make` admits this mode only for a selected Device T2, then sets
+    /// `effectiveTransport = .deviceDNS` with the captured device resolvers as the addresses.
+    /// The inactive provider is out of the path and the promoted T2 advertises no lower leg.
+    /// `ResolverTierTwo.resolve` likewise rejects a duplicate Device rung for this effective
+    /// transport, so the network is not disclosed twice.
     ///
     /// Passing the SELECTION here would be both failures at once: an inactive provider named, and
     /// the resolver actually receiving every lookup omitted (Codex, PR #641). Hence

@@ -5,6 +5,25 @@ import LavaSecKit
 final class DNSResolverTierHealthSnapshotTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
+    func testLocalAdmissionMetadataRoundTripsAndOlderSnapshotsKeepPeerHealth() throws {
+        let snapshot = DNSResolverTierHealthSnapshot(tier: .tierOne, lastOutcome: .failure,
+            failureCount: 2, lastObservedAt: now.addingTimeInterval(-5), lastFailureReason: "timeout",
+            lastAdmissionReason: .temporarilyUnavailable, lastAdmissionObservedAt: now,
+            recoveryKind: .retryFixedEndpoint, recoveryStatus: .throttled)
+        let data = try JSONEncoder().encode(snapshot)
+        XCTAssertEqual(try JSONDecoder().decode(DNSResolverTierHealthSnapshot.self, from: data), snapshot)
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        old.removeValue(forKey: "lastAdmissionReason")
+        old.removeValue(forKey: "lastAdmissionObservedAt")
+        let restored = try JSONDecoder().decode(DNSResolverTierHealthSnapshot.self,
+            from: JSONSerialization.data(withJSONObject: old))
+        XCTAssertNil(restored.lastAdmissionReason)
+        XCTAssertNil(restored.lastAdmissionObservedAt)
+        XCTAssertEqual(restored.lastFailureReason, "timeout")
+        XCTAssertEqual(restored.failureCount, 2)
+        XCTAssertEqual(restored.recoveryStatus, .throttled)
+    }
+
     private func deferredDevice(tier: DNSResolverTier = .tierTwo) -> DNSResolverTierHealthSnapshot {
         DNSResolverTierHealthSnapshot(
             tier: tier, configurationIdentity: "opaque-selection", resolverKind: .device,

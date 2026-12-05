@@ -17,7 +17,7 @@ import LavaSecKit
 /// mid-resolution" is expressed exactly rather than raced for — the fake executors complete
 /// synchronously, so a bump between rungs is a bump between rungs.
 final class ResolverAdmissionEpochTests: XCTestCase {
-    private static let query = Data([0x12, 0x34, 0x01, 0x00, 0x00, 0x01])
+    private static let query = DNSResolverSmokeProbe.query()
 
     // MARK: - The ladder
 
@@ -479,8 +479,17 @@ final class ResolverAdmissionEpochTests: XCTestCase {
 /// `ResolverOrchestratorTests`' recorder, which is file-private there: sharing it would mean
 /// making a fixture internal to the whole test target so two files could differ on one hook.
 private final class ExecutorRecorder: @unchecked Sendable {
-    static let plainResponse = Data([0xAA])
-    static let deviceResponse = Data([0xBB])
+    static let plainResponse: Data = {
+        var response = DNSResolverSmokeProbe.query()
+        response[2] = 0x81
+        response[3] = 0x80
+        return response
+    }()
+    static let deviceResponse: Data = {
+        var response = plainResponse
+        response[3] = 0x83
+        return response
+    }()
 
     private let lock = NSLock()
     private var queuedDoHResults: [DNSTransportResponse] = []

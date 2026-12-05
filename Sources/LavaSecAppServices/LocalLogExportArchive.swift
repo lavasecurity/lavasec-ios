@@ -166,7 +166,16 @@ public struct LocalLogExportArchive: Equatable, Sendable {
         calendar: Calendar
     ) -> [StoredZIPArchive.Entry] {
         let generatedAtString = isoString(from: generatedAt)
+        var fallbackHistory = diagnostics.dnsFallbackHistory
+        fallbackHistory.prune(now: generatedAt)
+        let fallbackEncoder = JSONEncoder()
+        fallbackEncoder.outputFormatting = [.sortedKeys]
+        fallbackEncoder.dateEncodingStrategy = .iso8601
         var files: [(String, Data)] = [
+            (
+                "dns-fallback-history-\(timestamp.filename).json",
+                (try? fallbackEncoder.encode(fallbackHistory)) ?? Data("{}".utf8)
+            ),
             (
                 "filtering-counts-\(timestamp.filename).csv",
                 filteringCountsCSV(diagnostics: diagnostics, generatedAt: generatedAt, calendar: calendar)

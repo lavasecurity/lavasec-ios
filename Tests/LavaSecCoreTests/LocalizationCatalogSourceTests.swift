@@ -2,6 +2,41 @@ import XCTest
 import LavaSecKit
 
 final class LocalizationCatalogSourceTests: XCTestCase {
+    func testDNSFallbackExplanationCoversEveryAppLocale() throws {
+        let catalog = try Self.catalog(.localizableStringsCatalog)
+        let strings = try XCTUnwrap(catalog["strings"] as? [String: [String: Any]])
+        let sourceText = "Uses your enabled DNS choices when VPN DNS cannot answer. Known Wi-Fi sign-in pages can use Device DNS when enabled. Full-tunnel VPNs keep DNS inside the VPN."
+        let localizations = try XCTUnwrap(strings[sourceText]?["localizations"] as? [String: Any])
+        let locales = try Self.expectedAppLocales()
+        XCTAssertEqual(Set(localizations.keys), locales)
+        for locale in locales {
+            let translation = try XCTUnwrap(localizations[locale] as? [String: Any])
+            let unit = try XCTUnwrap(translation["stringUnit"] as? [String: Any])
+            let value = try XCTUnwrap(unit["value"] as? String)
+            XCTAssertFalse(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, locale)
+            if locale != "en" { XCTAssertNotEqual(value, sourceText, locale) }
+        }
+    }
+
+    func testDNSFallbackAdmissionLabelsCoverEveryAppLocale() throws {
+        let catalog = try Self.catalog(.localizableStringsCatalog)
+        let strings = try XCTUnwrap(catalog["strings"] as? [String: [String: Any]])
+        let locales = try Self.expectedAppLocales()
+        for key in ["Latest attempt", "Temporarily unavailable", "DNS capture unavailable",
+                    "No usable DNS endpoint", "Waiting to retry", "Not permitted in this VPN mode",
+                    "DNS capacity unavailable", "DNS request expired", "Connection changed", "Not started"] {
+            let localizations = try XCTUnwrap(strings[key]?["localizations"] as? [String: Any], key)
+            XCTAssertEqual(Set(localizations.keys), locales, key)
+            for locale in locales {
+                let translation = try XCTUnwrap(localizations[locale] as? [String: Any])
+                let unit = try XCTUnwrap(translation["stringUnit"] as? [String: Any])
+                let value = try XCTUnwrap(unit["value"] as? String)
+                XCTAssertFalse(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "\(key)/\(locale)")
+                if locale != "en" { XCTAssertNotEqual(value, key, "\(key)/\(locale)") }
+            }
+        }
+    }
+
     func testChainedSetupAndRunningRotationCopyCoversEveryAppLocale() throws {
         let catalog = try Self.catalog(.localizableStringsCatalog)
         let strings = try XCTUnwrap(catalog["strings"] as? [String: [String: Any]])

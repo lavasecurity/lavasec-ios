@@ -328,9 +328,10 @@ extension PacketTunnelProvider {
                 self.handleDNSRequest(
                     pending.request,
                     protocolNumber: pending.protocolNumber,
-                    allowsTransientBootstrapDeferral: true,
+                    allowsTransientBootstrapDeferral: !pending.hasReplayedPath,
                     expectedLifecycleGeneration: expectedLifecycleGeneration,
-                    isReplayOfARecordedDecision: pending.isReplayOfARecordedDecision
+                    isReplayOfARecordedDecision: pending.isReplayOfARecordedDecision,
+                    pathReplayDeadline: pending.hasReplayedPath ? pending.deadline : nil
                 )
             }
         }

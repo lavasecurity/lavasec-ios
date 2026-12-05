@@ -393,6 +393,103 @@ extension PacketTunnelProvider {
         applyResolverHealthEvent(.organicUpstreamCompleted(completion))
     }
 
+    /// Retains numeric tier decisions independently of the verbose debug ring. The observation
+    /// starts at intake, so a clear request fences even a queued lookup's late completion.
+    func recordDNSFallbackDecisions(
+        _ result: DNSResolutionResult, query: Data, plan: DNSResolverRuntimePlan,
+        context: DNSFallbackQueryContext, admittedAtEpoch: UInt64, pathEpoch: Int,
+        startedAt: Date, lifetime: DNSResolutionLifetime?
+    ) {
+        guard let question = try? DNSMessage.parseQuestion(from: query) else { return }
+        let isPortal = DNSPortalTierFallback.registeredHosts.contains(question.normalizedDomain)
+        let hasNonRoutineDecision = isPortal || result.tierEvidence.count > 1
+            || result.attempts.contains { $0.outcome != .success }
+        guard hasNonRoutineDecision else { return }
+        dnsStateQueue.async { [weak self] in
+            guard let self, self.currentResolverAdmissionEpoch() == admittedAtEpoch,
+                  self.dnsFallbackPathEpoch == pathEpoch,
+                  lifetime?.runtimeIsCurrent ?? true else { return }
+            self.applyDiagnosticsControlIfNeeded()
+            let forceFirstReceipt = self.diagnostics.dnsFallbackHistory.incidents.isEmpty
+            let now = Date()
+            let hasEarlierNegative = result.tierEvidence.contains { $0.responseKind == .negative }
+            var changed = false
+            for evidence in result.tierEvidence {
+                let reason: DNSFallbackIncident.Reason
+                let resultClass: DNSFallbackIncident.ResultClass
+                let selected = evidence.tier == result.selectedResponseTier
+                    && (lifetime?.isAdmitted ?? true)
+                switch evidence.responseKind {
+                case .positive:
+                    reason = selected && isPortal && hasEarlierNegative && evidence.resolverKind == .device
+                        ? .portalRescue : .served
+                    resultClass = .positiveAnswer
+                case .negative:
+                    reason = .negativeAnswer; resultClass = .negativeAnswer
+                case .prohibited:
+                    reason = .policyFailure; resultClass = .dnsError
+                case .ambiguousFailure, .transientFailure, .malformed, .mismatched, .truncated:
+                    reason = .transportFailure; resultClass = .dnsError
+                case nil:
+                    resultClass = evidence.failureReason == .replyAfterDeadline ? .cancelled
+                        : (evidence.attemptCount > 0 ? .transportFailure : .skipped)
+                    switch evidence.localRefusalReason ?? evidence.failureReason {
+                    case .refusedByEgressPolicy: reason = .egressForbidden
+                    case .expiredBeforeSend, .tierBudgetExpiredBeforeSend, .replyAfterDeadline,
+                         .refusedAfterLatchReplaced, .refusedAfterLifecycleEnded:
+                        reason = .deadlineExpired
+                    case .deviceDNSUnavailable, .invalidAddress, .unsupported, .backedOff:
+                        reason = .noUsableEndpoint
+                    case .socketUnavailable, .tunnelInterfaceUnavailable, .physicalInterfaceUnavailable,
+                         .sendFailed, .resolverPortUnavailable, .resolverCapacityUnavailable:
+                        reason = .localUnavailable
+                    default: reason = evidence.attemptCount > 0 ? .transportFailure : .noUsableEndpoint
+                    }
+                }
+                let capture: DNSFallbackIncident.CaptureProvenance = evidence.resolverKind != .device
+                    ? .notDevice : (context.hasCurrentDeviceDNSCapture ? .current
+                        : (self.deviceDNSResolverAddresses.isEmpty ? .missing : .stale))
+                changed = self.diagnostics.recordDNSFallback(DNSFallbackIncident(
+                    timestamp: startedAt, tier: evidence.tier, transport: evidence.transport,
+                    egress: evidence.egress, reason: reason, resultClass: resultClass,
+                    queryType: question.rawRecordType, rcode: evidence.responseCode.map(Int.init),
+                    terminalAddressPresent: evidence.terminalAddressPresent,
+                    attempted: evidence.executionAttempted,
+                    packetSent: evidence.attemptCount > 0,
+                    elapsedMilliseconds: Int(max(0, now.timeIntervalSince(startedAt)) * 1_000),
+                    remainingBudgetMilliseconds: lifetime.map { Int($0.deadline.remainingSeconds() * 1_000) },
+                    captureCurrent: context.hasCurrentDeviceDNSCapture,
+                    captureProvenance: capture, selected: selected), now: now) || changed
+            }
+            // A portal-specific skip has no wire attempt and therefore no raw leg. Preserve
+            // its reason without inventing endpoint failure or a nonexistent fallback choice.
+            if isPortal, question.rawRecordType == 1 || question.rawRecordType == 28,
+               let negative = result.response,
+               DNSFallbackResponse.classify(negative, matching: query).kind == .negative,
+               !result.tierEvidence.contains(where: { $0.resolverKind == .device }) {
+                let decision = DNSPortalTierFallback.decision(query: query, response: negative, context: context)
+                let reason: DNSFallbackIncident.Reason
+                switch decision.reason {
+                case .disabled, .deviceDNSNotEnabled: reason = .disabled
+                case .requiresSatisfiedWiFi, .physicalEgressNotPermitted: reason = .egressForbidden
+                case .deviceDNSCaptureUnavailable: reason = .noUsableEndpoint
+                case .filteringOrOwnershipDenied, .aliasOutsideRegistry: reason = .policyFailure
+                case .eligible, .outsideRegistry, .notAddressNegative: reason = .unknown
+                }
+                changed = self.diagnostics.recordDNSFallback(DNSFallbackIncident(
+                    timestamp: startedAt, tier: plan.transport == .deviceDNS ? plan.effectivePrimaryTier : .tierTwo,
+                    transport: .deviceDNS, egress: .physical, reason: reason, resultClass: .skipped,
+                    queryType: question.rawRecordType, captureCurrent: context.hasCurrentDeviceDNSCapture,
+                    captureProvenance: context.hasCurrentDeviceDNSCapture ? .current
+                        : (self.deviceDNSResolverAddresses.isEmpty ? .missing : .stale)), now: now) || changed
+            }
+            if changed {
+                self.markDiagnosticsUpdated()
+                self.persistDiagnosticsIfNeeded(force: forceFirstReceipt)
+            }
+        }
+    }
+
     // MARK: - Canonical tier evidence and repair dispatch
 
     func currentResolverTierPathEpoch() -> Int {
@@ -494,17 +591,19 @@ extension PacketTunnelProvider {
         for evidence in observations {
             guard resolverTierEvidenceIsCurrent(evidence) else { continue }
             let observationSequence = nextResolverTierObservationSequence()
-            let action = resolverTierHealth.apply(evidence, at: now, observationSequence: observationSequence)
+            let routeRepair = evidence.lostDestinationRoutes && deviceDNSTierRecaptureIsEligible(evidence)
+            let action = resolverTierHealth.apply(evidence, at: now, observationSequence: observationSequence,
+                permitsRetainedRouteRepair: routeRepair)
             let delayedDeviceReply = evidence.resolverKind == .device
                 && (evidence.outcome == .served || evidence.outcome == .answered)
                 && (resolverTierHealth.deviceDNSConfirmationNeeded(for: evidence.tier)
                     || resolverTierHealth.deviceDNSRecaptureIsConfirmed(for: evidence.tier))
-            if evidence.outcome != .notAttempted && !delayedDeviceReply {
+            if (evidence.outcome != .notAttempted || routeRepair) && !delayedDeviceReply {
                 latestResolverTierEvidence[evidence.tier] = evidence
             }
             switch action {
             case .none:
-                if evidence.outcome == .failure, evidence.resolverKind == .device {
+                if evidence.isDeviceRepairCandidate, evidence.resolverKind == .device {
                     if resolverTierHealth.deviceDNSConfirmationNeeded(for: evidence.tier) {
                         scheduleDeviceDNSTierConfirmation(evidence: evidence, now: now)
                     }
@@ -532,7 +631,7 @@ extension PacketTunnelProvider {
         // Resolver-declared errors remain separate rejection evidence, never stale-address proof.
         // Other tiers' replies cannot clear it; the retry callback consults the stored Device evidence.
         if !latestResolverTierEvidence.values.contains(where: {
-            $0.resolverKind == .device && $0.outcome == .failure
+            $0.resolverKind == .device && $0.isDeviceRepairCandidate
         }) {
             resolverTierRecoveryRetry?.cancel()
             resolverTierRecoveryRetry = nil
@@ -549,7 +648,7 @@ extension PacketTunnelProvider {
         }
         // No-wire refusals remain useful counters but cannot authorize repair. Actual evidence
         // must have the epoch stamped at launch/send, never read back at completion (INV-DNS-4).
-        return evidence.outcome == .notAttempted || evidence.pathEpoch == resolverBackoffPathEpoch
+        return (evidence.outcome == .notAttempted && !evidence.lostDestinationRoutes) || evidence.pathEpoch == resolverBackoffPathEpoch
     }
 
     func projectResolverTierHealth() {
@@ -670,20 +769,24 @@ extension PacketTunnelProvider {
             pauseUntil: pause, isChained: chained, sessionGeneration: stats?.sessionGeneration,
             forwardedBytes: stats?.forwardedNonDNSByteCount, transportGeneration: stats?.transportGeneration,
             setupReady: tunnelStartupDidComplete && stats?.setupReady == true,
-            providerLifecycleID: latchedChainedLifecycleEvidenceID,
+            providerLifecycleID: protectionStatusLifecycleID,
             verificationEpoch: runtime?.verificationEpoch, forwardingBaseline: runtime?.forwardingBaseline ?? 0,
-            runtimeCondition: runtime?.runtimeCondition ?? (chained ? .recovering : .normal))
+            runtimeCondition: runtime?.runtimeCondition ?? (chained ? .recovering : .normal),
+            chainedFailure: latchedDataPathRefusal == .chainedSurrendered
+                && latchedDataPathRefusalGeneration == tunnelLifecycleGeneration,
+            startupPhase: tunnelStartupDidComplete ? nil : protectionStartupPhase)
     }
 
     /// Five-second renewal is independent of app IPC; existing driver ticks accelerate semantic changes.
     func startProtectionStatusHeartbeat() {
-        guard tunnelLifecycleIsActive, latchedChainedLifecycleEvidenceID != nil else { return }
+        guard tunnelLifecycleIsActive else { return }
         protectionStatusHeartbeat.assumeIsolated { timer in
             timer.start(interval: ProtectionStatusPublication.heartbeatSeconds, leeway: .milliseconds(500)) { [weak self] in
                 guard let self else { return }
                 // Intent-owned pause commands can arrive without IPC. Refresh the provider's
                 // pause cache through its existing owner before describing the operational state.
                 self.refreshProtectionPauseStateOnly(reason: "status-heartbeat")
+                self.sampleInternetPathHealthIfDue()
             }
         }
     }
@@ -714,6 +817,9 @@ extension PacketTunnelProvider {
                     try JSONEncoder().encode(next).write(to: url, options: SharedStateFileProtection.atomicControlPlaneWritingOptions)
                 } catch { /* The existing file's absolute lease still expires; IPC retains current truth. */ }
             }
+        }
+        if previous?.status != next.status {
+            appendNetworkActivity(event: .protectionStatusChanged(next.status), now: clock.date)
         }
         // Persist before nudging: a foreground reader sees the same semantic publication as IPC.
         if changed { connectivitySignalNotifier.postNotification(named: TunnelHealthSignal.darwinNotificationName) }

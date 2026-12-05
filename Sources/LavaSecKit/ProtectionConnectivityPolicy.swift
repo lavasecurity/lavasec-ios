@@ -136,11 +136,19 @@ public enum ProtectionConnectivityPolicy {
         // pause-resume policy refresh hours after a handoff — and never gated escalation:
         // `hasCurrentRestartWorthyFailure` runs above it either way.)
         // pinned: ProtectionConnectivityPolicyTests.testFreshNetworkRuntimeResetStaysHealthyBeforeEvidenceArrives
-        if hasUncoveredFailedSmokeProbe(health) {
+        if hasUncoveredFailedSmokeProbe(health) || (health.lastFailureReason == "http-status-failure"
+            && health.consecutiveUpstreamFailureCount > 0) {
             return ProtectionConnectivityAssessment(severity: .recovering, primaryAction: .turnOff)
         }
 
         return healthyAssessment
+    }
+
+    /// Recent unresolved client or probe failures on this path justify investigating a retained capture.
+    public static func hasSustainedUncoveredDNSFailure(_ health: TunnelHealthSnapshot) -> Bool {
+        guard health.consecutiveUpstreamFailureCount >= reconnectFailureThreshold,
+              let failure = health.lastUpstreamFailureAt else { return false }
+        return health.lastUpstreamSuccessAt.map { $0 < failure } ?? true
     }
 
     private static var healthyAssessment: ProtectionConnectivityAssessment {
@@ -179,11 +187,13 @@ public enum ProtectionConnectivityPolicy {
             return false
         }
 
-        if hasRecentFailedSmokeProbeWithoutFallback(health) {
+        // A remote HTTP status calls for server backoff. Evaluate the probe's own
+        // failure independently because ordinary queries can update lastFailureReason.
+        if smokeProbeFailureReason(health) != "http-status-failure", hasRecentFailedSmokeProbeWithoutFallback(health) {
             return true
         }
 
-        guard let reason = health.lastFailureReason,
+        guard let reason = health.lastFailureReason, reason != "http-status-failure",
               restartFailureReasons.contains(reason)
         else {
             return false
@@ -230,6 +240,10 @@ public enum ProtectionConnectivityPolicy {
         }
 
         return true
+    }
+
+    private static func smokeProbeFailureReason(_ health: TunnelHealthSnapshot) -> String? {
+        health.lastDNSSmokeProbeFailureReason ?? health.lastFailureReason
     }
 
     private static func hasRecentFailedSmokeProbeWithoutFallback(_ health: TunnelHealthSnapshot) -> Bool {
@@ -301,7 +315,7 @@ public enum ProtectionConnectivityPolicy {
             return false
         }
 
-        if let reason = health.lastFailureReason,
+        if let reason = smokeProbeFailureReason(health),
            !restartFailureReasons.contains(reason) {
             return false
         }
@@ -455,7 +469,7 @@ public enum ProtectionConnectivityPolicy {
         // so it is already declined above; this stays as explicit intent.) A nil reason — the
         // fallback-carried success that stamped the timestamp cleared it — is admitted, since the
         // rejection gate above already excludes a rejecting resolver.
-        if let reason = health.lastFailureReason {
+        if let reason = smokeProbeFailureReason(health) {
             guard encryptedFallbackCoverableReasons.contains(reason) else {
                 return false
             }

@@ -103,6 +103,8 @@ public enum NetworkActivityEvent: Codable, Equatable, Sendable {
     case networkChanged(from: TunnelNetworkKind?, to: TunnelNetworkKind, isSatisfied: Bool)
     /// Protection reached the connected state.
     case protectionConnected
+    /// Provider-owned semantic change, independent of whether the app is foreground.
+    case protectionStatusChanged(ProtectionStatus)
     /// A user initiated a protection-related action.
     case userAction(NetworkActivityUserAction)
     /// A DNS smoke probe succeeded through the recorded resolver and transport.
@@ -130,6 +132,8 @@ public enum NetworkActivityEvent: Codable, Equatable, Sendable {
             return "Network changed: \(newKind.displayName) path \(isSatisfied ? "available" : "lost")"
         case .protectionConnected:
             return "Connected"
+        case .protectionStatusChanged(let status):
+            return "Protection: \(status.diagnosticLabel)"
         case .userAction(let action):
             return action.displayLine
         case .dnsSmokeProbeSucceeded(let resolver, let transport, let dohHTTPVersion):

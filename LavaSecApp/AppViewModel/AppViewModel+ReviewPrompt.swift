@@ -116,7 +116,7 @@ extension AppViewModel {
             event: event,
             lavaState: LavaStateSnapshot(
                 protectionStatus: protectionTitle,
-                connectivityStatus: protectionConnectivityAssessment.severity.diagnosticLabel,
+                connectivityStatus: protectionStatus.diagnosticLabel,
                 networkKind: tunnelHealth.networkKind,
                 networkPathIsSatisfied: tunnelHealth.networkPathIsSatisfied,
                 resolverDisplayName: configuration.resolverPreset.displayName,

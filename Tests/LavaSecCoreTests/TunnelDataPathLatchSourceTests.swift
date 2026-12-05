@@ -355,8 +355,10 @@ final class TunnelDataPathLatchSourceTests: XCTestCase {
             )
         }
         XCTAssertEqual(
-            sourceOccurrenceCount(of: "currentResolverAdmissionEpoch()", in: provider), 10,
-            "Forwarding and bootstrap lifetime checks compare the original epoch; they never recapture it.")
+            sourceOccurrenceCount(of: "currentResolverAdmissionEpoch()", in: provider), 11,
+            "Forwarding, bootstrap, and fallback receipts compare the original epoch; they never recapture it.")
+        XCTAssertTrue(provider.contains("self.currentResolverAdmissionEpoch() == admittedAtEpoch"),
+                      "Fallback receipts recheck their original admitting lifecycle before recording evidence.")
         XCTAssertFalse(
             try sourceBlock(
                 in: provider,
@@ -1378,7 +1380,7 @@ final class TunnelDataPathLatchSourceTests: XCTestCase {
             sourceContainsInOrder(
                 [
                     "if resolution.mode.isChainedUpstream {",
-                    "let lifecycleID = UUID().uuidString",
+                    "let lifecycleID = dnsStateQueue.sync { protectionStatusLifecycleID }",
                     "markChainedSessionStarted(",
                     "buildIdentity: buildIdentity",
                     "lifecycleID: lifecycleID",
@@ -1710,7 +1712,7 @@ final class TunnelDataPathLatchSourceTests: XCTestCase {
         )
     }
 
-    /// The rung's plan is narrowed to the ADMITTED addresses, and absent when there are none.
+    /// The rung's plan is narrowed to admitted addresses while independently usable T2 remains reachable.
     ///
     /// `resolvePlainDNS` returns on the first address that yields any packet, SERVFAIL included.
     /// A fallback preset that partially overlaps the conf's own `DNS =` would therefore re-ask the
@@ -1729,19 +1731,23 @@ final class TunnelDataPathLatchSourceTests: XCTestCase {
         XCTAssertTrue(
             plan.contains("restrictingPlainAddresses(to: admitted)"),
             "the rung must ask only what the panel calls admitted")
-        XCTAssertTrue(
+        XCTAssertFalse(
             plan.contains("if resolvesOverPlainDNS, admitted.isEmpty { return nil }"),
-            "nothing admitted means no second opinion exists — so no rung")
+            "empty T1 must reach the runtime plan's narrowing rule, which preserves an independently usable T2")
         // AND THE GATE IS PLAIN-ONLY. An encrypted selection has no IPv4 literal to admit, so
         // running the emptiness check over it would delete the rung for every DoH/DoT/DoQ user —
         // which is the capability the plan's S4 exists to make reachable.
-        // `admittedPlan`, not `plan`: since PR #603 the DEVICE FALLBACK leg is gated for every
-        // selection, encrypted included, and only the PLAIN-address narrowing below is
-        // transport-conditional. Returning the raw `plan` here would hand an encrypted selection
-        // its unadmitted device capture, which is the leak PR #603 closed.
+        // Every transport keeps the ordinary admitted Device leg under its existing recovery
+        // owner. Capture freshness separately gates the new portal negative-view exception.
         XCTAssertTrue(
-            plan.contains("guard resolvesOverPlainDNS else { return admittedPlan }"),
-            "an encrypted plan keeps its plain addresses, but not an ungated device leg")
+            plan.containsInOrder([
+                "restrictingDeviceDNSFallbackAddresses(to: admittedDeviceFallback)",
+                "guard resolvesOverPlainDNS else { return admittedPlan }",
+                "return admittedPlan.restrictingPlainAddresses(to: admitted)"
+            ]),
+            "all transports gate Device addresses; the plain overlay retains any independently usable T2")
+        XCTAssertFalse(plan.contains("excludingDeviceDNSAddresses()"),
+                       "a masked read must not erase ordinary selected Device service after a path callback")
         // ONE DERIVATION, shared with the publisher. A second copy of "which addresses count" is
         // the drift that put a routing verdict in the provider once already (Kilo, PR #575).
         XCTAssertTrue(plan.contains("admittedTierOneAddressesOnQueue(upstream:"))
@@ -1908,9 +1914,8 @@ final class TunnelDataPathLatchSourceTests: XCTestCase {
             "the transport decides whether the address gate applies at all, and DEVICE DNS is "
                 + "address-routed too since PR #592 — `make` puts the live capture straight into "
                 + "`plainAddresses`, so both gate questions are askable of it")
-        // The early return now hands back `admittedPlan`, not the raw `plan`: PR #603 gates the
-        // DEVICE FALLBACK leg for EVERY selection, and an encrypted selection has one too. Only
-        // the plain-address narrowing below is transport-conditional.
+        // The early return hands back the address-admission overlay, not the raw plan.
+        // Only primary plain-address narrowing below is transport-conditional.
         let guardRange = try XCTUnwrap(
             plan.range(of: "guard resolvesOverPlainDNS else { return admittedPlan }"))
         let narrowRange = try XCTUnwrap(plan.range(of: "restrictingPlainAddresses(to: admitted)"))
@@ -1924,6 +1929,8 @@ final class TunnelDataPathLatchSourceTests: XCTestCase {
         XCTAssertLessThan(
             deviceGate.lowerBound, guardRange.lowerBound,
             "an encrypted selection returns early, so its device leg must be gated above that")
+        XCTAssertFalse(plan.contains("excludingDeviceDNSAddresses()"),
+                       "capture freshness controls portal negatives without removing an ordinary admitted Device leg")
     }
 
     /// The T1 resolver is latched from the user's ONE selection, never from a second setting.

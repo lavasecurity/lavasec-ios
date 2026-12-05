@@ -159,67 +159,6 @@ extension PacketTunnelProvider {
         refreshDeviceDNSResolverAddresses(reason: "startTunnel")
         resetHealth()
         resetResolverRuntimeForTunnelLifecycle(reason: "startTunnel")
-        // AFTER the latch (loadInitialSharedState), BEFORE the monitor and the settings:
-        // a construction failure downgrades the latch, and the settings below must read
-        // the downgraded value or the tunnel claims routes it has no session to serve.
-        let chainedDriver = buildChainedRuntimeIfLatched(lifecycleGeneration: lifecycleGeneration)
-        let startupDecision = ChainedStartupContract.decide(
-            chainedUpstreamEnabled: currentAppConfiguration().chainedUpstreamEnabled,
-            latchedMode: currentTunnelDataPathMode(),
-            refusal: currentLatchedDataPathRefusal(),
-            includeAllNetworks: protocolConfiguration.includeAllNetworks)
-        let startupRefusal: TunnelDataPathLatch.Refusal?
-        switch startupDecision {
-        case .start: startupRefusal = nil
-        case .startDegraded(let refusal), .rejectStrictProfile(let refusal): startupRefusal = refusal
-        }
-        if let refusal = startupRefusal {
-            // Record the refusal for disclosure. Ordinary profiles keep the latched DNS-only
-            // path; strict profiles are rejected below because they require full forwarding.
-            // Refusing an ordinary start previously left the device unfiltered
-            // (plans/2026-09-18-fail-closed-protection-startup-failures-plan.md); the marker is
-            // now a disclosure channel, never a gate. A successful chained start clears it below.
-            let reason = refusal.logValue
-            if let markerURL = startupFailureMarkerURL {
-                do {
-                    let recorded = try ChainedStartupFailureMarker.record(
-                        reason: reason,
-                        generation: self.chainedStartupFailureMarkerGeneration,
-                        storageURL: markerURL,
-                        lockURL: LavaSecAppGroup.chainedStartupFailureMarkerLockURL)
-                    if !recorded {
-                        LavaSecDeviceDebugLog.append(
-                            component: "tunnel", event: "startTunnel-chaining-marker-stale",
-                            details: ["refusal": reason])
-                    }
-                } catch {
-                    LavaSecDeviceDebugLog.append(
-                        component: "tunnel", event: "startTunnel-chaining-marker-write-failed",
-                        details: ["refusal": reason, "error": Self.errorSummary(error)])
-                }
-            }
-            LavaSecDeviceDebugLog.append(
-                component: "tunnel", event: "startTunnel-chaining-degraded",
-                details: ["refusal": reason])
-            #if DEBUG || LAVA_QA_TOOLS
-            startSpan.end(details: ["status": "chaining-degraded", "refusal": reason])
-            #endif
-        }
-        if case .rejectStrictProfile = startupDecision {
-            let error = NSError(domain: "com.lavasec.tunnel.strict-startup", code: 1,
-                userInfo: [NSLocalizedDescriptionKey:
-                    "Full-tunnel protection could not start. Retry Guard or turn it off to restore connectivity."])
-            LavaSecDeviceDebugLog.append(component: "tunnel", event: "startTunnel-strict-profile-refused")
-            cleanUpTunnelRuntimeAfterFailedStart(reason: "strict-profile-refused") { completion(error) }
-            return
-        }
-        // Populate the chained health flag + counters IMMEDIATELY at start, not only on the
-        // first 60 s focus tick. The tick timer has no leading-edge fire, so without this the
-        // Nerd Stats surface would show the DNS-only branch (idle physical counters) for the
-        // first ~60 s of every chained session — the exact confusion Slice 3 removes. Enqueued
-        // on dnsStateQueue AFTER `resetHealth()` above (also async there), so it wins the flag
-        // over the reset; the latch and `chainedRuntime` are both settled by this point.
-        dnsStateQueue.async { [weak self] in self?.mirrorChainedHealthCountersIfChanged() }
         // Discover early so a physical NAT64 observation can enter the initial routes.
         // INV-QUEUE-1: capture the settings and policy baseline atomically; callbacks
         // retain later changes until the startup installation is settled below. Initialize
@@ -247,6 +186,67 @@ extension PacketTunnelProvider {
                 }
                 return
             }
+            // AFTER physical discovery, BEFORE the settings and packet loop:
+            // a construction failure downgrades the latch, and the settings below must read
+            // the downgraded value or the tunnel claims routes it has no session to serve.
+            let chainedDriver = self.buildChainedRuntimeIfLatched(lifecycleGeneration: lifecycleGeneration)
+            let startupDecision = ChainedStartupContract.decide(
+                chainedUpstreamEnabled: self.currentAppConfiguration().chainedUpstreamEnabled,
+                latchedMode: self.currentTunnelDataPathMode(),
+                refusal: self.currentLatchedDataPathRefusal(),
+                includeAllNetworks: self.protocolConfiguration.includeAllNetworks)
+            let startupRefusal: TunnelDataPathLatch.Refusal?
+            switch startupDecision {
+            case .start: startupRefusal = nil
+            case .startDegraded(let refusal), .rejectStrictProfile(let refusal): startupRefusal = refusal
+            }
+            if let refusal = startupRefusal {
+                // Record the refusal for disclosure. Ordinary profiles keep the latched DNS-only
+                // path; strict profiles are rejected below because they require full forwarding.
+                // Refusing an ordinary start previously left the device unfiltered
+                // (plans/2026-09-18-fail-closed-protection-startup-failures-plan.md); the marker is
+                // now a disclosure channel, never a gate. A successful chained start clears it below.
+                let reason = refusal.logValue
+                if let markerURL = startupFailureMarkerURL {
+                    do {
+                        let recorded = try ChainedStartupFailureMarker.record(
+                            reason: reason,
+                            generation: self.chainedStartupFailureMarkerGeneration,
+                            storageURL: markerURL,
+                            lockURL: LavaSecAppGroup.chainedStartupFailureMarkerLockURL)
+                        if !recorded {
+                            LavaSecDeviceDebugLog.append(
+                                component: "tunnel", event: "startTunnel-chaining-marker-stale",
+                                details: ["refusal": reason])
+                        }
+                    } catch {
+                        LavaSecDeviceDebugLog.append(
+                            component: "tunnel", event: "startTunnel-chaining-marker-write-failed",
+                            details: ["refusal": reason, "error": Self.errorSummary(error)])
+                    }
+                }
+                LavaSecDeviceDebugLog.append(
+                    component: "tunnel", event: "startTunnel-chaining-degraded",
+                    details: ["refusal": reason])
+                #if DEBUG || LAVA_QA_TOOLS
+                startSpan.end(details: ["status": "chaining-degraded", "refusal": reason])
+                #endif
+            }
+            if case .rejectStrictProfile = startupDecision {
+                let error = NSError(domain: "com.lavasec.tunnel.strict-startup", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "Full-tunnel protection could not start. Retry Guard or turn it off to restore connectivity."])
+                LavaSecDeviceDebugLog.append(component: "tunnel", event: "startTunnel-strict-profile-refused")
+                self.cleanUpTunnelRuntimeAfterFailedStart(reason: "strict-profile-refused") { completion(error) }
+                return
+            }
+            // Populate the chained health flag + counters IMMEDIATELY at start, not only on the
+            // first 60 s focus tick. The tick timer has no leading-edge fire, so without this the
+            // Nerd Stats surface would show the DNS-only branch (idle physical counters) for the
+            // first ~60 s of every chained session — the exact confusion Slice 3 removes. Enqueued
+            // on dnsStateQueue AFTER `resetHealth()` above (also async there), so it wins the flag
+            // over the reset; the latch and `chainedRuntime` are both settled by this point.
+            self.dnsStateQueue.async { [weak self] in self?.mirrorChainedHealthCountersIfChanged() }
             let makeInitialSettings: () -> TunnelNetworkSettingsBundle? = {
                 guard self.tunnelLifecycleIsActive, self.isCurrentTunnelLifecycle(lifecycleGeneration) else { return nil }
                 // The classifier and routes must claim the same patch destinations, including
@@ -412,6 +412,9 @@ extension PacketTunnelProvider {
                         return
                     }
                     self.tunnelStartupDidComplete = true
+                    self.protectionStartupPhase = nil
+                    self.dnsPatchStartupRecovery = nil
+                    if let url = LavaSecAppGroup.dnsPatchStartupRecoveryURL { try? FileManager.default.removeItem(at: url) }
                     self.publishProtectionStatus()
                     // The gap a committed self-reconnect opened closes HERE — every known
                     // startup route installed, packets flowing — never at startTunnel entry.
@@ -424,6 +427,7 @@ extension PacketTunnelProvider {
                     startSpan.end(details: ["status": "ready"])
                     #endif
                     completion(nil)
+                    self.resumeChainedRecoveryAfterPreparation()
                     // An immediate first-unlock poll can finish before this callback returns.
                     // Report startup success before admitting any recovery cancellation.
                     // pinned: ChainedBootRecoverySourceTests.testSuccessfulStartupArmsUnlockRecoveryAndTeardownCancelsIt
@@ -677,11 +681,18 @@ extension PacketTunnelProvider {
             // pinned: DNSPatchRouteDiscoverySourceTests.testFreshLifecycleDiscardsThePriorStartupPolicy
             self.dnsPatchStartupInstallPolicy?.cancel()
             self.dnsPatchStartupInstallPolicy = nil
+            self.dnsPatchStartupRetryWork?.cancel()
+            self.dnsPatchStartupRetryWork = nil
+            self.dnsPatchStartupRecovery = nil
+            self.dnsPatchStartupAttempt = 0
+            self.protectionStartupPhase = .starting
             self.cancelDNSPatchStartupInstallCompletion()
             self.tunnelLifecycleGeneration += 1
             self.tunnelLifecycleIsActive = true
             self.tunnelStartupDidComplete = false
+            self.protectionStatusLifecycleID = UUID().uuidString
             self.protectionStatusHeartbeat.assumeIsolated { $0.stop() }
+            self.stopInternetPathHealth()
             self.protectionStatusPublisher = .init()
             self.protectionStatusPublication = nil
             self.protectionStatusLastWriteAttempt = nil
@@ -707,9 +718,12 @@ extension PacketTunnelProvider {
             self.tunnelLifecycleGeneration += 1
             self.tunnelLifecycleIsActive = false
             self.protectionStatusHeartbeat.assumeIsolated { $0.stop() }
+            self.stopInternetPathHealth()
             self.publishProtectionStatus()
             self.resetResolverTierEvidence()
             self.dnsPatchStartupInstallPolicy?.cancel()
+            self.dnsPatchStartupRetryWork?.cancel()
+            self.dnsPatchStartupRetryWork = nil
             self.cancelDNSPatchStartupInstallCompletion()
             self.cancelChainedBootRecovery()
             self.cancelPendingProtectionNotification()
@@ -1092,12 +1106,76 @@ extension PacketTunnelProvider {
             self.dnsPatchObservedEndpoints = []
             self.dnsPatchStartupInstallPolicy = DNSPatchStartupInstallPolicy(
                 contract: contract, lifecycleGeneration: lifecycleGeneration)
-            self.dnsPatchDiscovery = DNSPatchRouteDiscovery(contract: contract, initialCompletion: { [weak self] result in
-                self?.completeDNSPatchInitialDiscovery(result, lifecycleGeneration: lifecycleGeneration)
+            let clock = ProtectionStatusPublicationClock.capture()
+            let now = Double(clock.continuousNanoseconds) / 1_000_000_000
+            let record = LavaSecAppGroup.dnsPatchStartupRecoveryURL.flatMap { url -> DNSPatchStartupRecoveryPolicy.Record? in
+                guard case .loaded(let value) = SharedStateFileReader.read(DNSPatchStartupRecoveryPolicy.Record.self, from: url) else { return nil }
+                return value
+            }
+            self.dnsPatchStartupRecovery = .init(bootSessionID: clock.bootSessionID ?? "",
+                retryGeneration: self.chainedStartupFailureMarkerGeneration, now: now, record: record)
+            self.scheduleDNSPatchDiscoveryAttempt(lifecycleGeneration: lifecycleGeneration)
+        }
+        if DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true {
+            start()
+        } else {
+            dnsStateQueue.async(execute: start)
+        }
+    }
+
+    /// The existing preparation owns retries; no recovery path can install unknown capture routes.
+    private func scheduleDNSPatchDiscoveryAttempt(lifecycleGeneration: UInt64) {
+        dispatchPrecondition(condition: .onQueue(dnsStateQueue))
+        guard tunnelLifecycleIsActive, isCurrentTunnelLifecycle(lifecycleGeneration) else { return }
+        let now = Double(ProtectionStatusPublicationClock.capture().continuousNanoseconds) / 1_000_000_000
+        guard let delay = dnsPatchStartupRecovery?.nextAttemptDelay(now: now) else {
+            completeDNSPatchInitialDiscovery(.failed(.timedOut), lifecycleGeneration: lifecycleGeneration)
+            return
+        }
+        let waitingForPath = dnsPatchStartupRecovery?.isWaitingForPath(now: now) == true
+        protectionStartupPhase = waitingForPath ? .blockedDNSRoutes
+            : delay > 0 ? .waitingForDNSRoutes : .discoveringDNSRoutes
+        publishProtectionStatus()
+        LavaSecDeviceDebugLog.append(component: "tunnel", event: "dns-patch-discovery-retry", details: [
+            "attempt": "\(dnsPatchStartupAttempt + 1)", "delaySeconds": "\(delay)",
+            "phase": waitingForPath ? "blocked" : delay > 0 ? "waiting" : "evaluating"
+        ])
+        dnsPatchStartupScheduleGeneration &+= 1
+        let scheduleGeneration = dnsPatchStartupScheduleGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.tunnelLifecycleIsActive, self.isCurrentTunnelLifecycle(lifecycleGeneration),
+                  self.dnsPatchStartupScheduleGeneration == scheduleGeneration,
+                  let contract = self.dnsPatchContract else { return }
+            // Sleep retains the incident. Exhausted active recovery becomes quiet waiting.
+            let now = Double(ProtectionStatusPublicationClock.capture().continuousNanoseconds) / 1_000_000_000
+            guard self.dnsPatchStartupRecovery?.nextAttemptDelay(now: now) != nil else {
+                self.completeDNSPatchInitialDiscovery(.failed(.timedOut), lifecycleGeneration: lifecycleGeneration)
+                return
+            }
+            self.dnsPatchStartupRetryWork = nil
+            self.dnsPatchStartupRecovery?.reserveAttempt(now: now)
+            self.persistDNSPatchStartupRecovery()
+            self.dnsPatchStartupAttempt += 1
+            let attempt = self.dnsPatchStartupAttempt
+            self.dnsPatchDiscovery?.cancel()
+            self.dnsPatchObservedEndpoints = []
+            _ = self.dnsPatchStartupInstallPolicy?.observeEndpoints([], lifecycleGeneration: lifecycleGeneration)
+            self.protectionStartupPhase = self.dnsPatchStartupRecovery?.isWaitingForPath(now: now) == true
+                ? .blockedDNSRoutes : .discoveringDNSRoutes
+            self.publishProtectionStatus()
+            self.dnsPatchDiscovery = DNSPatchRouteDiscovery(contract: contract, diagnostic: { details in
+                LavaSecDeviceDebugLog.append(component: "tunnel", event: "dns-patch-discovery-progress", details: [
+                    "wifiStage": details["wifiStage"] ?? "unknown",
+                    "cellularStage": details["cellularStage"] ?? "unknown",
+                    "phase": details["phase"] ?? "unknown",
+                    "reason": details["reason"] ?? "pending"
+                ])
+            }, initialCompletion: { [weak self] result in
+                self?.handleDNSPatchDiscoveryAttempt(result, lifecycleGeneration: lifecycleGeneration, attempt: attempt)
             }) { [weak self] addresses in
                 guard let self else { return }
                 self.dnsStateQueue.async { [weak self] in
-                    guard let self, self.tunnelLifecycleIsActive, self.isCurrentTunnelLifecycle(lifecycleGeneration),
+                    guard let self, self.tunnelLifecycleIsActive, self.isCurrentTunnelLifecycle(lifecycleGeneration), self.dnsPatchStartupAttempt == attempt,
                           self.dnsPatchObservedEndpoints != addresses else { return }
                     let action = self.dnsPatchStartupInstallPolicy?.observeEndpoints(
                         addresses, lifecycleGeneration: lifecycleGeneration) ?? .ignore
@@ -1113,11 +1191,52 @@ extension PacketTunnelProvider {
                 }
             }
         }
-        if DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true {
-            start()
-        } else {
-            dnsStateQueue.async(execute: start)
+        dnsPatchStartupRetryWork?.cancel()
+        dnsPatchStartupRetryWork = work
+        dnsStateQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func handleDNSPatchDiscoveryAttempt(_ result: DNSPatchInitialDiscoveryPolicy.Completion,
+        lifecycleGeneration: UInt64, attempt: UInt64) {
+        dnsStateQueue.async { [weak self] in
+            guard let self, self.tunnelLifecycleIsActive, self.isCurrentTunnelLifecycle(lifecycleGeneration),
+                  self.dnsPatchStartupAttempt == attempt else { return }
+            switch result {
+            case .succeeded:
+                self.protectionStartupPhase = .installingRoutes
+                self.publishProtectionStatus()
+                self.completeDNSPatchInitialDiscovery(result, lifecycleGeneration: lifecycleGeneration)
+            case .failed(.cancelled): break
+            case .failed(let failure):
+                let now = Double(ProtectionStatusPublicationClock.capture().continuousNanoseconds) / 1_000_000_000
+                self.dnsPatchStartupRecovery?.failed(now: now)
+                self.persistDNSPatchStartupRecovery()
+                LavaSecDeviceDebugLog.append(component: "tunnel", event: "dns-patch-discovery-attempt-failed",
+                    details: ["attempt": "\(attempt)", "reason": failure.rawValue])
+                self.scheduleDNSPatchDiscoveryAttempt(lifecycleGeneration: lifecycleGeneration)
+            }
         }
+    }
+
+    /// Persists pacing before work or provider replacement; this record grants no route authority.
+    private func persistDNSPatchStartupRecovery() {
+        guard let record = dnsPatchStartupRecovery?.record,
+              let url = LavaSecAppGroup.dnsPatchStartupRecoveryURL else { return }
+        do {
+            try JSONEncoder().encode(record).write(to: url, options: SharedStateFileProtection.atomicControlPlaneWritingOptions)
+        } catch {
+            LavaSecDeviceDebugLog.append(component: "tunnel", event: "dns-patch-retry-persistence-failed")
+        }
+    }
+
+    /// Expedite only a retained wait. The discovery service owns changes during an evaluation.
+    func nudgeDNSPatchPreparationAfterPathChange() {
+        dispatchPrecondition(condition: .onQueue(dnsStateQueue))
+        guard tunnelLifecycleIsActive, !tunnelStartupDidComplete, dnsPatchStartupRetryWork != nil else { return }
+        let now = Double(ProtectionStatusPublicationClock.capture().continuousNanoseconds) / 1_000_000_000
+        dnsPatchStartupRecovery?.pathChanged(now: now)
+        persistDNSPatchStartupRecovery()
+        scheduleDNSPatchDiscoveryAttempt(lifecycleGeneration: tunnelLifecycleGeneration)
     }
 
     /// Records the independent initial result even when no destination array changed.
@@ -1464,7 +1583,7 @@ extension PacketTunnelProvider {
             if let snapshot = deviceSnapshot, let store = chainedDeviceEligibilityStore(),
                 let buildIdentity = Self.chainedBuildIdentity
             {
-                let lifecycleID = UUID().uuidString
+                let lifecycleID = dnsStateQueue.sync { protectionStatusLifecycleID }
                 marked = (try? store.markChainedSessionStarted(
                     from: snapshot,
                     buildIdentity: buildIdentity,
@@ -1772,16 +1891,16 @@ extension PacketTunnelProvider {
             // here rather than silently logging a blind capture as fired.
             let datagramSent: Bool
             switch outcome {
-            case .success, .timeout, .receiveFailed, .mismatchedResponse,
+            case .success, .replyAfterDeadline, .timeout, .receiveFailed, .mismatchedResponse,
                 .unexpectedSourceResponse, .truncatedAnswer, .httpStatusFailure:
                 // Off-source junk still means our datagram left: the send succeeded and the
                 // receive loop ran (PR #577).
                 datagramSent = true
-            case .sendFailed, .socketUnavailable, .resolverPortUnavailable, .invalidAddress,
+            case .sendFailed, .socketUnavailable, .resolverPortUnavailable, .resolverCapacityUnavailable, .invalidAddress,
                 .backedOff, .unsupported,
                 .deviceDNSUnavailable, .refusedByEgressPolicy, .refusedAfterLifecycleEnded,
                 // No query left: its path was replaced or its deadline elapsed before send.
-                .refusedAfterLatchReplaced, .expiredBeforeSend,
+                .refusedAfterLatchReplaced, .expiredBeforeSend, .tierBudgetExpiredBeforeSend,
                 .tunnelInterfaceUnavailable, .physicalInterfaceUnavailable:
                 datagramSent = false
             }

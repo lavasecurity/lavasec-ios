@@ -98,6 +98,9 @@ extension AppViewModel {
 
     /// Operational status is provider-owned; the app reducer still owns explicit-start feedback and mutations.
     var canonicalProviderStatus: ProtectionStatus? {
+        if vpnStatus == .connecting || vpnStatus == .reasserting {
+            return providerStatusPresentation?.isPendingNetworkSetup == true ? providerStatusPresentation : nil
+        }
         guard vpnStatus == .connected, providerStatusOwnsPresentation else { return nil }
         // INV-STATUS-1: one semantic value per publication/expiry. Reading the clock separately
         // for each facet could straddle the deadline and tear the headline from its material.
@@ -110,6 +113,38 @@ extension AppViewModel {
     }
 
     func refreshProviderStatusPublication(from manager: NETunnelProviderManager?, revalidateIdentity: Bool = false) {
+        if manager?.connection.status == .connecting || manager?.connection.status == .reasserting {
+            // Pending setup is a negative claim in the shared publication contract. It cannot
+            // acquire connected identity or import the previous provider's positive evidence.
+            if providerStatusStartupObservedAt == nil { providerStatusStartupObservedAt = Date() }
+            providerStatusExpiryTask?.cancel()
+            providerStatusIdentityTask?.cancel()
+            providerStatusIdentityTask = nil
+            providerStatusIdentityGeneration &+= 1
+            providerStatusOwnsPresentation = false
+            providerStatusReader = .init()
+            let clock = ProtectionStatusPublicationClock.capture()
+            let candidate = LavaSecAppGroup.readProtectionStatusPublication()
+            providerStatusPresentation = candidate?.pendingStartupStatus(clock: clock,
+                notBefore: providerStatusStartupObservedAt ?? clock.date)
+            if chainedObservationActive {
+                // A first publication can precede our connecting notification. Re-read at
+                // the provider heartbeat even when that older candidate was rejected;
+                // identical semantic renewals intentionally send no Darwin notification.
+                // pinned: InternetPathHealthSourceTests.testConnectingReadsOnlyTheSharedPendingClaimAndRechecksSilentRenewals
+                let delay = providerStatusPresentation == nil ? ProtectionStatusPublication.heartbeatSeconds
+                    : min(ProtectionStatusPublication.heartbeatSeconds, candidate?.remainingLease(clock: clock) ?? 0)
+                providerStatusExpiryTask = Task { [weak self] in
+                    do {
+                        try await ContinuousClock().sleep(for: .seconds(delay))
+                        guard let self, !Task.isCancelled else { return }
+                        self.refreshProviderStatusPublication()
+                    } catch { /* The same publication lease owns startup expiry. */ }
+                }
+            }
+            return
+        }
+        providerStatusStartupObservedAt = nil
         guard manager?.connection.status == .connected else {
             providerStatusExpiryTask?.cancel()
             providerStatusExpiryTask = nil
@@ -128,7 +163,7 @@ extension AppViewModel {
             return
         }
         let connectedAt = manager?.connection.connectedDate
-        if let connectedAt, providerStatusKnownDNSOnlyConnectedAt == connectedAt { return }
+        if let connectedAt, providerStatusKnownDNSOnlyConnectedAt == connectedAt, !providerStatusOwnsPresentation { return }
         if providerStatusIdentityConnectedAt != connectedAt {
             providerStatusIdentityTask?.cancel()
             providerStatusIdentityTask = nil
@@ -143,7 +178,10 @@ extension AppViewModel {
             providerStatusPresentation = nil
         }
         admitProviderStatusPublication(LavaSecAppGroup.readProtectionStatusPublication(), connectedAt: connectedAt)
-        if revalidateIdentity || providerStatusIdentityVerifiedAt == nil || providerStatusIdentityIsUncertain {
+        // DNS-only has no chained crash marker. Its fenced live IPC identity remains authoritative;
+        // an older chained marker must never replace it during foreground revalidation.
+        if providerStatusKnownDNSOnlyConnectedAt != connectedAt,
+           revalidateIdentity || providerStatusIdentityVerifiedAt == nil || providerStatusIdentityIsUncertain {
             requestProviderStatusIdentity(connectedAt: connectedAt)
         }
     }
@@ -151,16 +189,16 @@ extension AppViewModel {
     /// A fenced live IPC reply supplies current incarnation truth without waiting on securityd.
     func admitProviderStatusReply(_ reply: ChainedHandshakeStatus) {
         let observation = ChainedRuntimeObservation.fromTunnelReply(reply)
-        if observation == .dnsOnly {
-            // A current, explicit DNS-only observation ends chained publication ownership.
-            // The existing DNS health/failure-marker projection owns this path, including fallback.
+        if observation == .dnsOnly, reply.statusPublication == nil {
+            // Legacy DNS-only providers without publications retain the health-file projection.
             refreshProviderStatusPublication(from: nil)
             providerStatusKnownDNSOnlyConnectedAt = tunnelManager?.connection.connectedDate
         } else {
             // Invalidation clears the runtime ID, while its terminal publication retains the
             // writer ID. Fenced IPC can admit that negative envelope and fence out the old file.
-            let providerID = observation == .inactive && reply.statusPublication?.status == .unavailable
-                ? reply.statusPublication?.providerLifecycleID : reply.providerLifecycleID
+            let usesPublicationIdentity = observation == .dnsOnly
+                || (observation == .inactive && reply.statusPublication?.status == .unavailable)
+            let providerID = usesPublicationIdentity ? reply.statusPublication?.providerLifecycleID : reply.providerLifecycleID
             // Both callers fence the exact NE session, connected date and activity across the await.
             // Retire an older metadata descendant before it can overwrite this newer live identity.
             providerStatusIdentityTask?.cancel()
@@ -174,7 +212,8 @@ extension AppViewModel {
                       let connectedAt = tunnelManager?.connection.connectedDate else { return nil }
                 return .init(publication: publication, connectedAt: connectedAt, verifiedAt: clock)
             }
-            providerStatusKnownDNSOnlyConnectedAt = nil
+            providerStatusKnownDNSOnlyConnectedAt = observation == .dnsOnly
+                ? tunnelManager?.connection.connectedDate : nil
             providerStatusIdentityIsUncertain = false
             if providerStatusLifecycleID != providerID { providerStatusReader = .init() }
             providerStatusLifecycleID = providerID
@@ -256,15 +295,10 @@ extension AppViewModel {
                 try await ContinuousClock().sleep(for: .seconds(remainingLease))
                 guard let self, !Task.isCancelled, self.chainedObservationActive,
                       self.providerStatusReader.publication == publication else { return }
-                // Trigger every Guard/RN facet together. The reader itself checks the absolute deadline.
-                let status = self.providerStatusReader.status(clock: ProtectionStatusPublicationClock.capture(),
-                    providerLifecycleID: self.providerStatusLifecycleID,
-                    connectedAt: self.tunnelManager?.connection.connectedDate,
-                    connectionProof: self.providerStatusConnectionProof)
-                if self.providerStatusPresentation != status {
-                    self.chainedProjectionRevision &+= 1
-                    self.providerStatusPresentation = status
-                }
+                // Heartbeat renewals intentionally do not send semantic-change nudges, and
+                // DNS-only stops chained polling. Consume the latest persisted lease before
+                // expiring every Guard/RN facet together; a missing/stale read cannot renew it.
+                self.refreshProviderStatusPublication()
             } catch { /* New observations and visibility changes cancel this exact publication deadline. */ }
         }
     }

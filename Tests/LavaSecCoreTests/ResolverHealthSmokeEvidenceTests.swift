@@ -296,6 +296,7 @@ final class ResolverHealthSmokeEvidenceTests: XCTestCase {
 
     func testAcceptedPrimaryClearsScopedEvidenceAndCapturesRecoveryBeforeReset() {
         var state = smokeState()
+        state.session.lastDNSSmokeProbeFailureReason = "timeout"
         state.identity.rejectedResponseCount = 3
         state.identity.rejectedResponseResolverIdentifier = "primary-a"
         state.episode.consecutiveUpstreamFailureCount = 8
@@ -331,6 +332,7 @@ final class ResolverHealthSmokeEvidenceTests: XCTestCase {
 
         XCTAssertEqual(transition.state.session.lastDNSSmokeProbeAt, later)
         XCTAssertEqual(transition.state.session.lastDNSSmokeProbeSucceeded, true)
+        XCTAssertNil(transition.state.session.lastDNSSmokeProbeFailureReason)
         XCTAssertEqual(transition.state.session.dnsSmokeProbeSuccessCount, 5)
         XCTAssertEqual(transition.state.session.dnsSmokeProbeFailureCount, 9)
         XCTAssertEqual(transition.state.session.upstreamSuccessCount, 0)
@@ -455,6 +457,7 @@ final class ResolverHealthSmokeEvidenceTests: XCTestCase {
 
     func testAcceptedFallbackBuildsCandidateOneTwoThreeAndActivatesExactlyOnce() {
         var state = smokeState()
+        state.session.lastDNSSmokeProbeFailureReason = "timeout"
         state.identity.rejectedResponseCount = 2
         state.identity.rejectedResponseResolverIdentifier = "primary-a"
         state.episode.consecutiveUpstreamFailureCount = 8
@@ -480,6 +483,7 @@ final class ResolverHealthSmokeEvidenceTests: XCTestCase {
             XCTAssertEqual(state.session.lastDoHHTTPVersion, "h3")
             XCTAssertEqual(state.session.lastDNSSmokeProbeAt, later)
             XCTAssertEqual(state.session.lastDNSSmokeProbeSucceeded, true)
+            XCTAssertNil(state.session.lastDNSSmokeProbeFailureReason)
             XCTAssertEqual(state.session.dnsSmokeProbeSuccessCount, 4 + expectedCount)
             XCTAssertEqual(state.session.dnsSmokeProbeFailureCount, 9)
             XCTAssertEqual(state.session.upstreamFailureCount, 11)
@@ -768,6 +772,7 @@ final class ResolverHealthSmokeEvidenceTests: XCTestCase {
         XCTAssertEqual(transition.state.session.lastResolverAddress, "192.0.2.1")
         XCTAssertEqual(transition.state.session.lastResolverTransport, .plainDNS)
         XCTAssertEqual(projected.upstreamFailureCount, 41)
+        XCTAssertEqual(projected.lastDNSSmokeProbeFailureReason, "timeout")
         XCTAssertNotEqual(
             ProtectionConnectivityPolicy.assessment(
                 isConnected: true,

@@ -5875,7 +5875,7 @@ final class RNFullAppUITests: XCTestCase {
         let configuration = app.buttons["vpn.configuration-row"]
         let editor = app.navigationBars["WireGuard configuration"]
         let chainCopy = "Send allowed DNS requests through your VPN. Changes reconnect protection when it’s on."
-        let fallbackCopy = "Uses your DNS settings outside the VPN when needed. Full-tunnel VPNs don’t use fallback."
+        let fallbackCopy = "Uses your enabled DNS choices when VPN DNS cannot answer. Known Wi-Fi sign-in pages can use Device DNS when enabled. Full-tunnel VPNs keep DNS inside the VPN."
         func openVPN() {
             nativeTab(app, "Settings").tap()
             let row = app.buttons["connection.vpn"]

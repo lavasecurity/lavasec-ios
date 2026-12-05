@@ -208,7 +208,41 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         XCTAssertEqual(assessment.primaryAction, .reconnect)
     }
 
-    func testDoHHTTPFailureRecommendsReconnectAfterRepeatedFailures() {
+    func testHTTPFailureCannotHideIndependentConfirmedResolverRejection() {
+        let start = Date(timeIntervalSince1970: 0)
+        let health = TunnelHealthSnapshot(startedAt: start, lastFailureReason: "http-status-failure",
+            consecutiveUpstreamFailureCount: 1, lastDNSSmokeProbeAt: start.addingTimeInterval(4),
+            lastDNSSmokeProbeSucceeded: false, consecutiveDNSSmokeProbeFailureCount: 1,
+            consecutiveRejectedSmokeResponseCount: 3, rejectedSmokeResponseResolverIdentity: "device:local")
+        XCTAssertEqual(ProtectionConnectivityPolicy.assessment(isConnected: true, health: health,
+            now: start.addingTimeInterval(5)).severity, .needsReconnect)
+    }
+
+    func testForwardedQueryErrorsCannotMaskPrimaryProbeTimeouts() throws {
+        let start = Date(timeIntervalSince1970: 0)
+        var health = TunnelHealthSnapshot(startedAt: start, lastFailureReason: "http-status-failure",
+            consecutiveUpstreamFailureCount: 1, lastDNSSmokeProbeAt: start.addingTimeInterval(4),
+            lastDNSSmokeProbeSucceeded: false, lastDNSSmokeProbeFailureReason: "timeout",
+            consecutiveDNSSmokeProbeFailureCount: 3)
+        func severity() throws -> ProtectionConnectivitySeverity {
+            let snapshot = try JSONDecoder().decode(TunnelHealthSnapshot.self, from: JSONEncoder().encode(health))
+            return ProtectionConnectivityPolicy.assessment(isConnected: true, health: snapshot,
+                now: start.addingTimeInterval(5)).severity
+        }
+        XCTAssertEqual(try severity(), .needsReconnect)
+        health.lastFailureReason = "query-deadline-expired"
+        XCTAssertEqual(try severity(), .needsReconnect)
+        health.lastEncryptedFallbackSuccessAt = start.addingTimeInterval(5)
+        XCTAssertEqual(try severity(), .usingEncryptedFallback)
+        health.lastEncryptedFallbackSuccessAt = nil
+        health.lastFailureReason = "http-status-failure"
+        health.lastDNSSmokeProbeFailureReason = "http-status-failure"
+        XCTAssertEqual(try severity(), .recovering)
+        health.lastDNSSmokeProbeFailureReason = nil
+        XCTAssertEqual(try severity(), .recovering, "older snapshots retain their HTTP-only behavior")
+    }
+
+    func testDoHHTTPFailureBacksOffWithoutRestartingTheProvider() {
         let startedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let latestFailureAt = startedAt.addingTimeInterval(3_600)
         let health = TunnelHealthSnapshot(
@@ -227,8 +261,8 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
             now: latestFailureAt.addingTimeInterval(1)
         )
 
-        XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertEqual(assessment.severity, .recovering)
+        XCTAssertEqual(assessment.primaryAction, .turnOff)
     }
 
     func testNetworkPathLossReportsUnavailableWithoutReconnectAction() {

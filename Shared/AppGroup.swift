@@ -45,6 +45,18 @@ enum LavaSecAppGroup {
     static let readTunnelHealthMessage = "read-tunnel-health"
     static let readProtectionStatusMessage = "read-protection-status"
 
+    /// Only the provider writes this pacing record; it never authorizes protection or routes.
+    static var dnsPatchStartupRecoveryFilename: String {
+        switch chainedUpstreamStoreIdentity {
+        case .production: "dns-patch-startup-recovery.json"
+        case .qa: "dns-patch-startup-recovery.qa.json"
+        }
+    }
+
+    static var dnsPatchStartupRecoveryURL: URL? {
+        containerURL?.appendingPathComponent(dnsPatchStartupRecoveryFilename)
+    }
+
     static var protectionStatusPublicationURL: URL? {
         containerURL?.appendingPathComponent(protectionStatusPublicationFilename)
     }

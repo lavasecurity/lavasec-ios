@@ -19,6 +19,24 @@ import Darwin
 // production's fixed port 53 would collide across the two parallel CI runners
 // sharing one VM's loopback (and needs privileges to bind).
 final class SocketResolverTests: XCTestCase {
+    func testSocketAllocationExhaustionIsNeutralAndStopsTheLookupLadder() {
+        for errorCode in [EMFILE, ENFILE, ENOBUFS, ENOMEM] {
+            let failure = UDPResolverSocket.CreationFailure.classifyingSocketErrno(errorCode)
+            XCTAssertEqual(failure, .capacity)
+            XCTAssertEqual(failure.attemptOutcome, .resolverCapacityUnavailable)
+            XCTAssertFalse(failure.attemptOutcome.reachedTheWire)
+            XCTAssertTrue(failure.attemptOutcome.endsTheResolutionLadder)
+            XCTAssertTrue(failure.attemptOutcome.isDeliberateRefusal)
+            XCTAssertFalse(failure.attemptOutcome.isTransientLocalFailure)
+        }
+        for errorCode in [EACCES, EINVAL, EAFNOSUPPORT, ENETUNREACH, ENXIO] {
+            let failure = UDPResolverSocket.CreationFailure.classifyingSocketErrno(errorCode)
+            XCTAssertEqual(failure, .socket)
+            XCTAssertEqual(failure.attemptOutcome, .socketUnavailable)
+            XCTAssertFalse(failure.attemptOutcome.endsTheResolutionLadder)
+        }
+    }
+
     func testAnExpiredTCPConnectRestoresTheDescriptorsOriginalFlags() throws {
         let descriptor = socket(AF_INET, SOCK_STREAM, 0)
         XCTAssertGreaterThanOrEqual(descriptor, 0)
@@ -775,6 +793,76 @@ final class SocketResolverTests: XCTestCase {
         XCTAssertNil(result.response)
     }
 
+    func testSilentPrimaryYieldsToHealthySelectedFallbackWithinTheLookupBudget() throws {
+        let silent = try XCTUnwrap(LoopbackUDPPeer(family: AF_INET))
+        let healthy = try XCTUnwrap(LoopbackUDPPeer(family: AF_INET))
+        let query = Self.dnsQuery(id: 0x31a7, domain: "budget.example")
+        let answer = Self.dnsAnswerResponse(matching: query, domain: "budget.example", address: [192, 0, 2, 1])
+        let silentReceived = DispatchSemaphore(value: 0)
+        let healthyReplied = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            if let received = silent.receive() { XCTAssertEqual(received.payload, query) }
+            else { XCTFail("Silent primary never received the DNS query") }
+            silentReceived.signal()
+        }
+        DispatchQueue.global().async {
+            if let received = healthy.receive() {
+                XCTAssertEqual(received.payload, query)
+                healthy.send(answer, to: received.sender)
+            } else { XCTFail("Selected fallback never received the DNS query") }
+            healthyReplied.signal()
+        }
+        let whole = DNSResolutionLifetime(deadline: MonotonicDeadline(after: 12)) { true }
+        let budget = ResolverTierExecutionBudget(lifetime: whole)
+        let events = ResolverBudgetFixtureEvents()
+        let execute: @Sendable (Data, UInt16, DNSResolverTransport) -> DNSResolutionResult = { query, port, transport in
+            let lifetime = budget.currentLifetime
+            let endpoint = ResolverEndpoint(address: "127.0.0.1")!
+            let socket = UDPResolverSocket(endpoint: endpoint, timeoutSeconds: 10,
+                port: port, binding: .systemChosen, ownResolverPorts: Self.emptyPortRegistry)
+            let raw = socket?.resolve(query, lifetime: lifetime)
+                ?? DNSUpstreamResponse(response: nil, outcome: .socketUnavailable)
+            let result = DNSResolutionResult(response: raw.response,
+                successfulResolverAddress: raw.response == nil ? nil : "127.0.0.1",
+                attempts: [.init(address: "127.0.0.1", outcome: raw.outcome, transport: transport)],
+                transport: transport, udpTruncated: false,
+                tcpFallbackAttempted: false, tcpFallbackSucceeded: false)
+            return budget.normalizing(result, tierLifetime: lifetime)
+        }
+        let orchestrator = ResolverOrchestrator(executors: .init(
+            isEndpointBackedOff: { _ in false },
+            resolveDoH: { _, _, _, completion in completion(.init(response: nil, outcome: .sendFailed)) },
+            resolveDoT: { _, _, _, _, completion in completion(.init(response: nil, outcome: .sendFailed)) },
+            resolveDoQ: { _, _, _, _, completion in completion(.init(response: nil, outcome: .sendFailed)) },
+            resolvePlain: { query, _, transport, _, _, _ in execute(query, silent.port, transport) },
+            resolveTunnelledPlain: { query, _ in execute(query, silent.port, .plainDNS) },
+            resolveDevice: { query, _, _, _, _, _ in
+                events.recordFallbackStart()
+                return execute(query, healthy.port, .deviceDNS)
+            }, beginTier: { budget.begin($0) }),
+            egressAllowance: { .dnsOnlyMode }, tunnelledPlainDNSRoute: { nil },
+            admissionEpoch: { whole.isAdmitted ? 1 : 0 }, tierOneFallbackPlan: { nil })
+        let plan = DNSResolverRuntimePlan(transport: .plainDNS, plainAddresses: ["127.0.0.1"],
+            dohEndpoints: [], dotEndpoints: [], doqEndpoints: [], cacheIdentifier: "budget-fixture",
+            deviceDNSFallbackAddresses: ["127.0.0.1"], shouldFallbackToDeviceDNS: true,
+            usesDeviceDNSFallbackMode: false)
+        let began = ContinuousClock().now
+        orchestrator.resolveUpstream(query, plan: plan) { events.complete($0) }
+        let ended = ContinuousClock().now
+        XCTAssertEqual(silentReceived.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(healthyReplied.wait(timeout: .now() + 5), .success)
+        let fallbackStart = try XCTUnwrap(events.fallbackStart)
+        XCTAssertLessThanOrEqual(began.duration(to: fallbackStart), .seconds(2))
+        XCTAssertLessThanOrEqual(began.duration(to: ended), .seconds(3))
+        let result = try XCTUnwrap(events.result)
+        XCTAssertEqual(result.response, answer)
+        XCTAssertEqual(result.attempts.map(\.outcome), [.timeout, .success])
+        XCTAssertEqual(result.tierEvidence.map(\.tier), [.tierOne, .tierTwo])
+        XCTAssertEqual(result.tierEvidence.map(\.outcome), [.failure, .served])
+        XCTAssertEqual(events.completionCount, 1)
+        XCTAssertTrue(whole.isAdmitted)
+    }
+
     // MARK: - DNS wire fixtures
 
     /// Standard recursion-desired A query for `domain`, hand-built:
@@ -848,6 +936,8 @@ final class SocketResolverTests: XCTestCase {
             break  // the case under test
         case .failure(.socket):
             throw XCTSkip("interface binding refused first on this host; the port path is untested here")
+        case .failure(.capacity):
+            XCTFail("global socket capacity was exhausted before the registry refusal could be exercised")
         case .success:
             XCTFail("a full registry must refuse the carve-out")
         }
@@ -1183,6 +1273,24 @@ private final class LoopbackTCPServer: @unchecked Sendable {
                 }
                 sentCount += sent
             }
+        }
+    }
+}
+
+/// Locked observations shared by the Sendable loopback executor/completion closures.
+private final class ResolverBudgetFixtureEvents: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedFallbackStart: ContinuousClock.Instant?
+    private var storedResult: DNSResolutionResult?
+    private var completions = 0
+    var fallbackStart: ContinuousClock.Instant? { lock.withLock { storedFallbackStart } }
+    var result: DNSResolutionResult? { lock.withLock { storedResult } }
+    var completionCount: Int { lock.withLock { completions } }
+    func recordFallbackStart() { lock.withLock { storedFallbackStart = ContinuousClock().now } }
+    func complete(_ result: DNSResolutionResult) {
+        lock.withLock {
+            storedResult = result
+            completions += 1
         }
     }
 }

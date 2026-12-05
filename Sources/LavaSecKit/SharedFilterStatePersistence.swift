@@ -112,10 +112,10 @@ public enum SharedFilterStatePersistence {
         //     ONLY its own write; if a foreground writer advanced the on-disk generation past that in the gap
         //     between the config write and the rollback, the rollback aborts and leaves the newer state (it
         //     would otherwise re-bump the generation and clobber the user's update).
-        // `nil` skips the fence. Reviewed restores retain the current device's generation and pass
-        // the reviewed basis here. Foreground library-only writers pass their loaded generation so
-        // a newer headless switch cannot be replaced by their stale whole pair; foreground active/config
-        // publishers keep their existing explicit ownership and publication reconciliation semantics.
+        // Omission uses the configuration's loaded generation. Automatic startup/config-only writes
+        // have no authority to replace a newer headless switch merely by bumping its generation.
+        // Reviewed restores may pass their explicitly captured device generation when the payload
+        // carries an older generation; the same in-lock check still rejects changes after review.
         rejectsAdvancedBeyond: Int? = nil,
         // In-lock active-filter precondition: when non-nil, ABORT (throw `ActiveFilterChangedError`) if
         // the filter PERSISTED as active is this id. Used by callers that may only touch an IDLE filter
@@ -139,10 +139,12 @@ public enum SharedFilterStatePersistence {
                 || SharedStateFileReader.fileExistsButIsUnreadable(at: filterLibraryURL) {
                 throw ExistingStateUnreadableError()
             }
-            // Generation fence UNDER the lock (atomic with the read+write): a write whose fence value lost the
-            // race to a newer cross-process write must not be overwritten/re-bumped at a higher generation.
-            if let rejectsAdvancedBeyond,
-               onDiskConfigurationGeneration(at: configurationURL) > rejectsAdvancedBeyond {
+            // INV-PERSIST-4: fail before EITHER file write, including when a caller omits the
+            // optional review basis. A later artifact-flip veto cannot repair a stale pair
+            // already persisted by startup work that iOS suspends before publication.
+            // pinned: HeadlessFocusFilterSwitchEngineTests.testStaleStartupWriteCannotOverwriteCommittedBackgroundSwitch
+            let baseGeneration = rejectsAdvancedBeyond ?? configuration.configurationGeneration
+            if onDiskConfigurationGeneration(at: configurationURL) > baseGeneration {
                 throw StaleBaseGenerationError()
             }
             // Active-filter precondition UNDER the lock, for the same reason as the fence above: a
@@ -207,6 +209,24 @@ public enum SharedFilterStatePersistence {
             return nil
         }
         return library.activeFilterID
+    }
+
+    /// Whether per-source caches for the live selection belong to the published filter.
+    /// The configuration and library precede the artifact pointer during a replacement.
+    public static func matchesPublishedCacheInputs(
+        configuration: AppConfiguration, library: FilterLibrary,
+        persistedConfiguration: AppConfiguration, persistedLibrary: FilterLibrary, artifactToken: String
+    ) -> Bool {
+        let ids = configuration.enabledBlocklistIDs
+        return configuration.configurationGeneration == persistedConfiguration.configurationGeneration
+            && library.configurationGeneration == persistedLibrary.configurationGeneration
+            && persistedConfiguration.configurationGeneration == persistedLibrary.configurationGeneration
+            && library.activeFilterID == persistedLibrary.activeFilterID
+            && library.filter(id: library.activeFilterID)?.lastCompiledToken == artifactToken
+            && persistedLibrary.filter(id: persistedLibrary.activeFilterID)?.lastCompiledToken == artifactToken
+            && ids == persistedConfiguration.enabledBlocklistIDs
+            && configuration.customBlocklists.filter { ids.contains($0.id) }
+                == persistedConfiguration.customBlocklists.filter { ids.contains($0.id) }
     }
 
     /// The on-disk active filter's `lastCompiledToken`, or nil if unreadable / the active filter is cold.

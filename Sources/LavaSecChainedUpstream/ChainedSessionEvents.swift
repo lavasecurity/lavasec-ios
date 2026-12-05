@@ -1,4 +1,5 @@
 import Foundation
+import LavaSecKit
 
 /// What the data path saw, sampled by whoever is timing the tunnel's health.
 ///
@@ -125,4 +126,20 @@ public protocol ChainedSessionEvents: AnyObject, Sendable {
     /// own outbound and release loops, and from a transport that completes inline. The
     /// implementer must not assume it is the outermost frame.
     func sessionEnded(_ cause: ChainedSessionEndCause)
+}
+
+/// Bounded, privacy-safe evidence captured before a session-ending transition mutates its state.
+public struct ChainedSessionEndDiagnostic: Equatable, Sendable {
+    /// Classifier-approved cause; per-packet errors cannot produce this value.
+    public let cause: ChainedSessionEndCause
+    /// Whether the session was suspended, offline or already recovering when it ended.
+    public let runtimeCondition: ChainedRuntimeCondition
+    /// Provider-local session ordinal, never a network identity.
+    public let sessionGeneration: UInt64
+    /// Freshness epoch invalidated by wake and path changes.
+    public let verificationEpoch: UInt64
+    /// Age of the last authenticated peer sample; nil means this session has no such evidence.
+    public let lastPeerEvidenceAgeSeconds: Int?
+    /// Age of the last delivered inbound sample; nil means this session has no such evidence.
+    public let lastForwardingEvidenceAgeSeconds: Int?
 }

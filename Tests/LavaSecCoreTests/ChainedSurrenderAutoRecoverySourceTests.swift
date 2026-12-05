@@ -319,14 +319,14 @@ final class ChainedSurrenderAutoRecoverySourceTests: XCTestCase {
         // to unsatisfied must not spend an attempt + cancel into a dead path (Codex, PR #569).
         XCTAssertTrue(
             recovery.contains(
-                "isStillWanted: { self.chainedAutoRecoveryRemainsViable(generation: generation) }"),
+                "isStillWanted: { self.chainedAutoRecoveryRemainsViable(generation: generation, pathEpoch: pathEpoch) }"),
             "the recovery write must be fenced on the lifecycle AND a still-satisfied path")
         // Viability revalidates the freshest delivered path (like the self-reconnect teardown),
         // not just the lifecycle generation.
         let viable = try sourceBlock(
             in: source,
-            startingAt: "private func chainedAutoRecoveryRemainsViable(generation: UInt64) -> Bool {",
-            endingBefore: "private func attemptChainedSurrenderAutoRecoveryIfNeeded(")
+            startingAt: "private func chainedAutoRecoveryRemainsViable(generation: UInt64, pathEpoch: UInt64) -> Bool {",
+            endingBefore: "func attemptChainedSurrenderAutoRecoveryIfNeeded(")
         XCTAssertTrue(
             viable.contains("latestMonitoredPathIsSatisfied")
                 && viable.contains("generation == tunnelLifecycleGeneration"),

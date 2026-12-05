@@ -15,7 +15,11 @@ public struct DNSResolverRuntimePlan: Equatable, Sendable {
     /// The saved canonical tier supplying this plan's configured primary resolver.
     /// Runtime Device DNS fallback promotion keeps this origin unchanged.
     public let configuredPrimaryTier: DNSResolverTier
-    /// The effective primary transport after applying device-DNS mode and endpoint availability.
+    /// The physical tier executed first with the current Device DNS fallback mode.
+    public var effectivePrimaryTier: DNSResolverTier {
+        usesDeviceDNSFallbackMode ? .tierTwo : configuredPrimaryTier
+    }
+    /// The selected primary transport after applying the explicitly configured Device DNS mode.
     public let transport: DNSResolverTransport
     package let plainAddresses: [String]
     /// Ordered DoH endpoints used when the effective transport is DNS over HTTPS.
@@ -24,8 +28,15 @@ public struct DNSResolverRuntimePlan: Equatable, Sendable {
     public let dotEndpoints: [DNSOverTLSEndpoint]
     /// Ordered DoQ endpoints used when the effective transport is DNS over QUIC.
     public let doqEndpoints: [DNSOverQUICEndpoint]
-    /// Stable resolver identity that namespaces cached responses and in-flight coalescing.
+    /// Identity of the selected resolver transports and fallback arrangement. Use queryCacheIdentifier for answers.
     public let cacheIdentifier: String
+    /// Packet results and coalesced lookups are scoped more narrowly than reusable transports.
+    public var queryCacheIdentifier: String {
+        executionContextIdentity.map { cacheIdentifier + "|context:" + $0 } ?? cacheIdentifier
+    }
+    /// Exact network/capture/fallback admission identity captured with this plan, when provider scoped.
+    /// Query execution compares this value with current context before resetting or consulting cache.
+    public let executionContextIdentity: String?
     /// Captured device-resolver strings; recognized families are ordered for the network and other strings may remain.
     public let deviceDNSFallbackAddresses: [String]
     package let shouldFallbackToDeviceDNS: Bool
@@ -74,6 +85,31 @@ public struct DNSResolverRuntimePlan: Equatable, Sendable {
     // fallback (when no resolver is selected) and this constant can't drift.
     package static var defaultEncryptedFallbackEndpoint: DNSOverHTTPSEndpoint { DNSResolverPreset.quad9UnfilteredDoH.dohEndpoint! }
 
+    /// Namespaces cache/coalescing by current network and fallback admission without changing
+    /// the user's tier choices or endpoint identities. Only the outer provider plan is cached.
+    public func appendingExecutionContext(_ identity: String) -> DNSResolverRuntimePlan {
+        DNSResolverRuntimePlan(
+            transport: transport, plainAddresses: plainAddresses,
+            dohEndpoints: dohEndpoints, dotEndpoints: dotEndpoints, doqEndpoints: doqEndpoints,
+            cacheIdentifier: cacheIdentifier,
+            deviceDNSFallbackAddresses: deviceDNSFallbackAddresses,
+            shouldFallbackToDeviceDNS: shouldFallbackToDeviceDNS,
+            usesDeviceDNSFallbackMode: usesDeviceDNSFallbackMode,
+            shouldFallbackToEncrypted: shouldFallbackToEncrypted,
+            encryptedFallback: encryptedFallback,
+            treatsResolverRejectionAsFallbackTrigger: treatsResolverRejectionAsFallbackTrigger,
+            configuredPrimaryTier: configuredPrimaryTier,
+            executionContextIdentity: identity)
+    }
+
+    /// Whether the remaining configured ladder contains usable Device DNS. This describes
+    /// enabled selected tiers only; current capture and physical permission are checked separately.
+    public var hasEnabledUsableDeviceDNSTier: Bool {
+        (transport == .deviceDNS && !plainAddresses.isEmpty)
+            || (shouldFallbackToDeviceDNS && !deviceDNSFallbackAddresses.isEmpty)
+            || (shouldFallbackToEncrypted && encryptedFallback?.plan.hasEnabledUsableDeviceDNSTier == true)
+    }
+
     /// This plan with its plain-DNS addresses narrowed to `admitted`, or `nil` when a plain-DNS
     /// plan has nothing admitted left to ask.
     ///
@@ -88,12 +124,10 @@ public struct DNSResolverRuntimePlan: Equatable, Sendable {
     /// ORDER IS PRESERVED, not re-derived: `make` has already ordered these for the current
     /// network kind, and re-sorting by the admitted set's order would undo that.
     ///
-    /// NIL ONLY FOR AN ADDRESS-ROUTED PLAN — `.plainDNS` and, since PR #592, `.deviceDNS`. For
-    /// both, `plainAddresses` IS the route: emptied, the plan has nowhere to send the query, and
-    /// nil is the honest answer ("no second opinion to ask") rather than a plan that fails at the
-    /// socket. An encrypted plan's addresses are its degradation path, not its primary route, so
-    /// emptying them narrows where a degraded query may go without removing the endpoints the
-    /// rung actually resolves through.
+    /// An address-routed primary with nothing admitted is retained when its independently
+    /// selected T2 can still run. Removing the whole plan would silently delete that usable
+    /// fallback. Without a lower tier, nil still honestly describes no second opinion.
+    /// An encrypted plan's numeric bootstrap addresses never authorize a plain-DNS downgrade.
     ///
     /// A `.deviceDNS` plan can lose its last address here even when the caller saw a non-empty
     /// admitted set: `make` orders and filters the live capture for the current network kind, so
@@ -103,7 +137,8 @@ public struct DNSResolverRuntimePlan: Equatable, Sendable {
     public func restrictingPlainAddresses(to admitted: [String]) -> DNSResolverRuntimePlan? {
         let allowed = Set(admitted)
         let kept = plainAddresses.filter { allowed.contains($0) }
-        if transport == .plainDNS || transport == .deviceDNS, kept.isEmpty { return nil }
+        if transport == .plainDNS || transport == .deviceDNS, kept.isEmpty,
+            !shouldFallbackToDeviceDNS && encryptedFallback == nil { return nil }
         return DNSResolverRuntimePlan(
             transport: transport,
             plainAddresses: kept,
@@ -117,7 +152,8 @@ public struct DNSResolverRuntimePlan: Equatable, Sendable {
             shouldFallbackToEncrypted: shouldFallbackToEncrypted,
             encryptedFallback: encryptedFallback,
             treatsResolverRejectionAsFallbackTrigger: treatsResolverRejectionAsFallbackTrigger,
-            configuredPrimaryTier: configuredPrimaryTier)
+            configuredPrimaryTier: configuredPrimaryTier,
+            executionContextIdentity: executionContextIdentity)
     }
 
     /// This plan with its DEVICE-DNS FALLBACK addresses narrowed to `admitted`.
@@ -160,7 +196,8 @@ public struct DNSResolverRuntimePlan: Equatable, Sendable {
             shouldFallbackToEncrypted: shouldFallbackToEncrypted,
             encryptedFallback: encryptedFallback,
             treatsResolverRejectionAsFallbackTrigger: treatsResolverRejectionAsFallbackTrigger,
-            configuredPrimaryTier: configuredPrimaryTier)
+            configuredPrimaryTier: configuredPrimaryTier,
+            executionContextIdentity: executionContextIdentity)
     }
 
     package init(
@@ -179,8 +216,10 @@ public struct DNSResolverRuntimePlan: Equatable, Sendable {
         // into a DoH fallback plan when `encryptedFallback` isn't supplied directly.
         encryptedFallbackEndpoints: [DNSOverHTTPSEndpoint] = [],
         treatsResolverRejectionAsFallbackTrigger: Bool = false,
-        configuredPrimaryTier: DNSResolverTier = .tierOne
+        configuredPrimaryTier: DNSResolverTier = .tierOne,
+        executionContextIdentity: String? = nil
     ) {
+        self.executionContextIdentity = executionContextIdentity
         self.configuredPrimaryTier = configuredPrimaryTier
         self.transport = transport
         self.plainAddresses = plainAddresses
@@ -239,7 +278,8 @@ public struct DNSResolverRuntimePlan: Equatable, Sendable {
             shouldFallbackToEncrypted: shouldFallbackToEncrypted,
             encryptedFallback: encryptedFallback,
             treatsResolverRejectionAsFallbackTrigger: shouldFallbackToEncrypted && deviceResolverWedged,
-            configuredPrimaryTier: configuredPrimaryTier
+            configuredPrimaryTier: configuredPrimaryTier,
+            executionContextIdentity: executionContextIdentity
         )
     }
 
@@ -298,10 +338,34 @@ public struct DNSResolverRuntimePlan: Equatable, Sendable {
             resolver.ipv4Servers + resolver.ipv6Servers,
             networkKind: networkKind
         )
-        let defaultPlainFallback = DNSResolverPreset.google.ipv4Servers + DNSResolverPreset.google.ipv6Servers
+        // The saved T2 choice owns promotion as well as per-query fallback. Restored legacy
+        // fields can retain both fallback booleans; the explicit alternative already wins in
+        // ResolverTierTwo and must not be replaced by an unselected Device resolver here.
+        // Resolve the selection independently of a probe's per-query fallback permission:
+        // an already active global Device mode still applies unless explicitly ignored.
+        // pinned: DNSResolverRuntimePlanTests.testRestoredExplicitAlternativeWinsOverStaleDeviceFallbackFlag
+        // pinned: DNSResolverRuntimePlanTests.testRestoredLegacyDormantAlternativeStillPermitsDeviceFallbackPromotion
+        // pinned: DNSResolverRuntimePlanTests.testRestoredExplicitDeviceAlternativeCanPromoteOnlyTheTerminalDeviceTier
+        let resolvedFallbackResolver = encryptedFallbackResolver ?? .quad9UnfilteredDoH
+        let selectedTierTwo = ResolverTierTwo.resolve(
+            primaryTransport: resolver.transport,
+            effectiveTransport: resolver.transport,
+            fallbackToDeviceDNS: fallbackToDeviceDNS,
+            usesEncryptedDeviceDNSFallback: usesEncryptedDeviceDNSFallback,
+            usesExplicitDNSTiers: usesExplicitDNSTiers,
+            encryptedFallbackResolver: resolvedFallbackResolver,
+            allowsQueryFallback: true,
+            hasDeviceDNSAddresses: !orderedDeviceDNSAddresses.isEmpty)
+        let selectedDeviceTier: Bool
+        switch selectedTierTwo {
+        case .deviceDNS: selectedDeviceTier = true
+        case .resolver(let preset): selectedDeviceTier = preset.transport == .deviceDNS
+        case .none: selectedDeviceTier = false
+        }
         let usesDeviceDNSFallbackMode = !ignoresDeviceDNSFallbackMode
             && deviceDNSFallbackModeActive
-            && fallbackToDeviceDNS
+            && configuredPrimaryTier != .tierTwo
+            && selectedDeviceTier
             && resolver.transport != .deviceDNS
             && !orderedDeviceDNSAddresses.isEmpty
 
@@ -317,13 +381,13 @@ public struct DNSResolverRuntimePlan: Equatable, Sendable {
             dohEndpoints = []
             dotEndpoints = []
             doqEndpoints = []
-        } else if resolver.transport == .dnsOverHTTPS, !resolver.dohEndpoints.isEmpty {
+        } else if resolver.transport == .dnsOverHTTPS {
             effectiveTransport = .dnsOverHTTPS
-            effectivePlainAddresses = resolverPlainAddresses.isEmpty ? defaultPlainFallback : resolverPlainAddresses
+            effectivePlainAddresses = resolverPlainAddresses
             dohEndpoints = resolver.dohEndpoints
             dotEndpoints = []
             doqEndpoints = []
-        } else if resolver.transport == .dnsOverTLS, !resolver.dotEndpoints.isEmpty {
+        } else if resolver.transport == .dnsOverTLS {
             effectiveTransport = .dnsOverTLS
             let bootstrapAddresses = orderedResolverAddresses(
                 resolver.dotEndpoints.flatMap(\.allBootstrapServers),
@@ -333,7 +397,7 @@ public struct DNSResolverRuntimePlan: Equatable, Sendable {
             dohEndpoints = []
             dotEndpoints = resolver.dotEndpoints
             doqEndpoints = []
-        } else if resolver.transport == .dnsOverQUIC, !resolver.doqEndpoints.isEmpty {
+        } else if resolver.transport == .dnsOverQUIC {
             effectiveTransport = .dnsOverQUIC
             let bootstrapAddresses = orderedResolverAddresses(
                 resolver.doqEndpoints.flatMap(\.allBootstrapServers),
@@ -345,7 +409,7 @@ public struct DNSResolverRuntimePlan: Equatable, Sendable {
             doqEndpoints = resolver.doqEndpoints
         } else {
             effectiveTransport = .plainDNS
-            effectivePlainAddresses = resolverPlainAddresses.isEmpty ? defaultPlainFallback : resolverPlainAddresses
+            effectivePlainAddresses = resolverPlainAddresses
             dohEndpoints = []
             dotEndpoints = []
             doqEndpoints = []
@@ -369,16 +433,10 @@ public struct DNSResolverRuntimePlan: Equatable, Sendable {
         // Defaulting to Quad9 DoH (when no fallback resolver is passed) keeps resolver-based
         // callers producing the prior behaviour.
         // pinned: ResolverTierTwoTests.testTheTwoLegsAreTheSameTierAndNeverArmTogether
-        let resolvedFallbackResolver = encryptedFallbackResolver ?? .quad9UnfilteredDoH
-        let tierTwo = ResolverTierTwo.resolve(
-            primaryTransport: resolver.transport,
-            effectiveTransport: effectiveTransport,
-            fallbackToDeviceDNS: fallbackToDeviceDNS,
-            usesEncryptedDeviceDNSFallback: usesEncryptedDeviceDNSFallback,
-            usesExplicitDNSTiers: usesExplicitDNSTiers,
-            encryptedFallbackResolver: resolvedFallbackResolver,
-            allowsQueryFallback: allowsQueryFallback,
-            hasDeviceDNSAddresses: !orderedDeviceDNSAddresses.isEmpty)
+        // A promoted or solely enabled canonical T2 is terminal. Do not advertise a lower
+        // leg, prewarm its endpoints or namespace the cache with a route execution cannot use.
+        let tierTwo: ResolverTierTwo = allowsQueryFallback && !usesDeviceDNSFallbackMode
+            && configuredPrimaryTier != .tierTwo ? selectedTierTwo : .none
         let shouldFallbackToDeviceDNS = tierTwo == .deviceDNS
         // A Device-DNS *primary* (the configured preset, not the device-DNS-fallback mode) gets a
         // per-query encrypted fallback so a wedged local resolver doesn't strand the user. Opt-in

@@ -773,6 +773,75 @@ test.each(['Read access changed.','Authentication cancelled.'])('cancelled revie
 
 const toolbarItems=(side:'Left'|'Right'='Right')=>[...mockSetOptions.mock.calls].reverse().find(([options])=>options[`unstable_header${side}Items`])![0][`unstable_header${side}Items`]();
 
+test('active filter preparation starts once after Review has closed and unmounted',async()=>{
+  const stack=['Filters','Filter','Review'];
+  mockGoBack.mockImplementation(()=>stack.pop());
+  let finishApply!:(value:null)=>void;
+  const command=jest.fn((input:AppCommand)=>input.type==='filter.apply'
+    ?new Promise(resolve=>{finishApply=resolve;}):Promise.resolve('review-token'));
+  const app={command} as unknown as AppStore;
+  const live=editingSnapshot();
+  const view=render(<Provider live={live} app={app}><ReviewScreen/></Provider>);
+  try {
+    await waitFor(()=>expect(screen.getByRole('button',{name:'Confirm changes'})).toBeEnabled());
+    fireEvent.press(screen.getByRole('button',{name:'Confirm changes'}));
+    expect(stack).toEqual(['Filters','Filter']);
+    expect(command.mock.calls.some(([input])=>input.type==='filter.apply')).toBe(false);
+    const transition=[...mockNavigationListeners.get('transitionEnd')??[]] as unknown as ((event:{data:{closing:boolean}})=>void)[];
+    expect(transition).toHaveLength(1);
+    // Opening events do not authorize preparation. The closing completion is
+    // delivered by native-stack even after React has removed the review body.
+    act(()=>transition[0]!({data:{closing:false}}));
+    expect(command.mock.calls.some(([input])=>input.type==='filter.apply')).toBe(false);
+    view.unmount();
+    await act(async()=>transition[0]!({data:{closing:true}}));
+    expect(command).toHaveBeenLastCalledWith({type:'filter.apply',id:'active',review:'review-token'});
+    expect(mockNavigationListeners.get('transitionEnd')?.size??0).toBe(0);
+    await act(async()=>finishApply(null));
+    await act(async()=>transition[0]!({data:{closing:true}}));
+    expect(command.mock.calls.filter(([input])=>input.type==='filter.apply')).toHaveLength(1);
+    expect(mockGoBack).toHaveBeenCalledTimes(1);
+    expect(stack).toEqual(['Filters','Filter']);
+  } finally {view.unmount();mockGoBack.mockReset();}
+});
+
+test.each([true,false])('a missed close event checks whether Review actually left the stack (dismissed %s)',async dismissed=>{
+  jest.useFakeTimers();
+  const command=jest.fn(async(input:AppCommand)=>input.type==='filter.apply'?null:'review-token');
+  mockGetState.mockReturnValue({routes:[{key:dismissed?'filter-detail':'source-route'}]});
+  const view=render(<Provider live={editingSnapshot()} app={{command} as unknown as AppStore}><ReviewScreen/></Provider>);
+  try {
+    await waitFor(()=>expect(screen.getByRole('button',{name:'Confirm changes'})).toBeEnabled());
+    fireEvent.press(screen.getByRole('button',{name:'Confirm changes'}));
+    const [lateEvent]=[...mockNavigationListeners.get('transitionEnd')!] as unknown as ((event:{data:{closing:boolean}})=>void)[];
+    if(dismissed)view.unmount();
+    await act(async()=>jest.advanceTimersByTime(2000));
+    await act(async()=>lateEvent!({data:{closing:true}}));
+    expect(command.mock.calls.filter(([request])=>request.type==='filter.apply')).toHaveLength(dismissed?1:0);
+    expect(mockNavigationListeners.get('transitionEnd')?.size??0).toBe(0);
+    if(!dismissed)expect(screen.getByRole('button',{name:'Confirm changes'})).toBeEnabled();
+  }finally{view.unmount();jest.useRealTimers();}
+});
+
+test.each([['Save failed; try again.',true],['Read access changed.',false],['Authentication cancelled.',false]] as const)('a dismissed active review handles a rejected apply without reopening an empty sheet (%s)',async(message,showsError)=>{
+  const alert=jest.spyOn(Alert,'alert').mockImplementation(()=>{});
+  const command=jest.fn(async(input:AppCommand)=>{if(input.type==='filter.apply')throw Error(message);return 'review-token';});
+  const live=editingSnapshot();const app={command} as unknown as AppStore;
+  const view=render(<Provider live={live} app={app}><ReviewScreen/></Provider>);
+  try {
+    await waitFor(()=>expect(screen.getByRole('button',{name:'Confirm changes'})).toBeEnabled());
+    fireEvent.press(screen.getByRole('button',{name:'Confirm changes'}));
+    const transition=[...mockNavigationListeners.get('transitionEnd')??[]] as unknown as ((event:{data:{closing:boolean}})=>void)[];
+    view.unmount();
+    await act(async()=>transition.forEach(listener=>listener({data:{closing:true}})));
+    expect(command).toHaveBeenLastCalledWith({type:'filter.apply',id:'active',review:'review-token'});
+    if(showsError)expect(alert).toHaveBeenCalledWith(localized("Couldn't save"),message,undefined,undefined);
+    else expect(alert).not.toHaveBeenCalled();
+    expect(mockNavigate).not.toHaveBeenCalled();
+    expect(live.session.editing).toBe(true);
+  }finally{view.unmount();alert.mockRestore();}
+});
+
 test.each([true,false])('inactive save returns exactly to its detail when snapshot arrives first: %s',async(snapshotFirst)=>{
   const stack=['Your filters','Core','Review'];
   mockGoBack.mockImplementation(()=>stack.pop());
@@ -1542,7 +1611,7 @@ test('Live Activity pause uses the native stepper range and preserves a non-pres
   expect(command.mock.calls.filter(([event])=>event.type!=='haptic')).toHaveLength(2);
 });
 
-test('filter review can retry a failed save and obtains a new token when the active filter changes',async()=>{
+test('inactive filter review can retry a failed save and obtains a new token when the active filter changes',async()=>{
   let tokens=0;let attempts=0;
   const command=jest.fn(async (request:{type:string})=>{
     if(request.type==='filter.review')return `token-${++tokens}`;
@@ -1550,6 +1619,7 @@ test('filter review can retry a failed save and obtains a new token when the act
     return null;
   });
   const app={command} as unknown as AppStore;const live=editingSnapshot();
+  live.session.activeFilterID='another-filter';
   const view=render(<Provider app={app} live={live}><ReviewScreen/></Provider>);
   const confirm=()=>screen.getByRole('button',{name:'Confirm changes'});
   await waitFor(()=>expect(confirm()).toBeEnabled());
@@ -3243,7 +3313,7 @@ test.each([false,true])('full-tunnel fallback keeps saved preference %s editable
   const view=render(<Provider live={live} app={app}><VPNChainingScreen/></Provider>);
   const toggle=screen.UNSAFE_getAllByType(Toggle).find(row=>row.props.title==='Use Lava DNS settings as fallback')!;
   expect(toggle.props.disabled).toBe(false);expect(toggle.props.value).toBe(fallback);
-  const note='Uses your DNS settings outside the VPN when needed. Full-tunnel VPNs don’t use fallback.';
+  const note='Uses your enabled DNS choices when VPN DNS cannot answer. Known Wi-Fi sign-in pages can use Device DNS when enabled. Full-tunnel VPNs keep DNS inside the VPN.';
   expect(screen.getByText(note)).toBeOnTheScreen();
   await act(async()=>toggle.props.onChange(!fallback));
   expect(command).toHaveBeenCalledWith({type:'vpn.toggle',key:'fallback',value:!fallback});

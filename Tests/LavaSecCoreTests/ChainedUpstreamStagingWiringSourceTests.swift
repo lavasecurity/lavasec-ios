@@ -228,7 +228,7 @@ final class ChainedUpstreamStagingWiringSourceTests: XCTestCase {
     func testTheFallbackControlKeepsItsStaticExplanationAcrossReconciliation() throws {
         let source = try readSource(.reactNativeVPNChainingScreen)
         XCTAssertTrue(source.contains("title=\"Use Lava DNS settings as fallback\""))
-        XCTAssertTrue(source.contains("note=\"Uses your DNS settings outside the VPN when needed. Full-tunnel VPNs don’t use fallback.\""))
+        XCTAssertTrue(source.contains("note=\"Uses your enabled DNS choices when VPN DNS cannot answer. Known Wi-Fi sign-in pages can use Device DNS when enabled. Full-tunnel VPNs keep DNS inside the VPN.\""))
         XCTAssertFalse(source.contains("fallbackStatus("))
     }
 
@@ -284,25 +284,14 @@ final class ChainedUpstreamStagingWiringSourceTests: XCTestCase {
     /// Copy contradicting the gate is worse than no copy — it sends the user to enable a fallback
     /// that will never be queried — and no compiler can catch it, which is what earns a pin.
     ///
-    /// THE FOOTER IS NOW TWO CLAUSES, and the pins moved with it. Six clauses became two once the
-    /// toggle beside it started carrying the consent; what stayed is the pair a reader cannot get
-    /// from the control itself — the split-tunnel limit and the egress. The per-transport
-    /// sentence went with the trim (founder: too verbose), so the "unencrypted" pin is gone. That
-    /// is a real narrowing of plan D1's disclosure, recorded here rather than lost: the exposure
-    /// differs between an encrypted pick, a plain pick and Device DNS, and "your network can see
-    /// them" is true of all three and specific to none.
-    ///
-    /// Every claim the previous footer made was falsified by PR #590 — "still inside the tunnel,
-    /// so nothing leaks", "Plain IPv4 only", and "one that carries all your traffic always does",
-    /// which is now exactly inverted. A user opting in on that text was told the opposite of the
-    /// privacy and routing behaviour they were agreeing to (Codex, PR #590).
-    ///
-    /// Pinned as a source test because the footer lives in the app target, out of reach of the
-    /// package suite, and because the failure mode is a TRUE-looking sentence rather than a crash.
+    /// Stable consent copy explains enabled choices, the scoped Device DNS portal exception,
+    /// and full-tunnel confinement (infra PR #340). It does not claim all split DNS sockets
+    /// bypass profile AllowedIPs; actual egress still follows each tier's admitted route.
     func testTheAlternativeDNSFooterStatesTheEgressAndItsLimit() throws {
         let source = try readSource(.reactNativeVPNChainingScreen)
-        XCTAssertTrue(source.contains("Uses your DNS settings outside the VPN when needed."))
-        XCTAssertTrue(source.contains("Full-tunnel VPNs don’t use fallback."))
+        XCTAssertTrue(source.contains("Uses your enabled DNS choices when VPN DNS cannot answer."))
+        XCTAssertTrue(source.contains("Known Wi-Fi sign-in pages can use Device DNS when enabled."))
+        XCTAssertTrue(source.contains("Full-tunnel VPNs keep DNS inside the VPN."))
         XCTAssertFalse(source.contains("always does"))
     }
 

@@ -527,6 +527,9 @@ public final class ChainedOutageDriver: @unchecked Sendable {
     private let onHealthyForwarding:
         (@Sendable (@escaping @Sendable (Bool) -> Void) -> Void)?
     private let onRunnerChanged: (@Sendable () -> Void)?
+    private let onSessionEnded: (@Sendable (ChainedSessionEndDiagnostic) -> Void)?
+    private var lastAuthenticatedPeerSampleAt: Int?
+    private var lastForwardingSampleAt: Int?
     private var hasObservedHealthyForwarding = false
     private var healthyForwardingReportIsInFlight = false
     private var didReportHealthyForwarding = false
@@ -803,7 +806,9 @@ public final class ChainedOutageDriver: @unchecked Sendable {
         /// Called on the ENGINE queue whenever the live runner is adopted, rebuilt or retired, so
         /// a consumer whose value must follow the runner's lifetime can refresh it promptly
         /// instead of waiting for the next poll. Must not block — hop off the queue.
-        onRunnerChanged: (@Sendable () -> Void)? = nil
+        onRunnerChanged: (@Sendable () -> Void)? = nil,
+        /// Runs on the engine queue before teardown; observers must hop before performing I/O.
+        onSessionEnded: (@Sendable (ChainedSessionEndDiagnostic) -> Void)? = nil
     ) {
         self.engineQueue = engineQueue
         self.clock = clock
@@ -813,6 +818,7 @@ public final class ChainedOutageDriver: @unchecked Sendable {
         self.surrender = onSurrender
         self.onHealthyForwarding = onHealthyForwarding
         self.onRunnerChanged = onRunnerChanged
+        self.onSessionEnded = onSessionEnded
         lastInboundDataAtSeconds = clock.nowSeconds()
     }
 
@@ -823,6 +829,8 @@ public final class ChainedOutageDriver: @unchecked Sendable {
         engineQueue.run {
             guard !self.isRetired else { return }
             self.runner = runner
+            self.lastAuthenticatedPeerSampleAt = nil
+            self.lastForwardingSampleAt = nil
             self.setupRequiresPostWakePeerEvidence = false
             self.verificationForwardingBaseline = nil
             self.unavailableWakeBaselineSession = nil
@@ -1979,6 +1987,7 @@ public final class ChainedOutageDriver: @unchecked Sendable {
         if isOffline { return .offline }
         if isQuiesced || runner == nil || unavailableWakeBaselineSession == sessionGeneration || supervisor.isTimingAnOutage
             || rebindConfirmation != nil || settledPathRecovery != nil { return .recovering }
+        if setupRequiresPostWakePeerEvidence { return .revalidating }
         return .normal
     }
 
@@ -2111,8 +2120,12 @@ public final class ChainedOutageDriver: @unchecked Sendable {
         let sample = takeLivenessSampleReportingForwarding()
         // The existing authenticated-peer bit includes a response to our forced handshake,
         // and excludes cookie replies/replayed initiations. It verifies setup, never forwarding.
-        if sample.sawAuthenticatedPeerDatagram { setupRequiresPostWakePeerEvidence = false }
+        if sample.sawAuthenticatedPeerDatagram {
+            lastAuthenticatedPeerSampleAt = now
+            setupRequiresPostWakePeerEvidence = false
+        }
         if sample.sawInboundData {
+            lastForwardingSampleAt = now
             lastInboundDataAtSeconds = now
         }
 
@@ -2523,6 +2536,8 @@ public final class ChainedOutageDriver: @unchecked Sendable {
         }
         // ---- C1 discharged. Everything below may fail, throw, or never happen. ----
 
+        lastAuthenticatedPeerSampleAt = nil
+        lastForwardingSampleAt = nil
         let built: ChainedSessionDriving
         do {
             built = try source.makeSession(engineQueue: engineQueue, events: self)
@@ -2564,6 +2579,7 @@ public final class ChainedOutageDriver: @unchecked Sendable {
     /// The mirror of the C1 step, and equally indivisible.
     private func finishAttempt(cause: ChainedSessionEndCause, atSeconds now: Int) {
         engineQueue.requireOnQueue()
+        recordSessionEnd(cause)
         counters.sessionEndCount += 1
         // A SESSION CAN DIE WITH NO OUTAGE IN PROGRESS — an idle rekey expiring, or the first
         // tick after a long sleep reporting `connectionExpired`. The supervisor guards `action`
@@ -2593,6 +2609,14 @@ public final class ChainedOutageDriver: @unchecked Sendable {
         // nothing else happening. The started clock is what made it look handled.
         // pinned: ChainedOutageDriverTests.testASessionDyingOutsideAnOutageAfterAnEarlierOneStillAttempts
         act(on: supervisor.action(atSeconds: now, endedBy: (cause, lastRetiredReceipt)))
+    }
+
+    private func recordSessionEnd(_ cause: ChainedSessionEndCause) {
+        let now = clock.nowSeconds()
+        onSessionEnded?(.init(cause: cause, runtimeCondition: runtimeConditionOnQueue,
+            sessionGeneration: sessionGeneration, verificationEpoch: verificationEpoch,
+            lastPeerEvidenceAgeSeconds: lastAuthenticatedPeerSampleAt.map { max(0, now - $0) },
+            lastForwardingEvidenceAgeSeconds: lastForwardingSampleAt.map { max(0, now - $0) }))
     }
 
     private func retireLiveAttempt() {
@@ -2701,6 +2725,7 @@ extension ChainedOutageDriver: ChainedSessionEvents {
         // pinned: ChainedOutageDriverTests.testASessionEndDeliveredAfterSleepBeganDecidesNothing
         // pinned: ChainedOutageDriverTests.testAWakeRebuildsARunnerThatEndedWhileSuspended
         guard !isQuiesced else {
+            recordSessionEnd(cause)
             counters.sessionEndCount += 1
             absorbRunnerTallies()
             runner?.shutdown()

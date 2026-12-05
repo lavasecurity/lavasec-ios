@@ -56,6 +56,7 @@ enum ResolverSmokeEvidenceReducer {
     ) -> ResolverHealthTransition {
         let previousSmokeSucceeded = state.session.lastDNSSmokeProbeSucceeded
         let wasFallbackModeActive = state.episode.deviceDNSFallbackModeActive
+        state.session.lastDNSSmokeProbeFailureReason = nil
         state.session.lastDNSSmokeProbeSucceeded = true
         state.session.dnsSmokeProbeSuccessCount += 1
         state.episode.consecutiveSmokeProbeFailureCount = 0
@@ -154,6 +155,7 @@ enum ResolverSmokeEvidenceReducer {
         projectingOnto snapshot: TunnelHealthSnapshot
     ) -> ResolverHealthTransition {
         let wasFallbackModeActive = state.episode.deviceDNSFallbackModeActive
+        state.session.lastDNSSmokeProbeFailureReason = nil
         state.session.lastDNSSmokeProbeSucceeded = true
         state.session.dnsSmokeProbeSuccessCount += 1
         state.episode.consecutiveSmokeProbeFailureCount = 0
@@ -278,6 +280,7 @@ enum ResolverSmokeEvidenceReducer {
         case .transport(let reason):
             failureReason = reason
         }
+        state.session.lastDNSSmokeProbeFailureReason = failureReason
         state.episode.lastFailureReason = failureReason
         state.session.lastUpstreamFailureAt = evidence.occurredAt
         state.episode.consecutiveUpstreamFailureCount += 1

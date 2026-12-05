@@ -712,8 +712,12 @@ public struct BugReportDebugLogEntry: Equatable, Codable, Sendable {
     }
 
     private static let allowedDetailKeys: Set<String> = [
+        // DNS-profile preparation stages contain only fixed labels and numeric system error codes.
+        "wifiStage", "cellularStage", "delaySeconds",
         // Canonical tier and typed repair labels only; no endpoint or queried name.
         "tier", "recoveryKind",
+        // Internet evidence uses a local ordinal, never an SSID, IP or user destination.
+        "pathEpoch",
         // OS routing-policy booleans from the installed tunnel protocol; no network identifiers.
         "enforceRoutes", "includeAllNetworks", "excludeLocalNetworks",
         // ── Chained-tunnel telemetry ──────────────────────────────────────────────────────
@@ -776,6 +780,8 @@ public struct BugReportDebugLogEntry: Equatable, Codable, Sendable {
         "rebindUnconfirmedCount",
         "offlinePathCount", "pathRecoveryCount", "coalescedPathRecoveryCount",
         "selfHealResumeCount", "stoodDownCount", "sessionEndCount", "startedAttemptCount",
+        "failureOrigin", "runtimeCondition", "sessionGeneration", "verificationEpoch",
+        "lastPeerEvidenceAgeSeconds", "lastForwardingEvidenceAgeSeconds",
         "suppressionPersisted",
         // Recovery-window shape: how long until DNS came back after a cold start or a roam.
         "elapsedMs", "firstAnswerMs", "dnsAnsD", "dnsUnansD",

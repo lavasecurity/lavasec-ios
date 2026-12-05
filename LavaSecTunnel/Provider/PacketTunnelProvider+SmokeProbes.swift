@@ -584,7 +584,7 @@ extension PacketTunnelProvider {
                     reason,
                     pendingResolverIdentifier
                 )
-                writeServerFailures(for: pendingResponses, reason: reason)
+                replayPendingAfterResolverChange(pendingResponses, reason: reason)
 
             case .clearDeviceDNSRecaptureRestartPending:
                 // Compatibility effect: scoped tier evidence now owns recapture admission.

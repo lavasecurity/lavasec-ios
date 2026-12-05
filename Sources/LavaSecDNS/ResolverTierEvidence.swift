@@ -36,12 +36,17 @@ public struct ResolverTierEvidence: Equatable, Sendable {
         /// Actual queried addresses covered by the active upstream's routes.
         public let profileCoveredAddresses: [String]
 
+        /// In-place rereads exhausted after a real handoff and retained addresses predate it.
+        public let permitsRetainedRouteRepair: Bool
+
         /// Captures the provider's current route, network and filtering admission facts.
         public init(
             lifecycle: UInt64, latchEpoch: UInt64?, pathEpoch: Int,
             physicalRungPermitted: Bool, networkPathSatisfied: Bool, snapshotAvailable: Bool,
-            currentDeviceDNSAddresses: [String], profileCoveredAddresses: [String]
+            currentDeviceDNSAddresses: [String], profileCoveredAddresses: [String],
+            permitsRetainedRouteRepair: Bool = false
         ) {
+            self.permitsRetainedRouteRepair = permitsRetainedRouteRepair
             self.lifecycle = lifecycle
             self.latchEpoch = latchEpoch
             self.pathEpoch = pathEpoch
@@ -85,6 +90,17 @@ public struct ResolverTierEvidence: Equatable, Sendable {
     public let sendSequence: UInt64?
     /// Raw reply observation order, retained while a slower lower tier finishes.
     public private(set) var replySequence: UInt64?
+    /// Full EDNS response code observed on this leg, before another tier's reply is selected.
+    public let responseCode: UInt16?
+    /// Whether strict inspection found a requested-family terminal address on this leg.
+    public let terminalAddressPresent: Bool
+    /// Strict reply class when the issuing query was available; contains no domain or endpoint names.
+    public let responseKind: DNSFallbackResponse.Kind?
+    /// Last local outcome when this leg sent nothing and received no response; telemetry only, never peer-failure evidence.
+    public let localRefusalReason: ResolverAttemptOutcome?
+    /// Whether this leg's executor evaluated any endpoint, including an unsent local refusal.
+    /// This activity fact never establishes a wire attempt or resolver failure.
+    public let executionAttempted: Bool
 
     /// Creates already-classified evidence for a leg whose execution identity is known.
     public init(
@@ -93,7 +109,9 @@ public struct ResolverTierEvidence: Equatable, Sendable {
         originatingLatchEpoch: UInt64?, pathEpoch: Int?, resolverAddresses: [String],
         attemptCount: Int, failureReason: ResolverAttemptOutcome? = nil,
         isResolverRejection: Bool = false, sendSequence: UInt64? = nil,
-        replySequence: UInt64? = nil
+        replySequence: UInt64? = nil, responseCode: UInt16? = nil,
+        terminalAddressPresent: Bool = false, responseKind: DNSFallbackResponse.Kind? = nil,
+        localRefusalReason: ResolverAttemptOutcome? = nil, executionAttempted: Bool? = nil
     ) {
         self.tier = tier
         self.resolverKind = resolverKind
@@ -109,23 +127,57 @@ public struct ResolverTierEvidence: Equatable, Sendable {
         self.isResolverRejection = isResolverRejection
         self.sendSequence = sendSequence
         self.replySequence = replySequence
+        self.responseCode = responseCode
+        self.terminalAddressPresent = terminalAddressPresent
+        self.responseKind = responseKind
+        self.localRefusalReason = localRefusalReason
+        self.executionAttempted = executionAttempted ?? (attemptCount > 0 || localRefusalReason != nil)
     }
 
     /// Classifies a raw leg before another leg's attempts or response are merged into it.
+    /// Supplying `matchingQuery` applies strict identity, typed-address and EDE validation
+    /// before service credit. The nil default preserves callers that already sealed their reply.
     public init(
         tier: DNSResolverTier, resolverKind: ResolverKind, egress: Egress,
-        result: DNSResolutionResult, originatingLifecycle: UInt64,
+        result: DNSResolutionResult, matchingQuery: Data? = nil, originatingLifecycle: UInt64,
         originatingLatchEpoch: UInt64?, observationPathEpoch: Int? = nil
     ) {
         let wireAttempts = result.attempts.filter { $0.outcome.reachedTheWire }
-        let abandoned = result.attempts.contains { $0.outcome.endsTheResolutionLadder }
+        // A validated late reply ends the ladder to preserve answer policy, but only a
+        // deliberate terminal refusal abandons this observation of the resolver itself.
+        let abandoned = result.attempts.contains {
+            $0.outcome.endsTheResolutionLadder && $0.outcome.isDeliberateRefusal
+        }
+        // Deadline-expired client bytes cannot be served, but a validated reply still
+        // retires prior silence without penalizing the peer or granting a rescue.
+        // pinned: ResolverTierEvidenceTests.testReplyAfterDeadlineProvesPeerLivenessWithoutClaimingService
         let replied = wireAttempts.contains {
             $0.outcome == .success || $0.outcome == .truncatedAnswer || $0.outcome == .mismatchedResponse
+                || $0.outcome == .replyAfterDeadline
         }
-        let served = DNSResolverSmokeProbe.indicatesServedAnswer(result.response)
-        let rejection = result.response.map { _ in
-            DNSResolverSmokeProbe.indicatesResolverFailure(result.response)
-        } ?? wireAttempts.contains { $0.outcome == .mismatchedResponse }
+        let classification = matchingQuery.flatMap { query in
+            result.response.map { DNSFallbackResponse.classify($0, matching: query) }
+        }
+        let served: Bool
+        let rejection: Bool
+        if let classification {
+            switch classification.kind {
+            case .positive, .negative:
+                served = true
+                rejection = false
+            case .truncated:
+                served = false
+                rejection = false
+            case .transientFailure, .ambiguousFailure, .prohibited, .malformed, .mismatched:
+                served = false
+                rejection = true
+            }
+        } else {
+            served = DNSResolverSmokeProbe.indicatesServedAnswer(result.response)
+            rejection = result.response.map { _ in
+                DNSResolverSmokeProbe.indicatesResolverFailure(result.response)
+            } ?? wireAttempts.contains { $0.outcome == .mismatchedResponse }
+        }
         let outcome: Outcome
         if abandoned || wireAttempts.isEmpty {
             outcome = .notAttempted
@@ -137,22 +189,26 @@ public struct ResolverTierEvidence: Equatable, Sendable {
             outcome = .failure
         }
 
-        let wireEpochs = wireAttempts.compactMap(\.pathEpoch)
-        let wireSequences = wireAttempts.compactMap(\.sendSequence)
-        let sendSequence = !wireAttempts.isEmpty && wireSequences.count == wireAttempts.count
+        let routeFailure = resolverKind == .device && egress == .physical && !result.attempts.isEmpty
+            && result.attempts.allSatisfy { $0.transport == .deviceDNS && $0.actualEgress == .physical
+                && $0.outcome == .sendFailed && $0.destinationRouteUnavailable }
+        let observed = routeFailure ? result.attempts : wireAttempts
+        let wireEpochs = observed.compactMap(\.pathEpoch)
+        let wireSequences = observed.compactMap(\.sendSequence)
+        let sendSequence = !observed.isEmpty && wireSequences.count == observed.count
             && wireSequences.allSatisfy({ $0 > 0 }) ? wireSequences.min() : nil
-        let replySequence = wireAttempts.compactMap(\.replySequence).max()
-        let actualEgresses = wireAttempts.compactMap(\.actualEgress)
+        let replySequence = observed.compactMap(\.replySequence).max()
+        let actualEgresses = observed.compactMap(\.actualEgress)
         let resolvedEgress: Egress
         if actualEgresses.isEmpty {
             resolvedEgress = egress
-        } else if actualEgresses.count == wireAttempts.count,
+        } else if actualEgresses.count == observed.count,
             let first = actualEgresses.first, actualEgresses.allSatisfy({ $0 == first }) {
             resolvedEgress = first
         } else {
             resolvedEgress = .mixed
         }
-        let strictEpoch = wireEpochs.count == wireAttempts.count
+        let strictEpoch = wireEpochs.count == observed.count
             && Set(wireEpochs).count == 1 ? wireEpochs.first : nil
         let pathEpoch: Int?
         if resolverKind == .device, resolvedEgress == .physical {
@@ -163,7 +219,7 @@ public struct ResolverTierEvidence: Equatable, Sendable {
             pathEpoch = observationPathEpoch
         }
         var addresses: [String] = []
-        for attempt in wireAttempts where !addresses.contains(attempt.address) {
+        for attempt in observed where !addresses.contains(attempt.address) {
             addresses.append(attempt.address)
         }
         self.init(
@@ -173,8 +229,21 @@ public struct ResolverTierEvidence: Equatable, Sendable {
             resolverAddresses: addresses, attemptCount: wireAttempts.count,
             failureReason: wireAttempts.last(where: { $0.outcome != .success })?.outcome,
             isResolverRejection: outcome == .answered && rejection,
-            sendSequence: sendSequence, replySequence: replySequence)
+            sendSequence: sendSequence, replySequence: replySequence,
+            responseCode: classification?.fullRCode ?? result.response.flatMap { DNSEDNS0.fullRCode(of: $0) },
+            terminalAddressPresent: (classification?.terminalAddressCount ?? 0) > 0,
+            responseKind: classification?.kind,
+            localRefusalReason: wireAttempts.isEmpty && result.response == nil ? result.attempts.last?.outcome : nil,
+            executionAttempted: !result.attempts.isEmpty)
+        lostDestinationRoutes = routeFailure
     }
+
+    /// All attempted physical Device addresses were refused by the kernel for lack of a route.
+    /// The evidence remains a local refusal with zero wire attempts and zero peer failures.
+    public private(set) var lostDestinationRoutes = false
+
+    /// Whether this leg can participate in tier-owned confirmation after live policy admission.
+    public var isDeviceRepairCandidate: Bool { outcome == .failure || lostDestinationRoutes }
 
     /// Whether this evidence belongs to the provider's current execution context.
     public func isCurrent(lifecycle: UInt64, latchEpoch: UInt64?, pathEpoch: Int) -> Bool {
@@ -203,7 +272,9 @@ public struct ResolverTierEvidence: Equatable, Sendable {
             originatingLatchEpoch: originatingLatchEpoch, pathEpoch: pathEpoch,
             resolverAddresses: resolverAddresses, attemptCount: attemptCount,
             failureReason: nil, isResolverRejection: false, sendSequence: sendSequence,
-            replySequence: replySequence)
+            replySequence: replySequence, responseCode: responseCode,
+            terminalAddressPresent: terminalAddressPresent, responseKind: responseKind,
+            localRefusalReason: localRefusalReason, executionAttempted: executionAttempted)
     }
 
     /// Whether this actual Device DNS failure can justify considering a cold recapture.
@@ -216,13 +287,14 @@ public struct ResolverTierEvidence: Equatable, Sendable {
         case .tierOne, .tierTwo: break
         }
         guard resolverKind == .device, transport == .deviceDNS, egress == .physical,
-            outcome == .failure, attemptCount > 0,
+            (outcome == .failure && attemptCount > 0) || (lostDestinationRoutes && context.permitsRetainedRouteRepair),
             context.physicalRungPermitted, context.networkPathSatisfied, context.snapshotAvailable,
             isCurrent(lifecycle: context.lifecycle, latchEpoch: context.latchEpoch, pathEpoch: context.pathEpoch),
             !resolverAddresses.isEmpty
         else { return false }
         let captured = Set(context.currentDeviceDNSAddresses)
         let covered = Set(context.profileCoveredAddresses)
+        if lostDestinationRoutes, Set(resolverAddresses) != captured.subtracting(covered) { return false }
         return resolverAddresses.allSatisfy { captured.contains($0) && !covered.contains($0) }
     }
 }
@@ -240,6 +312,7 @@ public struct ResolverTierHealth: Equatable, Sendable {
     private struct DeviceConfirmation: Equatable, Sendable {
         var lastReplySequence: UInt64?
         var hasUnorderedReply = false
+        var firstWasRouteFailure = false
         var firstFailureSendSequence: UInt64?
         var firstFailureCompletionSequence: UInt64?
         var confirmedSendSequence: UInt64?
@@ -347,11 +420,35 @@ public struct ResolverTierHealth: Equatable, Sendable {
     /// calling this method. A repair opportunity never bypasses routing or restart admission.
     @discardableResult
     public mutating func apply(
-        _ evidence: ResolverTierEvidence, at now: Date = Date(), observationSequence: UInt64? = nil
+        _ evidence: ResolverTierEvidence, at now: Date = Date(), observationSequence: UInt64? = nil,
+        permitsRetainedRouteRepair: Bool = false
     ) -> RecoveryAction {
         let index = index(for: evidence.tier)
         var state = states[index]
         let previousState = state
+        // Admission explains a local skip without rewriting an actual resolver verdict or
+        // renewing its timestamp. A local socket failure cannot invent a peer failure/repair.
+        // pinned: ResolverTierEvidenceTests.testLocalAdmissionReasonsStaySeparateFromPeerHealthAndRepair
+        // An event without its own admission reason retires an unrelated earlier reason.
+        // pinned: ResolverTierEvidenceTests.testAbandonedWireAttemptClearsPriorAdmissionWithoutRewritingPeerHealth
+        if evidence.outcome == .notAttempted,
+           let reason = Self.admissionReason(for: evidence.localRefusalReason) {
+            state.lastAdmissionReason = reason
+            state.lastAdmissionObservedAt = now
+        } else {
+            state.lastAdmissionReason = nil
+            state.lastAdmissionObservedAt = nil
+        }
+        if evidence.lostDestinationRoutes, permitsRetainedRouteRepair {
+            let action = recordDeviceFailure(evidence, observationSequence: observationSequence)
+            increment(&state.notAttemptedCount)
+            let confirmed = deviceDNSRecaptureIsConfirmed(for: evidence.tier)
+            let pending = deviceDNSConfirmationNeeded(for: evidence.tier)
+            state.recoveryKind = confirmed || pending ? .recaptureDeviceDNS : .none
+            state.recoveryStatus = confirmed ? .eligible : pending ? .waiting : .unavailable
+            states[index] = state
+            return action
+        }
         // Backoff and local refusals supply no newer resolver verdict. Preserve the last
         // actual observation and its repair so the retry wait cannot hide a failed tier.
         // pinned: ResolverTierEvidenceTests.testNeutralBackoffPreservesTheLastActualFailureAndDeferredRepair
@@ -441,9 +538,28 @@ public struct ResolverTierHealth: Equatable, Sendable {
             state.consecutiveRejectedResponseCount = previousState.consecutiveRejectedResponseCount
             state.recoveryKind = previousState.recoveryKind
             state.recoveryStatus = previousState.recoveryStatus
+            state.lastAdmissionReason = previousState.lastAdmissionReason
+            state.lastAdmissionObservedAt = previousState.lastAdmissionObservedAt
         }
         states[index] = state
         return action
+    }
+
+    private static func admissionReason(for outcome: ResolverAttemptOutcome?) -> State.AdmissionReason? {
+        switch outcome {
+        case .socketUnavailable, .sendFailed, .tunnelInterfaceUnavailable, .physicalInterfaceUnavailable:
+            return .temporarilyUnavailable
+        case .deviceDNSUnavailable: return .deviceDNSCaptureUnavailable
+        case .invalidAddress, .unsupported: return .noUsableEndpoint
+        case .backedOff: return .backedOff
+        case .refusedByEgressPolicy: return .notPermitted
+        case .resolverCapacityUnavailable, .resolverPortUnavailable: return .capacityUnavailable
+        case .expiredBeforeSend, .tierBudgetExpiredBeforeSend: return .deadlineExpired
+        case .refusedAfterLifecycleEnded, .refusedAfterLatchReplaced: return .contextChanged
+        case .success, .replyAfterDeadline, .timeout, .httpStatusFailure, .receiveFailed, .mismatchedResponse,
+             .unexpectedSourceResponse, .truncatedAnswer, nil:
+            return nil
+        }
     }
 
     // Sequence order makes concurrent client failures and UDP/TCP retries distinct from
@@ -453,13 +569,18 @@ public struct ResolverTierHealth: Equatable, Sendable {
         _ evidence: ResolverTierEvidence, observationSequence: UInt64?
     ) -> RecoveryAction {
         guard evidence.tier != .tierZero, evidence.transport == .deviceDNS,
-              evidence.attemptCount > 0,
+              evidence.attemptCount > 0 || evidence.lostDestinationRoutes,
               let send = evidence.sendSequence, send > 0,
               let completion = observationSequence, completion > send else { return .none }
         let index = index(for: evidence.tier)
         var confirmation = deviceConfirmations[index]
         guard !confirmation.hasUnorderedReply,
               confirmation.lastReplySequence.map({ send > $0 }) ?? true else { return .none }
+        if confirmation.firstWasRouteFailure != evidence.lostDestinationRoutes {
+            if let observed = confirmation.firstFailureCompletionSequence, send <= observed { return .none }
+            confirmation.clearFailures()
+        }
+        confirmation.firstWasRouteFailure = evidence.lostDestinationRoutes
         if let firstCompletion = confirmation.firstFailureCompletionSequence {
             guard send > firstCompletion else { return .none }
             confirmation.confirmedSendSequence = send

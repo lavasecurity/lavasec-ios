@@ -6,6 +6,61 @@ import LavaSecPresentation
 final class DNSResolverTierHealthPresentationTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_700_000_000)
 
+    func testLocalSocketAndCaptureSkipsExplainAdmissionWithoutClaimingRepairIsUnneeded() {
+        for (reason, text): (DNSResolverTierHealthSnapshot.AdmissionReason, String) in [
+            (.temporarilyUnavailable, "Temporarily unavailable"),
+            (.deviceDNSCaptureUnavailable, "DNS capture unavailable")
+        ] {
+            let snapshot = DNSResolverTierHealthSnapshot(tier: .tierOne, resolverKind: .device,
+                transport: .deviceDNS, lastOutcome: .notAttempted, lastObservedAt: now,
+                lastAdmissionReason: reason, lastAdmissionObservedAt: now)
+            let health = TunnelHealthSnapshot(startedAt: now.addingTimeInterval(-60),
+                updatedAt: now, dnsTierHealth: [snapshot])
+            let section = DNSResolverTierHealthPresentation.sections(health: health, isConnected: true, now: now)[1]
+            XCTAssertEqual(value("observation", in: section), "Not attempted")
+            XCTAssertEqual(value("admission", in: section), text)
+            XCTAssertEqual(value("recovery", in: section), "Not started")
+            XCTAssertEqual(value("failures", in: section), "0")
+        }
+    }
+
+    func testFreshAdmissionDoesNotRefreshOldPeerEvidenceOrChangeRealDeferredRepair() {
+        var snapshot = DNSResolverTierHealthSnapshot(tier: .tierOne, resolverKind: .device,
+            lastOutcome: .failure, lastObservedAt: now.addingTimeInterval(-91),
+            lastAdmissionReason: .temporarilyUnavailable, lastAdmissionObservedAt: now,
+            recoveryKind: .recaptureDeviceDNS, recoveryStatus: .throttled)
+        var health = TunnelHealthSnapshot(startedAt: now.addingTimeInterval(-300),
+            updatedAt: now, dnsTierHealth: [snapshot])
+        let oldPeer = DNSResolverTierHealthPresentation.sections(health: health, isConnected: true, now: now)[1]
+        XCTAssertEqual(value("observation", in: oldPeer), "Sample out of date")
+        XCTAssertEqual(value("admission", in: oldPeer), "Temporarily unavailable")
+        XCTAssertEqual(value("recovery", in: oldPeer), "Status unavailable")
+
+        snapshot.lastObservedAt = now.addingTimeInterval(-10)
+        health.dnsTierHealth = [snapshot]
+        let currentPeer = DNSResolverTierHealthPresentation.sections(health: health, isConnected: true, now: now)[1]
+        XCTAssertEqual(value("observation", in: currentPeer), "Failed")
+        XCTAssertEqual(value("admission", in: currentPeer), "Temporarily unavailable")
+        XCTAssertEqual(value("recovery", in: currentPeer), "Reconnect deferred")
+    }
+
+    func testStaleOrStoppedAdmissionNeverClaimsCurrentLocalUnavailability() {
+        for stamp in [now.addingTimeInterval(-91), now.addingTimeInterval(1)] {
+            let snapshot = DNSResolverTierHealthSnapshot(tier: .tierOne,
+                lastAdmissionReason: .deviceDNSCaptureUnavailable, lastAdmissionObservedAt: stamp)
+            let health = TunnelHealthSnapshot(startedAt: now.addingTimeInterval(-300), updatedAt: now,
+                dnsTierHealth: [snapshot])
+            let section = DNSResolverTierHealthPresentation.sections(health: health, isConnected: true, now: now)[1]
+            XCTAssertEqual(value("admission", in: section), "Status unavailable")
+        }
+        let snapshot = DNSResolverTierHealthSnapshot(tier: .tierOne,
+            lastAdmissionReason: .temporarilyUnavailable, lastAdmissionObservedAt: now)
+        let health = TunnelHealthSnapshot(startedAt: now.addingTimeInterval(-60), updatedAt: now,
+            dnsTierHealth: [snapshot])
+        let stopped = DNSResolverTierHealthPresentation.sections(health: health, isConnected: false, now: now)[1]
+        XCTAssertEqual(value("admission", in: stopped), "Status unavailable")
+    }
+
     func testTierFailureRemainsVisibleBesideAnotherTiersSuccess() throws {
         let health = TunnelHealthSnapshot(
             startedAt: now.addingTimeInterval(-300), updatedAt: now, isChainedUpstreamActive: true,

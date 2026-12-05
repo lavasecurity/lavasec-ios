@@ -292,6 +292,35 @@ extension AppViewModel {
         }
     }
 
+    /// Reload a superseded startup basis without bypassing a committed switch's cache adoption.
+    /// An incomplete pointer flip leaves the previous model intact for a later bounded retry.
+    /// pinned: ProtectionOnDemandSourceTests.testStartupReloadRunsTheCommittedSwitchAdoptionTailBeforeClearingItsMarker
+    func reloadFilterStateForStartupRepair() async -> Bool {
+        guard !isForegroundManualSwitchInFlight else { return false }
+        let previousConfiguration = configuration
+        let previousLibrary = library
+        let restoreRequest = makeProtectionRestoreRequest()
+        loadPersistedConfiguration()
+        guard !sharedStateUnavailableAtLoad, !didReseedFilterLibraryOnLastLoad else {
+            configuration = previousConfiguration
+            library = previousLibrary
+            return false
+        }
+        guard library.activeFilterID != previousLibrary.activeFilterID else { return true }
+        // No actor suspension separates load, validation and rollback. Do not consume the
+        // new generation if its pair still leads an unfinished (possibly rolling-back) flip.
+        guard let containerURL = LavaSecAppGroup.containerURL,
+              let pointerToken = FilterArtifactStore(directoryURL: containerURL).loadArtifactPointer()?.token,
+              library.activeFilter.lastCompiledToken == pointerToken else {
+            configuration = previousConfiguration
+            library = previousLibrary
+            return false
+        }
+        let adoptToken = configurationReplacementGate.begin()
+        await applyCommittedOnDiskActiveFilter(adoptToken: adoptToken, restoreRequest: restoreRequest)
+        return configurationReplacementGate.isCurrent(adoptToken)
+    }
+
     /// Foreground-only: apply any pending Focus switch recorded by the headless path. Run on appear, on
     /// becoming active, and on the headless wake nudge. The pending-switch marker is the feature's
     /// correctness guarantee: this is the AUTHORITATIVE clear site — it clears only after confirming the
@@ -518,6 +547,9 @@ extension AppViewModel {
         let adoptedFilterID = library.activeFilterID
         // Re-validate the adopted target exists + is switchable (a concurrent edit/delete could have landed).
         guard let target = library.filter(id: adoptedFilterID), !isFilterFrozen(adoptedFilterID) else { return }
+        // Block in-place edits before the warm read yields: the selected filter has changed
+        // but both merged and per-source caches may still belong to the previous filter.
+        hasPendingWarmSwitchCacheRehydration = true
 
         // Apply the adopted filter's warm snapshot from disk (the extension already published this token's
         // dir + flipped the pointer to it). Loads by the now-on-disk `lastCompiledToken`. A concurrent newer
@@ -539,13 +571,15 @@ extension AppViewModel {
                 applyReusablePreparedSnapshot(reusable)
             }
         }
-        guard configurationReplacementGate.isCurrent(adoptToken) else { return }
+        guard configurationReplacementGate.isCurrent(adoptToken) else {
+            retryPendingWarmSwitchCacheRehydration()
+            return
+        }
 
         // The per-source caches (cachedBlockRuleSets) are still the previous filter's even after the snapshot
         // apply (applyReusablePreparedSnapshot doesn't populate them) — defer in-place edits + rehydrate in the
         // background, exactly like a warm switchToFilter. applyCatalogSyncResult clears the flag once fresh
         // caches land; the rehydration's syncCatalog fallback self-heals if the warm load above failed.
-        hasPendingWarmSwitchCacheRehydration = true
         Task { [weak self] in
             await self?.rehydrateRuleSetCachesAfterWarmSwitch(switchToken: adoptToken, filterID: adoptedFilterID)
         }

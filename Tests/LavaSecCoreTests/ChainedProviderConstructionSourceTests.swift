@@ -193,7 +193,7 @@ final class ChainedProviderConstructionSourceTests: XCTestCase {
             startingAt: "override func startTunnel",
             endingBefore: "override func stopTunnel")
         let build = try XCTUnwrap(
-            startBlock.range(of: "let chainedDriver = buildChainedRuntimeIfLatched(lifecycleGeneration: lifecycleGeneration)"))
+            startBlock.range(of: "let chainedDriver = self.buildChainedRuntimeIfLatched(lifecycleGeneration: lifecycleGeneration)"))
         let settings = try XCTUnwrap(
             startBlock.range(of: "let settingsBundle = self.makeTunnelNetworkSettingsForLatchedDataPath()"))
         XCTAssertTrue(

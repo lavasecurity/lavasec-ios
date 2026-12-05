@@ -134,7 +134,8 @@ final class ChainedForegroundEntryPrefetchTests: XCTestCase {
         for (observation, expected) in [
             (sample(condition: .offline), ProtectionStatus.connected(.networkUnavailable)),
             (sample(condition: .recovering), .vpnRecovering),
-            (sample(condition: .suspended), .unavailable),
+            (sample(condition: .suspended), .rechecking),
+            (sample(condition: .revalidating), .rechecking),
             (sample(condition: .retired), .unavailable),
             (sample(healthy: false), .connected(.networkUnavailable))
         ] {

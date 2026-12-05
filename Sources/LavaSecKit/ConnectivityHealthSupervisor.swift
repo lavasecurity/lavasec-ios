@@ -48,7 +48,7 @@ public struct ConnectivityHealthAssessment: Equatable, Sendable {
     }
 }
 
-/// Composes the connectivity-health signals — DNS resolution, link/path, data path — into one
+/// Composes the connectivity-health signals — DNS resolution, link/path, data path and physical internet — into one
 /// ``ConnectivityHealthAssessment``, gated by ``DNSHealthAuthority`` ownership.
 ///
 /// ## The action gate (the founder-agreed rule, enforced here)
@@ -89,9 +89,9 @@ public struct ConnectivityHealthAssessment: Equatable, Sendable {
 public struct ConnectivityHealthSupervisor: Sendable {
     private let signals: [any ConnectivityHealthSignal]
 
-    /// The shipping supervisor: the three connectivity-health signals in id order.
+    /// The shipping supervisor: connectivity-health signals in stable id order.
     public init() {
-        self.init(signals: [DNSResolutionHealth(), LinkPathHealth(), DataPathHealth()])
+        self.init(signals: [DNSResolutionHealth(), LinkPathHealth(), DataPathHealth(), InternetPathHealth()])
     }
 
     /// Inject a specific signal set — for tests that need a subset/order. Production uses `init()`.
@@ -131,6 +131,7 @@ public struct ConnectivityHealthSupervisor: Sendable {
             recommendedAction: recommendedAction)
     }
 
+    /// Physical internet evidence is also quiescent while chained; it cannot open physical egress.
     /// One signal's verdict, gated by ownership. While the tunnel supervisor owns health the
     /// DNS-resolution signal is short-circuited to `.healthy` (quiescent): it reads the physical-DNS
     /// policy over `inputs.health`, but the provider freezes the physical failure fields while chained
@@ -147,7 +148,7 @@ public struct ConnectivityHealthSupervisor: Sendable {
         authority: DNSHealthAuthority,
         now: Date
     ) -> HealthVerdict {
-        if signal.id == .dnsResolution, authority.owner == .tunnelSupervisor {
+        if (signal.id == .dnsResolution || signal.id == .internetPath), authority.owner == .tunnelSupervisor {
             return .healthy
         }
         return signal.verdict(for: inputs, now: now)

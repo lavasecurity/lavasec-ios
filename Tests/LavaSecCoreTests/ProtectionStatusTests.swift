@@ -2,6 +2,13 @@ import XCTest
 @testable import LavaSecCore
 
 final class ProtectionStatusTests: XCTestCase {
+    func testOrdinarySuspensionIsNeutralRecheckingRatherThanUnavailable() {
+        let status = ProtectionStatus.resolve(lifecycle: .connected, runtimeCondition: .suspended, connectivity: .healthy)
+        XCTAssertEqual(status.diagnosticLabel, "rechecking")
+        XCTAssertFalse(status.recommendsReconnect)
+        XCTAssertEqual(ProtectionStatus.resolve(lifecycle: .connected, runtimeCondition: .suspended,
+            connectivity: .networkUnavailable), .connected(.networkUnavailable))
+    }
     func testUnresolvedInitialModeUsesOneStartingStateWithoutMaskingFailure() {
         XCTAssertEqual(ProtectionStatus.resolve(lifecycle: .connected, chainedEstablishing: true,
             awaitingInitialRuntime: true, connectivity: .healthy), .turningOn)
@@ -15,7 +22,7 @@ final class ProtectionStatusTests: XCTestCase {
             XCTAssertEqual(ProtectionStatus.resolve(lifecycle: .connected, awaitingInitialRuntime: true,
                 connectivity: severity), .connected(severity))
         }
-        for condition in [ChainedRuntimeCondition.suspended, .retired] {
+        for condition in [ChainedRuntimeCondition.retired] {
             XCTAssertEqual(ProtectionStatus.resolve(lifecycle: .connected, awaitingInitialRuntime: true,
                 runtimeCondition: condition, connectivity: .healthy), .unavailable)
         }

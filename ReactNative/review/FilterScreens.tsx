@@ -13,7 +13,8 @@ import {usePresentationAuthority,usePresentationReadiness} from '../app/use-pres
 import {useRouteViewState} from '../app/use-route-view-state';
 import {useEffect, useMemo, useRef, useState} from 'react';
 import { AppState, Share, View, type ScrollViewInstance} from 'react-native';
-import {useIsFocused,useRoute, type RouteProp} from '@react-navigation/native';
+import {useIsFocused,useNavigation,useRoute, type RouteProp} from '@react-navigation/native';
+import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import NativeReview from '../specs/NativeLavaReview';
 import {LavaActionButton, LavaCard, LavaIconButton} from '../src';
 import {colors} from '../src/colors.ios';
@@ -262,7 +263,7 @@ export function AddBlocklistScreen() {
 export function ReviewScreen() {
   const upgrade=usePlusEntry();
   const {id,ready}=useFilterRoute();
-  const {draft,savedDraft,session,app,live}=useReview();const nav=useReviewNavigation(); const [validation,setValidation]=useState<{identity:string;review?:string;error?:string;cancelled?:boolean}>();const [busy,setBusy]=useState(false);
+  const {draft,savedDraft,session,app,live}=useReview();const nav=useNavigation<NativeStackNavigationProp<ReviewRoutes,'Review'>>(); const [validation,setValidation]=useState<{identity:string;review?:string;error?:string;cancelled?:boolean}>();const [busy,setBusy]=useState(false);
   const route=useRoute<RouteProp<ReviewRoutes,'Review'>>();const standaloneReview=route.params?.standaloneReview;
   useEffect(()=>()=>{if(app&&standaloneReview)void app.command({type:'domains.cancel',token:standaloneReview}).catch(()=>{});},[app,standaloneReview]);
   const authoritative=usePresentationAuthority(app);const focused=useIsFocused();
@@ -284,9 +285,39 @@ export function ReviewScreen() {
     if(live?.filterPreparationPresented){hadPreparation.current=true;return;}
     if(hadPreparation.current&&!standaloneReview&&live?.session.editing){hadPreparation.current=false;nav.goBack();}
   },[live?.filterPreparationPresented,standaloneReview]);
-  // The authoritative editing transition in useFilterRoute owns dismissal. A
-  // second pop from the command response can also dismiss the saved filter detail.
-  const apply=()=>{if(applying.current||!ready||!app||!live||!review)return;applying.current=true;setBusy(true);void app.command({type:'filter.apply',id:id!,review,...(standaloneReview?{standaloneReview}:{})}).catch(error=>{if(!isPresentationCancellation(error.message))setError(error.message);}).finally(()=>{applying.current=false;setBusy(false);});};
+  const apply=()=>{
+    if(applying.current||!ready||!app||!live||!review||!mayInteractWithPresentation(app))return;
+    applying.current=true;setBusy(true);
+    const command={type:'filter.apply' as const,id:id!,review,...(standaloneReview?{standaloneReview}:{})};
+    if(!standaloneReview&&id===live.session.activeFilterID){
+      // The native progress controller must present from the filter detail, not
+      // the review sheet. Wait for UIKit's completed dismissal before starting
+      // the accepted apply, which deliberately outlives this review body.
+      let settled=false;
+      const finish=(dismissed:boolean)=>{
+        if(settled)return;
+        settled=true;
+        clearTimeout(fallback);
+        unsubscribe();
+        if(!dismissed){applying.current=false;setBusy(false);return;}
+        void app.command(command).catch(error=>{if(!isPresentationCancellation(error.message))Alert.alert("Couldn't save",error.message);});
+      };
+      const unsubscribe=nav.addListener('transitionEnd',event=>{
+        if(event.data.closing)finish(true);
+      });
+      // A suspended native transition can lose its completion event. Confirm that
+      // this route actually left the stack before submitting the accepted command.
+      const fallback=setTimeout(()=>{
+        const state=nav.getState();
+        finish(!!state&&!state.routes.some(item=>item.key===route.key));
+      },1500);
+      nav.goBack();
+      return;
+    }
+    // Inactive saves and standalone domain reviews retain their existing owner.
+    // Their editing transition dismisses once; the response must not pop detail.
+    void app.command(command).catch(error=>{if(!isPresentationCancellation(error.message))setError(error.message);}).finally(()=>{applying.current=false;setBusy(false);});
+  };
   const diff=previewDiff(savedDraft,draft);
   const rows=[...diff.blockedAdded.map(title=>({title,kind:'Blocked domain added'})),...diff.blockedRemoved.map(title=>({title,kind:'Blocked domain removed'})),...diff.allowedAdded.map(title=>({title,kind:'Allowed domain added'})),...diff.allowedRemoved.map(title=>({title,kind:'Allowed domain removed'}))];
   const lists=[...session.blocklists.filter(x=>!session.savedBlocklists.includes(x)).map(title=>({title,kind:'Added'})),...session.savedBlocklists.filter(x=>!session.blocklists.includes(x)).map(title=>({title,kind:'Removed'}))];

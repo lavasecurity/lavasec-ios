@@ -364,6 +364,24 @@ final class BugReportBundleTests: XCTestCase {
                 + "that made the 2026-08-30 device failures unreadable")
     }
 
+    func testSessionEndingCauseAndFreshnessSurviveExportWithoutNetworkIdentity() throws {
+        let jsonLines = """
+        {"component":"tunnel","event":"chained-session-ended","timestamp":"2026-11-07T01:02:03Z","reason":"connection-expired","failureOrigin":"transport","runtimeCondition":"suspended","sessionGeneration":"3","verificationEpoch":"7","lastPeerEvidenceAgeSeconds":"21","lastForwardingEvidenceAgeSeconds":"30","domain":"private.example","networkIdentity":"private-wifi"}
+        """
+        let entry = try XCTUnwrap(BugReportDebugLogEntry.parseJSONLines(Data(jsonLines.utf8), limit: 10).first)
+        XCTAssertEqual(entry.event, "chained-session-ended")
+        XCTAssertEqual(entry.details["reason"], "connection-expired")
+        XCTAssertEqual(entry.details["failureOrigin"], "transport")
+        XCTAssertEqual(entry.details["runtimeCondition"], "suspended")
+        XCTAssertEqual(entry.details["sessionGeneration"], "3")
+        XCTAssertEqual(entry.details["verificationEpoch"], "7")
+        XCTAssertEqual(entry.details["lastPeerEvidenceAgeSeconds"], "21")
+        XCTAssertEqual(entry.details["lastForwardingEvidenceAgeSeconds"], "30")
+        XCTAssertNil(entry.details["domain"])
+        XCTAssertNil(entry.details["networkIdentity"])
+        XCTAssertEqual(entry.details[BugReportDebugLogEntry.withheldKeysField], "2")
+    }
+
     func testDeviceDNSConfirmationTransitionsSurviveExportWithoutPrivateQueryOrIdentity() throws {
         let jsonLines = """
         {"component":"tunnel","event":"dns-tier-confirmation","timestamp":"2026-10-02T01:02:03Z","tier":"tierTwo","decision":"checking","reason":"timeout","sequence":"7","transport":"device-dns","domain":"private.example","identity":"private-configuration"}

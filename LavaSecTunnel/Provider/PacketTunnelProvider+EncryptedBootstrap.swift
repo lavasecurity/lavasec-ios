@@ -335,6 +335,8 @@ extension PacketTunnelProvider {
             return DNSUpstreamResponse(response: nil, outcome: .socketUnavailable)
         case .failure(.port):
             return DNSUpstreamResponse(response: nil, outcome: .resolverPortUnavailable)
+        case .failure(.capacity):
+            return DNSUpstreamResponse(response: nil, outcome: .resolverCapacityUnavailable)
         case .success(let socket):
             return socket.resolve(query, lifetime: lifetime)
         }
@@ -960,7 +962,11 @@ extension PacketTunnelProvider {
             return
         }
 
-        guard lifetime.runtimeIsCurrent else { return }
+        guard lifetime.runtimeIsCurrent else {
+            let retired = inFlightQueryCoalescer.drain(cacheKey, resolutionID: resolutionID)
+            replayPendingAfterResolverChange(retired, reason: "resolver-context-retired")
+            return
+        }
         let clientDeadlineExpired = !lifetime.isAdmitted
         // Attempt completion remains evidence after client expiry; it cannot claim late service.
         // pinned: PacketTunnelDNSRuntimeSourceTests.testExpiredCompletionPreservesEvidenceBeforeClientSettlement
@@ -1004,7 +1010,9 @@ extension PacketTunnelProvider {
             return
         }
         // Validate before classification; malformed replies and unchecked aliases become SERVFAIL.
+        let replyKind = DNSFallbackResponse.classify(upstreamResponse, matching: query).kind
         let isWellFormed = DNSWireMessage.hasWellFormedResourceRecords(upstreamResponse)
+            && replyKind != .malformed && replyKind != .mismatched && replyKind != .truncated
         // Full-RCODE validation also rejects protocol-invalid EDNS.
         let disposition = DNSAnswerDisposition.disposition(ofResponse: upstreamResponse)
         let reachableAliasDomains = (try? DNSMessage.parseQuestion(from: query)).flatMap { question in
@@ -1075,6 +1083,10 @@ extension PacketTunnelProvider {
         var clientQueriesReachedByTheFailure = 0
         var clientQueriesGivenNothing = 0
         for pending in pendingResponses {
+            if pending.hasReplayedPath, pending.deadline?.hasExpired() == true {
+                writeServerFailures(for: [pending], reason: "resolver-work-expired")
+                continue
+            }
             let answer = responseForPendingForward(
                 responseToWrite, pending: pending, reachableAliasDomains: reachableAliasDomains ?? [])
             let isAnsweredByBlock = answer.isAnsweredByBlock
@@ -1208,7 +1220,7 @@ extension PacketTunnelProvider {
             ignoresDeviceDNSFallbackMode: ignoresDeviceDNSFallbackMode,
             allowsQueryFallback: allowsQueryFallback,
             deviceResolverWedged: schedulingView.reconnectEpisodeIsActive
-        )
+        ).appendingExecutionContext(currentDNSFallbackCacheIdentity())
     }
 
     // "Broadly wedged" evidence for the encrypted fallback: the connectivity policy

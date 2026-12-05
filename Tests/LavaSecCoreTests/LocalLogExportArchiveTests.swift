@@ -17,6 +17,7 @@ final class LocalLogExportArchiveTests: XCTestCase {
         XCTAssertFalse(text.contains("domain-history-"))
         XCTAssertFalse(text.contains("sensitive-query.example"))
         XCTAssertTrue(text.contains("filtering-counts-"))
+        XCTAssertTrue(text.contains("dns-fallback-history-"))
         XCTAssertTrue(text.contains("network-activity-"))
         XCTAssertTrue(text.contains("manifest.json"))
     }

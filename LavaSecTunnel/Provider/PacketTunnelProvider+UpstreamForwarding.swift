@@ -51,14 +51,19 @@ extension PacketTunnelProvider {
         admittedAtEpoch: UInt64,
         maximumAnswerTTL: UInt32? = nil,
         temporaryPauseNormalizedDomain: String? = nil,
+        pathReplayDeadline: MonotonicDeadline? = nil,
         isReplayOfARecordedDecision: Bool = false
     ) {
+        let diagnosticStartedAt = Date()
+        let admittedPathEpoch = currentDNSFallbackPathEpoch()
+        let deadline = pathReplayDeadline ?? MonotonicDeadline(after: Self.resolverQueryLifetimeSeconds)
         let pending = PendingDNSResponse(
             request: request,
             protocolNumber: protocolNumber.intValue,
             maximumAnswerTTL: maximumAnswerTTL,
             temporaryPauseNormalizedDomain: temporaryPauseNormalizedDomain,
-            isReplayOfARecordedDecision: isReplayOfARecordedDecision
+            isReplayOfARecordedDecision: isReplayOfARecordedDecision, lifecycle: admittedAtEpoch,
+            deadline: deadline, replayedOnPathEpoch: pathReplayDeadline == nil ? nil : admittedPathEpoch
         )
         // A chained data path DROPS every outbound IPv6 packet
         // (`ChainedOutboundPacketClassifier`, INV-CHAIN-1) — both shapes since 2026-09-19, when
@@ -98,6 +103,20 @@ extension PacketTunnelProvider {
         // pinned: PacketTunnelDNSRuntimeSourceTests.testForwardStripsIPv6HintFromServiceBindingAnswersWhileChained
         let stripsIPv6Hint = ChainedIPv6DNSPolicy.isServiceBindingQuery(question)
             && currentTunnelDataPathMode().dropsOutboundIPv6
+        // The caller's plan may have been captured before a path, resolver capture, or
+        // policy change. Refuse that old identity before resetting runtime or reading cache.
+        // pinned: DNSFallbackProviderScopeSourceTests.testCapturedExecutionContextIsCheckedBeforeCacheAndCoalescing
+        let capturedExecutionContextIdentity = resolverConfiguration.executionContextIdentity
+        let contextIsCurrent: @Sendable () -> Bool = { [self] in
+            capturedExecutionContextIdentity == currentDNSFallbackCacheIdentity()
+                && admittedPathEpoch == dnsFallbackPathEpoch
+        }
+        let contextWasCurrent = DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true
+            ? contextIsCurrent() : dnsStateQueue.sync(execute: contextIsCurrent)
+        guard contextWasCurrent else {
+            replayPendingAfterResolverChange([pending], reason: "fallback-context-changed-before-forward")
+            return
+        }
         resetResolverRuntimeStateIfNeeded(identifier: resolverConfiguration.cacheIdentifier)
         // The encrypted-fallback rejection trigger (`treatsResolverRejectionAsFallbackTrigger`)
         // derives from `currentDeviceResolverWedged()`, which is deliberately NOT part of
@@ -121,18 +140,26 @@ extension PacketTunnelProvider {
 
         // A key fails only for a truncated DNS header, which cannot form a valid request
         // or a SERVFAIL template. Reject it before I/O; every valid lookup uses one pipeline.
-        guard let cacheKey = DNSCacheKey(resolverIdentifier: resolverConfiguration.cacheIdentifier, dnsPayload: dnsPayload) else {
+        guard let cacheKey = DNSCacheKey(resolverIdentifier: resolverConfiguration.queryCacheIdentifier, dnsPayload: dnsPayload) else {
             recordUnansweredDNSQuery(reason: "truncated-dns-header", query: dnsPayload)
             return
         }
-        let lifetime = DNSResolutionLifetime(deadline: MonotonicDeadline(after: Self.resolverQueryLifetimeSeconds)) { [weak self] in
+        let lifetime = DNSResolutionLifetime(deadline: deadline) { [weak self] in
             guard let self else { return false }
-            return self.resolverWorkIsCurrent(
-                admittedAtEpoch: admittedAtEpoch, generation: resolverGeneration,
-                identifier: resolverConfiguration.cacheIdentifier)
+            return self.currentDNSFallbackPathEpoch() == admittedPathEpoch
+                && resolverConfiguration.executionContextIdentity == self.currentDNSFallbackCacheIdentity()
+                && self.resolverWorkIsCurrent(
+                    admittedAtEpoch: admittedAtEpoch, generation: resolverGeneration,
+                    identifier: resolverConfiguration.cacheIdentifier)
         }
 
         let admit = { [self] in
+            // This turn owns cache and coalescing admission. A change after the earlier
+            // capture check must not let an old-network cache key adopt the new lifetime.
+            guard contextIsCurrent() else {
+                self.replayPendingAfterResolverChange([pending], reason: "fallback-context-changed-before-cache")
+                return
+            }
             guard ResolverOrchestrator.workIsAdmitted(
                 snapshot: admittedAtEpoch, live: self.currentResolverAdmissionEpoch()) else {
                 self.recordUnansweredDNSQuery(reason: "stale-admission-epoch-before-forward", query: dnsPayload)
@@ -143,12 +170,18 @@ extension PacketTunnelProvider {
                 identifier: resolverConfiguration.cacheIdentifier,
                 generation: resolverGeneration
             ) else {
-                self.writeServerFailures(for: [pending], reason: "runtime-reset-before-forward")
+                self.replayPendingAfterResolverChange([pending], reason: "runtime-reset-before-forward")
                 return
             }
 
             let now = Date()
             if let cachedResponse = self.dnsResponseCache.cachedResponse(for: cacheKey, query: dnsPayload, now: now) {
+                let cachedKind = DNSFallbackResponse.classify(cachedResponse, matching: dnsPayload).kind
+                guard cachedKind != .malformed, cachedKind != .mismatched, cachedKind != .truncated else {
+                    self.dnsResponseCache.removeAll()
+                    self.writeServerFailures(for: [pending], reason: "cached-response-invalid")
+                    return
+                }
                 self.recordCacheHit()
                 // A cached answer is evidence about DNS, not permission under today's filter.
                 // pinned: PacketTunnelDNSRuntimeSourceTests.testAliasesAreCheckedForCachedAndFreshAnswers
@@ -187,7 +220,8 @@ extension PacketTunnelProvider {
                 resolverGeneration: resolverGeneration,
                 admittedAtEpoch: admittedAtEpoch,
                 maximumAnswerTTL: maximumAnswerTTL,
-                stripsIPv6Hint: stripsIPv6Hint
+                stripsIPv6Hint: stripsIPv6Hint,
+                diagnosticStartedAt: diagnosticStartedAt
             )
         }
         // Bound retained intake before dispatching resolver work; this block performs no I/O.
@@ -202,14 +236,34 @@ extension PacketTunnelProvider {
         resolverGeneration: Int,
         admittedAtEpoch: UInt64,
         maximumAnswerTTL: UInt32?,
-        stripsIPv6Hint: Bool
+        stripsIPv6Hint: Bool,
+        diagnosticStartedAt: Date
     ) {
         runBoundedResolverWork(
             retainedBytes: query.count + 256, deadline: lifetime.deadline,
             discard: { [weak self] in
                 self?.dnsStateQueue.async { [weak self] in
                     guard let self else { return }
-                    guard lifetime.runtimeIsCurrent else { return }
+                    guard lifetime.runtimeIsCurrent else {
+                        let retired = self.inFlightQueryCoalescer.drain(cacheKey, resolutionID: resolutionID)
+                        self.replayPendingAfterResolverChange(retired, reason: "resolver-context-retired")
+                        return
+                    }
+                    self.applyDiagnosticsControlIfNeeded()
+                    let firstReceipt = self.diagnostics.dnsFallbackHistory.incidents.isEmpty
+                    let expired = lifetime.deadline.hasExpired()
+                    if self.diagnostics.recordDNSFallback(DNSFallbackIncident(
+                        timestamp: diagnosticStartedAt,
+                        tier: self.latchedDataPathMode.isChainedUpstream ? .tierZero : resolverConfiguration.configuredPrimaryTier,
+                        transport: resolverConfiguration.transport,
+                        reason: expired ? .deadlineExpired : .localUnavailable,
+                        resultClass: expired ? .cancelled : .skipped,
+                        queryType: (try? DNSMessage.parseQuestion(from: query))?.rawRecordType ?? 0,
+                        elapsedMilliseconds: Int(max(0, Date().timeIntervalSince(diagnosticStartedAt)) * 1_000),
+                        remainingBudgetMilliseconds: Int(lifetime.deadline.remainingSeconds() * 1_000))) {
+                        self.markDiagnosticsUpdated()
+                        self.persistDiagnosticsIfNeeded(force: firstReceipt)
+                    }
                     let pending = self.inFlightQueryCoalescer.drain(cacheKey, resolutionID: resolutionID)
                     self.writeServerFailures(for: pending, reason: "resolver-work-expired-or-overloaded")
                 }
@@ -245,7 +299,7 @@ extension PacketTunnelProvider {
                 admittedAtEpoch: admittedAtEpoch,
                 maximumAnswerTTL: maximumAnswerTTL,
                 stripsIPv6Hint: stripsIPv6Hint,
-                startedAt: Date(),
+                startedAt: diagnosticStartedAt,
                 finish: finish)
         }
     }
@@ -284,6 +338,7 @@ extension PacketTunnelProvider {
             resolverConfiguration: resolverConfiguration,
             admittedAtEpoch: admittedAtEpoch,
             lifetime: lifetime,
+            diagnosticStartedAt: startedAt,
             // THE FORWARDING PATH hands this to `completeForward`, which decides delivery behind
             // its own runtime guard. The rung's credit is taken there, not here.
             rungCreditTiming: .deferredToDelivery
@@ -295,16 +350,11 @@ extension PacketTunnelProvider {
                 finish()
                 return
             }
-            // NO T1 RUNG CAN BE DOUBLE-COUNTED HERE, and it is worth saying because
-            // `resolveUpstream`'s wrapper records rung evidence on EVERY attempt while
-            // `completeForward` records the merged result once — so a retried resolution carrying
-            // a rung would report it two or three times under a per-resolution denominator.
-            // It cannot: `upstreamDeclinedToServe` opens the rung only when some attempt
-            // `reachedTheWire`, and `isWorthRetryingBeforeTheWire` requires that none did. The two
-            // are mutually exclusive by construction, so a retried attempt has no rung to record
-            // (Kilo, PR #623 — raised as a defect, refuted here). A change to either predicate
-            // that broke the exclusion would create the skew silently, which is why this is
-            // written down rather than left to be re-derived.
+            // Local operational refusals can now advance the configured ladder without a send.
+            // The retry predicate therefore explicitly excludes every result with a T1 rung or
+            // multiple tier receipts: restarting it would replenish tier budgets and repeat rung
+            // counters. Only a single selected tier's transient local refusal may retry here.
+            // pinned: ResolverOrchestratorTests.testBeforeWireRetryCannotRepeatAnAlreadyAttemptedFallbackLadder
             if remaining > 0, result.isWorthRetryingBeforeTheWire {
                 #if DEBUG || LAVA_QA_TOOLS
                 EnergyCounters.shared.recordChainedDNSPreWireRetry()
@@ -539,9 +589,17 @@ extension PacketTunnelProvider {
         purpose: ResolverQueryPurpose = .forwarding,
         admittedAtEpoch: UInt64,
         lifetime: DNSResolutionLifetime? = nil,
+        diagnosticStartedAt: Date = Date(),
         rungCreditTiming: TierOneRungCreditTiming,
         completion: @escaping @Sendable (DNSResolutionResult) -> Void
     ) {
+        let context = currentDNSFallbackQueryContext()
+        let observationPathEpoch = currentDNSFallbackPathEpoch()
+        // Capture freshness gates the new portal negative-view permission, not ordinary
+        // Device DNS service. iOS masks recapture while our DNS settings are installed;
+        // discarding preserved endpoints here would strand a sole-Device selection after
+        // a harmless path callback. Existing backoff/probe/recapture owns its continuity.
+        // pinned: ResolverOrchestratorTests.testDNSOnlyOrdinaryDeviceQueriesContinueWhenCaptureFreshnessIsUnproven
         let orchestrator = lifetime.map {
             resolverOrchestrator.scoped(to: $0, executors: makeResolverExecutors(lifetime: $0))
         } ?? resolverOrchestrator
@@ -550,7 +608,11 @@ extension PacketTunnelProvider {
             plan: resolverConfiguration,
             usesIsolatedEncryptedConnections: purpose.usesIsolatedEncryptedConnection,
             admittedAtEpoch: admittedAtEpoch,
+            context: context,
             completion: { [weak self] result in
+                self?.recordDNSFallbackDecisions(result, query: query, plan: resolverConfiguration,
+                    context: context, admittedAtEpoch: admittedAtEpoch,
+                    pathEpoch: observationPathEpoch, startedAt: diagnosticStartedAt, lifetime: lifetime)
                 if lifetime?.isAdmitted ?? true {
                     self?.recordTierOneRungIfPresent(result, creditTiming: rungCreditTiming)
                 }

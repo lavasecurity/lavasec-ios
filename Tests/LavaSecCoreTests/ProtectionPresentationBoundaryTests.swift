@@ -59,15 +59,18 @@ final class ProtectionPresentationBoundaryTests: XCTestCase {
             startingAt: "var protectionSubtitle: String {",
             endingBefore: "var protectionButtonTitle: String {"
         )
-        XCTAssertTrue(subtitle.contains("if guardNetworkUnavailableOverridesNotice"))
-        XCTAssertTrue(subtitle.contains("if let notice { return notice.message }"))
+        XCTAssertEqual(subtitle.components(separatedBy: "protectionStatus").count - 1, 1)
+        XCTAssertTrue(subtitle.contains("if let notice = visibleGuardPanelNotice(for: status) { return notice.message }"))
+        XCTAssertTrue(subtitle.contains("switch status {"))
         let presentation = try sourceBlock(
             in: viewModel,
             startingAt: "var guardStatusPresentation: GuardStatusPresentation {",
             endingBefore: "var protectionSubtitle: String {"
         )
-        XCTAssertTrue(presentation.contains("guardPanelMessageSelection?.isChainedFailureMarker ?? true"))
-        XCTAssertTrue(presentation.contains("hasErrorNotice: guardPanelMessageIsError && !guardNetworkUnavailableOverridesNotice"))
+        XCTAssertEqual(presentation.components(separatedBy: "protectionStatus").count - 1, 1)
+        XCTAssertTrue(presentation.contains("hasErrorNotice: visibleGuardPanelNotice(for: status)?.isError ?? false"))
+        XCTAssertTrue(presentation.contains("if notice.isChainedFailureMarker, status == .connected(.networkUnavailable) || status == .internetUnverified"))
+        XCTAssertTrue(presentation.contains("return (notice.message, notice.isError)"))
         let selection = try sourceBlock(
             in: viewModel,
             startingAt: "private var guardPanelMessageSelection:",

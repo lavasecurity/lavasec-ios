@@ -68,7 +68,9 @@ public struct DNSQuestion: Equatable, Sendable {
     /// The canonical domain used for filtering and policy comparisons.
     public let normalizedDomain: String
     package let recordType: DNSRecordType
-    internal let rawRecordType: UInt16
+    /// The original numeric DNS query type, including types outside the built-in enum.
+    /// Tunnel admission and numeric diagnostics use this without retaining the queried name.
+    public let rawRecordType: UInt16
     internal let questionRange: Range<Int>
 
     internal init(

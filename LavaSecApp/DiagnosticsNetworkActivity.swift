@@ -82,7 +82,7 @@ extension NetworkActivityEvent {
         switch self {
         case .networkChanged:
             return .networkChange
-        case .protectionConnected:
+        case .protectionConnected, .protectionStatusChanged:
             return .protectionLifecycle
         case .userAction:
             return .userAction

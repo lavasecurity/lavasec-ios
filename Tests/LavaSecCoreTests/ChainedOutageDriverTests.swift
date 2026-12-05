@@ -8,6 +8,65 @@ import XCTest
 final class ChainedOutageDriverTests: XCTestCase {
 
 
+    func testRepeatedSleepWakePreservesSessionAndRequiresFreshPeerEvidence() throws {
+        let harness = try DriverHarness()
+        harness.session.stubStatistics = .init(transmittedByteCount: 0, receivedByteCount: 1,
+            hasHandshake: true, forwardedNonDNSByteCount: 1, transportGeneration: 1)
+        let generation = harness.driver.snapshotStatusEvidence().statistics?.sessionGeneration
+        for _ in 0..<154 {
+            harness.driver.sleep()
+            harness.clock.advance(10)
+            harness.driver.wake()
+            XCTAssertEqual(harness.driver.snapshotStatusEvidence().runtimeCondition, .revalidating)
+            XCTAssertFalse(harness.driver.snapshotStatistics()?.setupReady ?? true)
+            harness.session.pretendAuthenticatedPeerDatagram()
+            harness.driver.tick()
+            XCTAssertEqual(harness.driver.snapshotStatusEvidence().runtimeCondition, .normal)
+            XCTAssertEqual(harness.driver.snapshotStatistics()?.sessionGeneration, generation)
+        }
+        XCTAssertEqual(harness.driver.snapshotCounters().startedAttemptCount, 0)
+        XCTAssertTrue(harness.source.handedOut.isEmpty)
+        XCTAssertTrue(harness.sessionEnds.all.isEmpty)
+    }
+
+    func testSessionEndCapturesCauseAndEvidenceAgeBeforeTeardownIncludingSuspension() throws {
+        for suspended in [false, true] {
+            let harness = try DriverHarness()
+            harness.session.pretendAuthenticatedPeerDatagram()
+            harness.session.pretendInboundData()
+            harness.driver.tick()
+            harness.clock.advance(7)
+            if suspended { harness.driver.sleep() }
+            let expired = try XCTUnwrap(ChainedSessionEndCause(.reconnect(reason: .connectionExpired)))
+            harness.engineQueue.run { harness.driver.sessionEnded(expired) }
+            let event = try XCTUnwrap(harness.sessionEnds.all.last)
+            XCTAssertEqual(harness.sessionEnds.all.count, 1)
+            XCTAssertEqual(event.cause, expired)
+            XCTAssertEqual(event.runtimeCondition, suspended ? .suspended : .normal)
+            XCTAssertEqual(event.lastPeerEvidenceAgeSeconds, 7)
+            XCTAssertEqual(event.lastForwardingEvidenceAgeSeconds, 7)
+            XCTAssertEqual(harness.driver.snapshotCounters().sessionEndCount, 1)
+            XCTAssertEqual(event.sessionGeneration, 1)
+        }
+    }
+
+    func testWakeDrainDoesNotDateBufferedSamplesAsPostWakeEvidence() throws {
+        let harness = try DriverHarness()
+        harness.session.pretendAuthenticatedPeerDatagram()
+        harness.session.pretendInboundData()
+        harness.driver.tick()
+        harness.driver.sleep()
+        harness.session.pretendAuthenticatedPeerDatagram()
+        harness.session.pretendInboundData()
+        harness.clock.advance(25)
+        harness.driver.wake()
+        let expired = try XCTUnwrap(ChainedSessionEndCause(.reconnect(reason: .connectionExpired)))
+        harness.engineQueue.run { harness.driver.sessionEnded(expired) }
+        let event = try XCTUnwrap(harness.sessionEnds.all.last)
+        XCTAssertEqual(event.lastPeerEvidenceAgeSeconds, 25)
+        XCTAssertEqual(event.lastForwardingEvidenceAgeSeconds, 25)
+    }
+
     func testGenuineWakeCapturesForwardingAfterTheSuspendedIntervalAndOnlyOnce() throws {
         for selfHeal in [false, true] {
             let harness = try DriverHarness()
@@ -333,8 +392,14 @@ final class ChainedOutageDriverTests: XCTestCase {
         // nothing bounding it and the supervisor's in-flight flag set, so every later
         // authorization would stand down forever.
         let harness = try DriverHarness(provideSessions: false)
+        harness.session.pretendAuthenticatedPeerDatagram()
+        harness.session.pretendInboundData()
+        harness.driver.tick()
         harness.beginSilentOutage()
 
+        let failedBuild = try XCTUnwrap(harness.sessionEnds.all.last)
+        XCTAssertNil(failedBuild.lastPeerEvidenceAgeSeconds)
+        XCTAssertNil(failedBuild.lastForwardingEvidenceAgeSeconds)
         let armedWhenAsked = harness.armedCountWhenSessionWasRequested
         XCTAssertGreaterThanOrEqual(
             armedWhenAsked, 2,
@@ -3734,11 +3799,13 @@ final class ChainedOutageDriverTests: XCTestCase {
         }
         let runnerChanges = RunnerChangeCounter()
         let healthyLifecycleProofs = RunnerChangeCounter()
+        let sessionEnds = SessionEndBox()
 
         init(provideSessions: Bool = true, routingPolicy: ChainedRoutingPolicy = .fullTunnel) throws {
             let capturedBox = box
             let capturedChanges = runnerChanges
             let capturedProofs = healthyLifecycleProofs
+            let capturedEnds = sessionEnds
             driver = ChainedOutageDriver(
                 engineQueue: engineQueue,
                 clock: clock,
@@ -3750,7 +3817,8 @@ final class ChainedOutageDriverTests: XCTestCase {
                     capturedProofs.increment()
                     completion(true)
                 },
-                onRunnerChanged: { capturedChanges.increment() })
+                onRunnerChanged: { capturedChanges.increment() },
+                onSessionEnded: { capturedEnds.append($0) })
             let capturedTimers = timers
             source.liveArmedCount = { capturedTimers.liveArmed.count }
             if provideSessions {
@@ -3802,6 +3870,13 @@ final class ChainedOutageDriverTests: XCTestCase {
             clock.advance(2)
             fireDue()
         }
+    }
+
+    final class SessionEndBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: [ChainedSessionEndDiagnostic] = []
+        var all: [ChainedSessionEndDiagnostic] { lock.withLock { storage } }
+        func append(_ diagnostic: ChainedSessionEndDiagnostic) { lock.withLock { storage.append(diagnostic) } }
     }
 
     final class SurrenderBox: @unchecked Sendable {

@@ -367,6 +367,20 @@ extension PacketTunnelProvider {
                     self?.mirrorChainedHealthCountersIfChanged()
                     self?.publishProtectionStatus()
                 }
+            }, onSessionEnded: { [weak self] diagnostic in
+                // Preserve the engine observation time across the asynchronous log write.
+                let observation = DeviceLogObservationClock.capture()
+                self?.dnsStateQueue.async {
+                    LavaSecDeviceDebugLog.append(component: "tunnel", event: "chained-session-ended", details: [
+                        "reason": diagnostic.cause.error.logValue,
+                        "failureOrigin": String(describing: diagnostic.cause.origin),
+                        "runtimeCondition": diagnostic.runtimeCondition.rawValue,
+                        "sessionGeneration": "\(diagnostic.sessionGeneration)",
+                        "verificationEpoch": "\(diagnostic.verificationEpoch)",
+                        "lastPeerEvidenceAgeSeconds": diagnostic.lastPeerEvidenceAgeSeconds.map(String.init) ?? "unknown",
+                        "lastForwardingEvidenceAgeSeconds": diagnostic.lastForwardingEvidenceAgeSeconds.map(String.init) ?? "unknown"
+                    ], observation: observation)
+                }
             })
         timerDriverBox.driver = driver
 

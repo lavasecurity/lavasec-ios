@@ -4,6 +4,142 @@ import LavaSecDNS
 import LavaSecKit
 
 final class ResolverTierEvidenceTests: XCTestCase {
+    func testLostRoutesRequireExhaustedHandoffAndIndependentConfirmationWithoutPeerFailure() {
+        let addresses = ["2001:db8::1", "2001:db8::2"]
+        func refused(_ sequence: UInt64, destinations: [String], specific: Bool = true) -> ResolverTierEvidence {
+            classified(destinations.map {
+                ResolverAttempt(address: $0, outcome: .sendFailed, transport: .deviceDNS,
+                    pathEpoch: 4, actualEgress: .physical, sendSequence: sequence,
+                    destinationRouteUnavailable: specific)
+            })
+        }
+        let context = ResolverTierEvidence.DeviceDNSRecaptureContext(lifecycle: 7, latchEpoch: 3, pathEpoch: 4,
+            physicalRungPermitted: true, networkPathSatisfied: true, snapshotAvailable: true,
+            currentDeviceDNSAddresses: addresses, profileCoveredAddresses: [], permitsRetainedRouteRepair: true)
+        let first = refused(10, destinations: addresses)
+        XCTAssertFalse(first.permitsDeviceDNSRecapture(in: recaptureContext(captured: addresses)))
+        XCTAssertFalse(refused(10, destinations: [addresses[0]]).permitsDeviceDNSRecapture(in: context))
+        XCTAssertFalse(refused(10, destinations: addresses, specific: false).permitsDeviceDNSRecapture(in: context))
+        XCTAssertTrue(first.permitsDeviceDNSRecapture(in: context))
+        XCTAssertEqual(first.attemptCount, 0)
+        var health = ResolverTierHealth()
+        health.apply(first, observationSequence: 12)
+        XCTAssertFalse(health.deviceDNSConfirmationNeeded(for: .tierOne))
+        health.apply(first, observationSequence: 13, permitsRetainedRouteRepair: true)
+        XCTAssertTrue(health.deviceDNSConfirmationNeeded(for: .tierOne))
+        XCTAssertEqual(health.apply(refused(11, destinations: addresses), observationSequence: 14,
+            permitsRetainedRouteRepair: true), .none)
+        let second = refused(15, destinations: addresses)
+        XCTAssertEqual(health.apply(second, observationSequence: 16, permitsRetainedRouteRepair: true), .recaptureDeviceDNS)
+        XCTAssertEqual(health.state(for: .tierOne).failureCount, 0)
+        XCTAssertEqual(health.state(for: .tierOne).attemptCount, 0)
+        health.observeDeviceDNSReply(for: .tierOne, observationSequence: 17)
+        XCTAssertFalse(health.deviceDNSRecaptureIsConfirmed(for: .tierOne))
+    }
+
+    func testReplyAfterDeadlineProvesPeerLivenessWithoutClaimingService() {
+        let reply = classified([
+            .init(address: "192.168.1.1", outcome: .replyAfterDeadline, transport: .deviceDNS,
+                  pathEpoch: 4, actualEgress: .physical, sendSequence: 20, replySequence: 21)
+        ])
+        XCTAssertEqual(reply.outcome, .answered)
+        XCTAssertFalse(reply.isResolverRejection)
+        XCTAssertEqual(reply.attemptCount, 1)
+        XCTAssertEqual(reply.replySequence, 21)
+        XCTAssertNil(reply.localRefusalReason)
+        XCTAssertFalse(reply.permitsDeviceDNSRecapture(in: recaptureContext()))
+
+        var health = ResolverTierHealth()
+        health.apply(evidence(), observationSequence: 11)
+        health.setRecoveryStatus(.throttled, for: .tierOne)
+        XCTAssertTrue(health.deviceDNSConfirmationNeeded(for: .tierOne))
+        XCTAssertEqual(health.apply(reply, observationSequence: 21), .none)
+        let state = health.state(for: .tierOne)
+        XCTAssertEqual(state.lastOutcome, .answered)
+        XCTAssertEqual(state.attemptCount, 2)
+        XCTAssertEqual(state.failureCount, 1)
+        XCTAssertEqual(state.answeredCount, 1)
+        XCTAssertEqual(state.servedCount, 0)
+        XCTAssertEqual(state.consecutiveFailureCount, 0)
+        XCTAssertNil(state.lastFailureReason)
+        XCTAssertEqual(state.recoveryKind, .none)
+        XCTAssertEqual(state.recoveryStatus, .notNeeded)
+        XCTAssertFalse(health.deviceDNSConfirmationNeeded(for: .tierOne))
+        XCTAssertFalse(health.deviceDNSRecaptureIsConfirmed(for: .tierOne))
+    }
+
+    func testAbandonedWireAttemptClearsPriorAdmissionWithoutRewritingPeerHealth() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let local = classified([
+            .init(address: "192.168.1.1", outcome: .socketUnavailable, transport: .deviceDNS)
+        ])
+        let abandoned = classified([
+            .init(address: "192.168.1.1", outcome: .timeout, transport: .deviceDNS,
+                  pathEpoch: 4, actualEgress: .physical, sendSequence: 20),
+            .init(address: "192.168.1.1", outcome: .refusedAfterLifecycleEnded, transport: .deviceDNS)
+        ])
+        XCTAssertEqual(abandoned.outcome, .notAttempted)
+        XCTAssertEqual(abandoned.attemptCount, 1)
+        XCTAssertTrue(abandoned.executionAttempted)
+        XCTAssertNil(abandoned.localRefusalReason)
+
+        for previous: ResolverTierEvidence.Outcome? in [nil, .served, .answered, .failure] {
+            var health = ResolverTierHealth()
+            if let previous {
+                health.apply(evidence(outcome: previous), at: now.addingTimeInterval(-10), observationSequence: 11)
+                if previous == .failure { health.setRecoveryStatus(.throttled, for: .tierOne) }
+            }
+            health.apply(local, at: now)
+            XCTAssertEqual(health.state(for: .tierOne).lastAdmissionReason, .temporarilyUnavailable)
+            var expected = health.state(for: .tierOne)
+            expected.notAttemptedCount += 1
+            expected.lastAdmissionReason = nil
+            expected.lastAdmissionObservedAt = nil
+            let completedAt = now.addingTimeInterval(1)
+            if previous == nil { expected.lastObservedAt = completedAt }
+
+            XCTAssertEqual(health.apply(abandoned, at: completedAt), .none)
+            XCTAssertEqual(health.state(for: .tierOne), expected,
+                           "A neutral event without its own admission reason retires an older reason, preserving actual peer health")
+        }
+    }
+
+    func testLocalAdmissionReasonsStaySeparateFromPeerHealthAndRepair() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        for (outcome, reason): (ResolverAttemptOutcome, DNSResolverTierHealthSnapshot.AdmissionReason) in [
+            (.socketUnavailable, .temporarilyUnavailable), (.deviceDNSUnavailable, .deviceDNSCaptureUnavailable)
+        ] {
+            let local = classified([.init(address: "192.168.1.1", outcome: outcome, transport: .deviceDNS)])
+            var empty = ResolverTierHealth()
+            XCTAssertEqual(empty.apply(local, at: now), .none)
+            let first = empty.state(for: .tierOne)
+            XCTAssertEqual(first.lastAdmissionReason, reason)
+            XCTAssertEqual(first.lastAdmissionObservedAt, now)
+            XCTAssertEqual(first.failureCount, 0)
+            XCTAssertEqual(first.attemptCount, 0)
+            XCTAssertNil(first.lastFailureReason)
+            XCTAssertFalse(empty.deviceDNSConfirmationNeeded(for: .tierOne))
+            XCTAssertFalse(empty.deviceDNSRecaptureIsConfirmed(for: .tierOne))
+
+            var health = ResolverTierHealth()
+            health.apply(evidence(), at: now.addingTimeInterval(-10), observationSequence: 11)
+            health.setRecoveryStatus(.throttled, for: .tierOne)
+            var expected = health.state(for: .tierOne)
+            expected.notAttemptedCount += 1
+            expected.lastAdmissionReason = reason
+            expected.lastAdmissionObservedAt = now
+            XCTAssertEqual(health.apply(local, at: now), .none)
+            XCTAssertEqual(health.state(for: .tierOne), expected,
+                           "A local skip cannot renew or overwrite actual peer health or deferred repair")
+            XCTAssertTrue(health.deviceDNSConfirmationNeeded(for: .tierOne))
+
+            health.apply(evidence(outcome: .served), at: now.addingTimeInterval(1), observationSequence: 20)
+            XCTAssertNil(health.state(for: .tierOne).lastAdmissionReason)
+            XCTAssertNil(health.state(for: .tierOne).lastAdmissionObservedAt)
+            XCTAssertEqual(health.state(for: .tierOne).lastOutcome, .served)
+        }
+    }
+
     // Oct 2 Wi-Fi capture: one three-second timeout repeatedly restarted a tier
     // that had just replied. A first failure must collect confirmation, not cancel.
     func testFirstDeviceFailureWaitsForAnIndependentConfirmation() {
@@ -208,14 +344,14 @@ final class ResolverTierEvidenceTests: XCTestCase {
 
     func testRawDeviceRejectionIsObservedBeforeItsEncryptedFallbackCompletes() throws {
         let recorder = TierReplyRecorder()
-        let refused = Data([0x12, 0x34, 0x81, 0x85, 0, 0, 0, 0, 0, 0, 0, 0])
-        let orchestrator = replyHookOrchestrator(recorder: recorder, deviceResponse: refused, dohFails: false)
+        let fixture = DNSFallbackResponseTestSupport.fixture(host: "example.com", rcode: 5)
+        let orchestrator = replyHookOrchestrator(recorder: recorder, deviceResponse: fixture.response, dohFails: false)
         let plan = DNSResolverRuntimePlan.make(
             resolver: .device, fallbackToDeviceDNS: false, usesEncryptedDeviceDNSFallback: true,
             deviceDNSAddresses: ["192.168.1.1"], networkKind: .wifi,
             deviceDNSFallbackModeActive: false)
             .recomputingResolverRejectionFallbackTrigger(deviceResolverWedged: true)
-        orchestrator.resolveUpstream(Data(), plan: plan) { recorder.recordResult($0) }
+        orchestrator.resolveUpstream(fixture.query, plan: plan) { recorder.recordResult($0) }
         let result = try XCTUnwrap(recorder.result)
         XCTAssertTrue(recorder.replyObservedBeforeFallback)
         XCTAssertEqual(recorder.replies.map(\.tier), [.tierOne])
@@ -227,13 +363,13 @@ final class ResolverTierEvidenceTests: XCTestCase {
 
     func testRawDeviceFallbackReplyIsStampedOnceWithItsSavedTier() throws {
         let recorder = TierReplyRecorder()
-        let answer = Data([0x12, 0x34, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0])
-        let orchestrator = replyHookOrchestrator(recorder: recorder, deviceResponse: answer, dohFails: true)
+        let fixture = DNSFallbackResponseTestSupport.fixture(host: "example.com")
+        let orchestrator = replyHookOrchestrator(recorder: recorder, deviceResponse: fixture.response, dohFails: true)
         let plan = DNSResolverRuntimePlan.make(
             resolver: .quad9UnfilteredDoH, fallbackToDeviceDNS: true,
             deviceDNSAddresses: ["192.168.1.1"], networkKind: .wifi,
             deviceDNSFallbackModeActive: false)
-        orchestrator.resolveUpstream(Data(), plan: plan) { recorder.recordResult($0) }
+        orchestrator.resolveUpstream(fixture.query, plan: plan) { recorder.recordResult($0) }
         let result = try XCTUnwrap(recorder.result)
         XCTAssertEqual(recorder.replies.map(\.tier), [.tierTwo])
         XCTAssertEqual(recorder.deviceTiers, [.tierTwo])
@@ -243,8 +379,8 @@ final class ResolverTierEvidenceTests: XCTestCase {
 
     func testDeviceExecutorReceivesTheSoleEnabledSavedTierTwo() throws {
         let recorder = TierReplyRecorder()
-        let answer = Data([0x12, 0x34, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0])
-        let orchestrator = replyHookOrchestrator(recorder: recorder, deviceResponse: answer, dohFails: false)
+        let fixture = DNSFallbackResponseTestSupport.fixture(host: "example.com")
+        let orchestrator = replyHookOrchestrator(recorder: recorder, deviceResponse: fixture.response, dohFails: false)
         var configuration = AppConfiguration()
         try configuration.applyDNSResolutionSelections([
             .init(id: DNSResolverPreset.quad9UnfilteredDoH.id, isEnabled: false),
@@ -253,7 +389,7 @@ final class ResolverTierEvidenceTests: XCTestCase {
         let plan = DNSResolverRuntimePlan.make(
             configuration: configuration, deviceDNSAddresses: ["192.168.1.1"],
             networkKind: .wifi, deviceDNSFallbackModeActive: false)
-        orchestrator.resolveUpstream(Data(), plan: plan) { recorder.recordResult($0) }
+        orchestrator.resolveUpstream(fixture.query, plan: plan) { recorder.recordResult($0) }
         XCTAssertNotNil(recorder.result)
         XCTAssertEqual(recorder.deviceTiers, [.tierTwo])
         XCTAssertEqual(recorder.replies.map(\.tier), [.tierTwo])
@@ -261,14 +397,14 @@ final class ResolverTierEvidenceTests: XCTestCase {
 
     func testWholeLegSealingRetainsItsEarlierUDPReplyStamp() throws {
         let recorder = TierReplyRecorder()
-        let answer = Data([0x12, 0x34, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0])
+        let fixture = DNSFallbackResponseTestSupport.fixture(host: "example.com")
         let orchestrator = replyHookOrchestrator(
-            recorder: recorder, deviceResponse: answer, dohFails: false, deviceReplySequence: 20)
+            recorder: recorder, deviceResponse: fixture.response, dohFails: false, deviceReplySequence: 20)
         let plan = DNSResolverRuntimePlan.make(
             resolver: .device, fallbackToDeviceDNS: false,
             deviceDNSAddresses: ["192.168.1.1"], networkKind: .wifi,
             deviceDNSFallbackModeActive: false)
-        orchestrator.resolveUpstream(Data(), plan: plan) { recorder.recordResult($0) }
+        orchestrator.resolveUpstream(fixture.query, plan: plan) { recorder.recordResult($0) }
         let result = try XCTUnwrap(recorder.result)
         XCTAssertEqual(recorder.replies.first?.replySequence, 20)
         XCTAssertEqual(result.tierEvidence.first?.replySequence, 20, "Whole-leg hook must not re-stamp raw UDP reply as 50")

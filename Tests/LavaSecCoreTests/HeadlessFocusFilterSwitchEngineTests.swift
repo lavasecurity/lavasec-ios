@@ -468,6 +468,42 @@ final class HeadlessFocusFilterSwitchEngineTests: XCTestCase {
                        "A committed headless switch must post the foreground-reconcile nudge.")
     }
 
+    func testStaleStartupWriteCannotOverwriteCommittedBackgroundSwitch() async throws {
+        let h = makeFocusSwitchEngineHarness(); defer { cleanupFocusSwitchHarness(h) }
+        let staged = try await stageFocusSwitchWarmArtifact(cacheDir: h.env.catalogCacheURL, containerDir: h.dir)
+        try seedFocusSwitchLibraryWithWarmTarget(h, token: staged.token, targetEnabled: ["source-a"])
+        // Startup has loaded the previous filter, then yields during snapshot preparation.
+        let startupConfiguration = try JSONDecoder().decode(
+            AppConfiguration.self, from: Data(contentsOf: h.env.configurationURL))
+        let startupLibrary = try JSONDecoder().decode(
+            FilterLibrary.self, from: Data(contentsOf: h.env.filterLibraryURL))
+
+        let outcome = await HeadlessFocusFilterSwitchEngine.performSwitch(toFilterID: "f2", env: h.env)
+        XCTAssertEqual(outcome, .committed)
+        let committedConfiguration = try Data(contentsOf: h.env.configurationURL)
+        let committedLibrary = try Data(contentsOf: h.env.filterLibraryURL)
+        let committedPointer = FilterArtifactStore(directoryURL: h.dir).loadArtifactPointer()
+
+        // Resume through the ordinary writer defaults, exactly as automatic startup does.
+        // Refusal must precede both writes: a later artifact-flip fence cannot undo a
+        // stale configuration already written before the app is suspended.
+        XCTAssertThrowsError(try SharedFilterStatePersistence.writeConfigurationAndLibrary(
+            configuration: startupConfiguration,
+            library: startupLibrary,
+            configurationURL: h.env.configurationURL,
+            filterLibraryURL: h.env.filterLibraryURL,
+            crossProcessLockURL: h.env.configurationWriteLockURL
+        )) { error in
+            XCTAssertTrue(error is SharedFilterStatePersistence.StaleBaseGenerationError)
+        }
+        XCTAssertEqual(try Data(contentsOf: h.env.configurationURL), committedConfiguration)
+        XCTAssertEqual(try Data(contentsOf: h.env.filterLibraryURL), committedLibrary)
+        XCTAssertEqual(FilterArtifactStore(directoryURL: h.dir).loadArtifactPointer(), committedPointer)
+        XCTAssertEqual(committedPointer?.token, staged.token)
+        XCTAssertEqual(PendingFilterSwitchStore.current(in: h.defaults)?.targetFilterID, "f2")
+        XCTAssertEqual(FocusSwitchDiagnostics.last(in: h.defaults)?.outcome, "committed")
+    }
+
     func testCommittedDecisionIsWatermarkedBeforeDelayedOutcomeNotification() async throws {
         // The outcome callback is allowed to suspend after the engine has decided. A clear during
         // that suspension must still hide the decision when the consent-gated record finally lands.

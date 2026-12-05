@@ -26,6 +26,8 @@ extension PacketTunnelProvider {
     // enabled — Connect-On-Demand is what brings the tunnel back after the cancel.
 
     func selfReconnectIfPolicyAllows(assessment: ProtectionConnectivityAssessment, now: Date) {
+        // Preparation owns its own waiting; diagnostic failures cannot restart an unfinished provider.
+        guard tunnelStartupDidComplete else { return }
         guard !hasRequestedSelfReconnect else {
             return
         }
@@ -249,11 +251,16 @@ extension PacketTunnelProvider {
             minimumDelay: TimeInterval(Self.udpDNSTimeoutSeconds + Self.tcpDNSTimeoutSeconds))
     }
 
+    private func deviceDNSRecoveryReason(_ evidence: ResolverTierEvidence) -> String {
+        if evidence.lostDestinationRoutes { return "retained-dns-no-route" }
+        return evidence.failureReason?.rawValue ?? evidence.outcome.rawValue
+    }
+
     func logDeviceDNSTierConfirmation(evidence: ResolverTierEvidence, decision: String, sequence: UInt64) {
         LavaSecDeviceDebugLog.append(component: "tunnel", event: "dns-tier-confirmation", details: [
             "tier": evidence.tier.rawValue, "decision": decision, "sequence": "\(sequence)",
             "outcome": evidence.outcome.rawValue, "transport": evidence.transport.rawValue,
-            "reason": evidence.failureReason?.rawValue ?? evidence.outcome.rawValue])
+            "reason": deviceDNSRecoveryReason(evidence)])
     }
 
     func evaluateDeviceDNSTierRecapture(
@@ -298,7 +305,7 @@ extension PacketTunnelProvider {
         case .noAction: status = .unavailable
         }
         resolverTierHealth.setRecoveryStatus(status, for: evidence.tier)
-        let signature = "\(evidence.tier.rawValue)|\(decision)|\(evidence.failureReason?.rawValue ?? "device-dns")|\(protectionIsWanted)"
+        let signature = "\(evidence.tier.rawValue)|\(decision)|\(deviceDNSRecoveryReason(evidence))|\(protectionIsWanted)"
         if lastResolverTierRecoveryLogSignature != signature {
             lastResolverTierRecoveryLogSignature = signature
             LavaSecDeviceDebugLog.append(component: "tunnel", event: "dns-tier-recovery", details: [
@@ -306,7 +313,7 @@ extension PacketTunnelProvider {
                 "recoveryKind": "recaptureDeviceDNS",
                 "decision": "\(decision)",
                 "protectionEnabled": "\(protectionIsWanted)",
-                "reason": evidence.failureReason?.rawValue ?? "device-dns",
+                "reason": deviceDNSRecoveryReason(evidence),
                 "attemptsInWindow": "\(attempts.count)"])
         }
         guard decision == .reconnect else {
@@ -336,6 +343,13 @@ extension PacketTunnelProvider {
                 && ChainedResolverEgressPolicy.permitsTierOneFallbackOnPhysicalInterface(
                     chainedIsLatched: true, routingPolicy: upstream.routingPolicy)
         }
+        let staleCapture = exhaustedMaskedDNSHandoffEpoch.flatMap { handoff in
+            deviceDNSCaptureProvenance.captureEpoch.map { $0 < handoff }
+        } ?? false
+        let selections = currentAppConfiguration().dnsResolutionSelections
+        let index = evidence.tier == .tierOne ? 0 : 1
+        guard selections.indices.contains(index), selections[index].isEnabled,
+              selections[index].resolver?.transport == .deviceDNS else { return false }
         let context = ResolverTierEvidence.DeviceDNSRecaptureContext(
             lifecycle: tunnelLifecycleIsActive ? tunnelLifecycleGeneration : 0,
             latchEpoch: mode.isChainedUpstream ? tunnelDataPathLatchEpoch : nil,
@@ -345,7 +359,9 @@ extension PacketTunnelProvider {
                 && currentResolverHealthSchedulingView().networkPathIsSatisfied,
             snapshotAvailable: !isResidentFailClosedDueToUnavailableSnapshot(),
             currentDeviceDNSAddresses: deviceDNSResolverAddresses,
-            profileCoveredAddresses: evidence.resolverAddresses.filter { latchedChainedAllowedIPsCover($0) })
+            profileCoveredAddresses: deviceDNSResolverAddresses.filter { latchedChainedAllowedIPsCover($0) },
+            permitsRetainedRouteRepair: staleCapture && ProtectionConnectivityPolicy.hasSustainedUncoveredDNSFailure(health)
+                && !mode.isChainedUpstream)
         return evidence.permitsDeviceDNSRecapture(in: context)
     }
 
@@ -370,7 +386,7 @@ extension PacketTunnelProvider {
                   self.currentResolverTierContextIdentity() == context else { return }
             for tier in DNSResolverTier.allCases {
                 if let evidence = self.latestResolverTierEvidence[tier],
-                   evidence.resolverKind == .device, evidence.outcome == .failure {
+                   evidence.resolverKind == .device, evidence.isDeviceRepairCandidate {
                     self.resolverTierHealth.invalidateDeviceDNSConfirmation(
                         for: tier, observationSequence: self.nextResolverTierObservationSequence())
                     self.scheduleDeviceDNSTierConfirmation(evidence: evidence, now: Date())
@@ -398,7 +414,7 @@ extension PacketTunnelProvider {
     private func reconsiderDeviceDNSTierRecovery(now: Date) {
         for tier in DNSResolverTier.allCases {
             guard let evidence = latestResolverTierEvidence[tier],
-                  evidence.resolverKind == .device, evidence.outcome == .failure else { continue }
+                  evidence.resolverKind == .device, evidence.isDeviceRepairCandidate else { continue }
             if let sequence = resolverTierHealth.deviceDNSRecaptureObservationSequence(for: tier) {
                 evaluateDeviceDNSTierRecapture(evidence: evidence, observationSequence: sequence, now: now)
             } else if resolverTierHealth.deviceDNSConfirmationNeeded(for: tier) {
@@ -435,6 +451,10 @@ extension PacketTunnelProvider {
             guard let self, self.hasRequestedSelfReconnect, self.tunnelLifecycleIsActive else {
                 return
             }
+            guard self.tunnelStartupDidComplete else {
+                self.hasRequestedSelfReconnect = false
+                return
+            }
             // A queued smoke-probe or organic-query success can run on this queue between
             // the decision and this fresh turn, clearing the wedge WITHOUT clearing this
             // latch. Re-RUN THE FULL self-reconnect policy against fresh `health` (NOT just
@@ -451,14 +471,14 @@ extension PacketTunnelProvider {
                 guard self.resolverTierContextIdentity == tierGrant.contextIdentity,
                       self.currentResolverTierContextIdentity() == tierGrant.contextIdentity,
                       self.resolverRuntimeGeneration == tierGrant.runtimeGeneration,
-                      self.latestResolverTierEvidence[tierGrant.evidence.tier]?.outcome == .failure,
+                      self.latestResolverTierEvidence[tierGrant.evidence.tier]?.isDeviceRepairCandidate == true,
                       let sendSequence = tierGrant.evidence.sendSequence,
                       self.resolverTierHealth.deviceDNSRecaptureIsConfirmed(
                         for: tierGrant.evidence.tier, sendSequence: sendSequence,
                         observationSequence: tierGrant.observationSequence),
                       self.deviceDNSTierRecaptureIsEligible(tierGrant.evidence) else {
                     self.hasRequestedSelfReconnect = false
-                    if self.latestResolverTierEvidence[tierGrant.evidence.tier]?.outcome == .failure,
+                    if self.latestResolverTierEvidence[tierGrant.evidence.tier]?.isDeviceRepairCandidate == true,
                        self.resolverTierHealth.deviceDNSConfirmationNeeded(for: tierGrant.evidence.tier)
                         || self.resolverTierHealth.deviceDNSRecaptureIsConfirmed(for: tierGrant.evidence.tier) {
                         self.resolverTierHealth.setRecoveryStatus(.waiting, for: tierGrant.evidence.tier)
@@ -556,7 +576,7 @@ extension PacketTunnelProvider {
                 self.projectResolverTierHealth()
                 self.persistHealthIfNeeded(force: true)
             }
-            let committedReason = tierGrant?.evidence.failureReason?.rawValue
+            let committedReason = tierGrant.map { self.deviceDNSRecoveryReason($0.evidence) }
                 ?? self.health.lastFailureReason ?? "dns-wedged"
             // Durable GAP evidence, decoupled from the rate-limiter's stores (which forget by
             // design: the credit deletes the recovered attempt, the marker above is one-shot,
@@ -973,6 +993,12 @@ extension PacketTunnelProvider {
         if let requestedAt = control.clearFilteringCountsRequestedAt,
            requestedAt > (diagnostics.lastAppliedFilteringCountsClearAt ?? .distantPast) {
             diagnostics.clearFilteringCounts(startedAt: requestedAt)
+            didApplyControl = true
+        }
+
+        if let requestedAt = control.clearDNSFallbackHistoryRequestedAt,
+           requestedAt > (diagnostics.lastAppliedDNSFallbackClearAt ?? .distantPast) {
+            diagnostics.clearDNSFallbackHistory(clearedAt: requestedAt)
             didApplyControl = true
         }
 

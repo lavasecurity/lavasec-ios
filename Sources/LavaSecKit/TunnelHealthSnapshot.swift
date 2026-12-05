@@ -60,10 +60,14 @@ public struct TunnelHealthSnapshot: Codable, Equatable, Sendable {
     public var deviceDNSUnavailableCount: Int
     /// Whether the most recently observed network path was satisfied.
     public var networkPathIsSatisfied: Bool
+    /// Independent physical internet evidence; absent on older providers and while chained.
+    public var internetPath: InternetPathHealthSnapshot? = nil
     /// The time of the most recent DNS smoke probe, if one has run.
     public var lastDNSSmokeProbeAt: Date?
     /// The outcome of the most recent DNS smoke probe, if one has run.
     public var lastDNSSmokeProbeSucceeded: Bool?
+    /// Failure of the most recent completed probe, independent of ordinary DNS traffic.
+    public var lastDNSSmokeProbeFailureReason: String?
     /// The number of successful DNS smoke probes recorded.
     public var dnsSmokeProbeSuccessCount: Int
     /// The number of failed DNS smoke probes recorded.
@@ -483,8 +487,10 @@ public struct TunnelHealthSnapshot: Codable, Equatable, Sendable {
         case deviceDNSFallbackSuccessCount
         case deviceDNSUnavailableCount
         case networkPathIsSatisfied
+        case internetPath
         case lastDNSSmokeProbeAt
         case lastDNSSmokeProbeSucceeded
+        case lastDNSSmokeProbeFailureReason
         case dnsSmokeProbeSuccessCount
         case dnsSmokeProbeFailureCount
         case consecutiveDNSSmokeProbeFailureCount
@@ -576,6 +582,7 @@ public struct TunnelHealthSnapshot: Codable, Equatable, Sendable {
         networkPathIsSatisfied: Bool = true,
         lastDNSSmokeProbeAt: Date? = nil,
         lastDNSSmokeProbeSucceeded: Bool? = nil,
+        lastDNSSmokeProbeFailureReason: String? = nil,
         dnsSmokeProbeSuccessCount: Int = 0,
         dnsSmokeProbeFailureCount: Int = 0,
         consecutiveDNSSmokeProbeFailureCount: Int = 0,
@@ -664,6 +671,7 @@ public struct TunnelHealthSnapshot: Codable, Equatable, Sendable {
         self.networkPathIsSatisfied = networkPathIsSatisfied
         self.lastDNSSmokeProbeAt = lastDNSSmokeProbeAt
         self.lastDNSSmokeProbeSucceeded = lastDNSSmokeProbeSucceeded
+        self.lastDNSSmokeProbeFailureReason = lastDNSSmokeProbeFailureReason
         self.dnsSmokeProbeSuccessCount = dnsSmokeProbeSuccessCount
         self.dnsSmokeProbeFailureCount = dnsSmokeProbeFailureCount
         self.consecutiveDNSSmokeProbeFailureCount = consecutiveDNSSmokeProbeFailureCount
@@ -769,6 +777,7 @@ public struct TunnelHealthSnapshot: Codable, Equatable, Sendable {
             Int.self,
             forKey: .deviceDNSUnavailableCount
         ) ?? 0
+        self.internetPath = try container.decodeIfPresent(InternetPathHealthSnapshot.self, forKey: .internetPath)
         self.networkPathIsSatisfied = try container.decodeIfPresent(
             Bool.self,
             forKey: .networkPathIsSatisfied
@@ -777,6 +786,7 @@ public struct TunnelHealthSnapshot: Codable, Equatable, Sendable {
             Date.self,
             forKey: .lastDNSSmokeProbeAt
         )
+        self.lastDNSSmokeProbeFailureReason = try container.decodeIfPresent(String.self, forKey: .lastDNSSmokeProbeFailureReason)
         self.lastDNSSmokeProbeSucceeded = try container.decodeIfPresent(
             Bool.self,
             forKey: .lastDNSSmokeProbeSucceeded

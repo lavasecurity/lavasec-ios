@@ -117,6 +117,9 @@ extension PacketTunnelProvider {
                 captured: captured,
                 preserveOnEmptyCapture: true
             )
+            deviceDNSCaptureProvenance.recordCapture(
+                hasUsableAddresses: !captured.isEmpty, pathEpoch: dnsFallbackPathEpoch,
+                awaitingInitialPath: resolverTierObservedPathKind == nil, now: Date())
 
             // THE `masked` TERM IS THE POINT OF THIS LINE. `capturedCount: 0` alone cannot
             // say whether the network stopped answering or whether we simply read our own
@@ -152,7 +155,7 @@ extension PacketTunnelProvider {
                         reason: "device-dns-recaptured-on-retry",
                         force: true
                     )
-                    writeServerFailures(for: pendingResponses, reason: "device-dns-recaptured-on-retry")
+                    replayPendingAfterResolverChange(pendingResponses, reason: "device-dns-recaptured-on-retry")
                     scheduleResolverSmokeProbeIfNeeded(reason: "device-dns-recaptured-on-retry")
                 }
                 return
@@ -198,6 +201,7 @@ extension PacketTunnelProvider {
             // pinned: PacketTunnelDNSRuntimeSourceTests.testDeviceDNSCaptureExhaustionPreservesResolversAndVerifiesByProbe
             let routesToEncryptedFallback = currentResolverRuntimeConfiguration().encryptedFallback != nil
             cycle.noteExhausted()
+            exhaustedMaskedDNSHandoffEpoch = read.isMaskedBySelf ? lastPhysicalDNSHandoffEpoch : nil
 
             let schedulingView = currentResolverHealthSchedulingView()
             let verification = DeviceDNSFallbackPolicy.exhaustionVerificationDecision(
