@@ -341,6 +341,8 @@ public struct DiagnosticsStore: Codable, Sendable {
     private var hourlyCollectionStartedAt: Date?
     private var hourlyTimeZoneIdentifier: String?
     private var activeLocalProtectionStartedAt: Date?
+    /// Bounded numeric DNS decisions, independent of domain-history consent and debug logs.
+    public private(set) var dnsFallbackHistory: DNSFallbackHistory
     /// The start of the current running-count period.
     public private(set) var startedAt: Date
 
@@ -356,6 +358,8 @@ public struct DiagnosticsStore: Codable, Sendable {
     public private(set) var lastAppliedDomainHistoryClearAt: Date?
     /// The filtering-count clear request most recently applied by this store.
     public private(set) var lastAppliedFilteringCountsClearAt: Date?
+    /// Durable fence against replaying an all-logs clear or a pre-clear DNS callback.
+    public private(set) var lastAppliedDNSFallbackClearAt: Date?
 
     /// Set whenever a fine-grained prune actually removes events — on load's
     /// day-rollover reset, on record, or on an explicit prune — so the owner can
@@ -375,9 +379,11 @@ public struct DiagnosticsStore: Codable, Sendable {
         self.hourlyCollectionStartedAt = nil
         self.hourlyTimeZoneIdentifier = nil
         self.activeLocalProtectionStartedAt = nil
+        self.dnsFallbackHistory = DNSFallbackHistory()
         self.startedAt = startedAt
         self.lastAppliedDomainHistoryClearAt = nil
         self.lastAppliedFilteringCountsClearAt = nil
+        self.lastAppliedDNSFallbackClearAt = nil
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -394,6 +400,8 @@ public struct DiagnosticsStore: Codable, Sendable {
         case startedAt
         case lastAppliedDomainHistoryClearAt
         case lastAppliedFilteringCountsClearAt
+        case dnsFallbackHistory
+        case lastAppliedDNSFallbackClearAt
     }
 
     /// Decodes a diagnostics store, supplying defaults for older persisted payloads.
@@ -416,6 +424,9 @@ public struct DiagnosticsStore: Codable, Sendable {
         startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt) ?? Date()
         lastAppliedDomainHistoryClearAt = try container.decodeIfPresent(Date.self, forKey: .lastAppliedDomainHistoryClearAt)
         lastAppliedFilteringCountsClearAt = try container.decodeIfPresent(Date.self, forKey: .lastAppliedFilteringCountsClearAt)
+        // Unknown future/corrupt optional evidence must not discard existing user diagnostics.
+        dnsFallbackHistory = (try? container.decodeIfPresent(DNSFallbackHistory.self, forKey: .dnsFallbackHistory)) ?? DNSFallbackHistory()
+        lastAppliedDNSFallbackClearAt = try container.decodeIfPresent(Date.self, forKey: .lastAppliedDNSFallbackClearAt)
 
         seedCurrentDayCountIfNeeded(calendar: .current)
     }
@@ -437,6 +448,23 @@ public struct DiagnosticsStore: Codable, Sendable {
         try container.encode(startedAt, forKey: .startedAt)
         try container.encodeIfPresent(lastAppliedDomainHistoryClearAt, forKey: .lastAppliedDomainHistoryClearAt)
         try container.encodeIfPresent(lastAppliedFilteringCountsClearAt, forKey: .lastAppliedFilteringCountsClearAt)
+        try container.encode(dnsFallbackHistory, forKey: .dnsFallbackHistory)
+        try container.encodeIfPresent(lastAppliedDNSFallbackClearAt, forKey: .lastAppliedDNSFallbackClearAt)
+    }
+
+    /// Records privacy-safe fallback facts even when both local-history toggles are off.
+    @discardableResult
+    public mutating func recordDNSFallback(_ incident: DNSFallbackIncident, now: Date = Date()) -> Bool {
+        guard incident.timestamp > (lastAppliedDNSFallbackClearAt ?? .distantPast) else { return false }
+        dnsFallbackHistory.record(incident, now: now)
+        return true
+    }
+
+    /// Only the explicit all-local-logs clear should erase these numeric incident facts.
+    public mutating func clearDNSFallbackHistory(clearedAt: Date = Date()) {
+        guard clearedAt > (lastAppliedDNSFallbackClearAt ?? .distantPast) else { return }
+        dnsFallbackHistory = DNSFallbackHistory()
+        lastAppliedDNSFallbackClearAt = clearedAt
     }
 
     /// The summary for the day containing the current start time.

@@ -98,6 +98,19 @@ public struct ProtectionStatusPublication: Codable, Equatable, Sendable {
         return max(0, Self.leaseSeconds - Double(clock.continuousNanoseconds - continuousNanoseconds) / 1_000_000_000)
     }
 
+    /// Before connected IPC can prove identity, only the negative setup claim may be
+    /// shown. This never grants connected ownership, repairs, or positive evidence.
+    public func pendingStartupStatus(clock: ProtectionStatusPublicationClock.Sample,
+                                     notBefore: Date) -> ProtectionStatus? {
+        guard status.isPendingNetworkSetup, schemaVersion == 1, revision > 0,
+              !providerLifecycleID.isEmpty, !bootSessionID.isEmpty,
+              bootSessionID == clock.bootSessionID, observedAt >= notBefore,
+              observedAt <= clock.date, clock.continuousNanoseconds >= continuousNanoseconds,
+              Double(clock.continuousNanoseconds - continuousNanoseconds) / 1_000_000_000 < Self.leaseSeconds
+        else { return nil }
+        return status
+    }
+
     /// Only a fresh foreign publication newer than the identity observation can challenge cached ownership.
     /// Expired/previous-boot files and older retired writers cannot erase fresher live IPC proof.
     public func requiresIdentityRevalidation(providerLifecycleID: String?,
@@ -156,10 +169,16 @@ public struct ProtectionStatusPublisher: Sendable {
         }
         let projection = state.projection
         let pause = evidence.pauseUntil.flatMap { $0 > clock.date ? $0 : nil }
-        let status: ProtectionStatus = !evidence.lifecycleIsActive ? .unavailable : .resolve(lifecycle: .connected,
+        let status: ProtectionStatus = !evidence.lifecycleIsActive ? .unavailable
+            : evidence.startupPhase?.status ?? .resolve(lifecycle: .connected,
             pauseUntil: pause, chainedEstablishing: projection.claim == .establishing,
             observationUnavailable: projection.claim == .checking,
-            forwardingUnconfirmed: projection.claim == .unconfirmed, setupReady: projection.setupReady,
+            forwardingUnconfirmed: projection.claim == .unconfirmed,
+            chainedFailure: evidence.chainedFailure == true,
+            internetUnverified: ConnectivityHealthSupervisor().assess(
+                for: .init(isConnected: true, health: evidence.health),
+                authority: .init(chainedIsLatched: evidence.isChained), now: clock.date).verdict(for: .internetPath).level != .healthy,
+            setupReady: projection.setupReady,
             runtimeCondition: evidence.runtimeCondition ?? .normal,
             connectivity: ProtectionConnectivityPolicy.assessment(isConnected: true, health: evidence.health,
                 now: clock.date).severity)

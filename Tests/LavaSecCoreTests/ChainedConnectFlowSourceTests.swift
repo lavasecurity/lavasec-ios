@@ -361,7 +361,10 @@ final class ChainedConnectFlowSourceTests: XCTestCase {
         XCTAssertTrue(projection.contains("protectionActionPresentation.status(whileObserving: status)"))
         XCTAssertTrue(projection.contains("forwardingUnconfirmed: chainedForwardingUnconfirmed"))
         XCTAssertTrue(projection.contains("guardStatusPresentation.title"))
-        XCTAssertTrue(projection.contains("switch protectionStatus {"))
+        let subtitle = try sourceBlock(in: projection, startingAt: "var protectionSubtitle: String {",
+            endingBefore: "case .paused:")
+        XCTAssertTrue(subtitle.contains("let status = protectionStatus"))
+        XCTAssertTrue(subtitle.contains("switch status {"))
 
         XCTAssertTrue(source.contains("var protectionSymbolName: String {\n        switch protectionStatus {"))
         XCTAssertTrue(source.contains("var protectionTintRole: ProtectionTintRole {\n        guardStatusPresentation.tintRole"))

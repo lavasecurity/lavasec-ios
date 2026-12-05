@@ -93,3 +93,17 @@ public struct DNSPatchInitialDiscoveryPolicy: Sendable {
         return .complete(completion)
     }
 }
+
+/// Deduplicates equivalent platform path callbacks without hiding a changed path.
+/// Each interface owns its observation; equality is supplied by the platform path value.
+public struct DNSPatchPathObservationGate<Path: Equatable & Sendable>: Sendable {
+    private var paths: [DNSPatchInitialDiscoveryPolicy.Interface: Path] = [:]
+    /// Starts with no observed interface paths.
+    public init() {}
+    /// True retires the previous evaluation; false preserves its connection and token.
+    public mutating func observe(_ path: Path, on interface: DNSPatchInitialDiscoveryPolicy.Interface) -> Bool {
+        guard paths[interface] != path else { return false }
+        paths[interface] = path
+        return true
+    }
+}

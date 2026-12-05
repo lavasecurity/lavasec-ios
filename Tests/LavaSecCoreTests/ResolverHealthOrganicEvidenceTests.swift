@@ -122,6 +122,39 @@ final class ResolverHealthOrganicEvidenceTests: XCTestCase {
             chainedDataPathLatched: true, clientDeadlineExpired: true).outcome, .governedByOutageSupervisor)
     }
 
+    func testTierBudgetAndGlobalCapacityRefusalsDoNotCreateResolverOrAggregateFailure() {
+        for outcome: ResolverAttemptOutcome in [.tierBudgetExpiredBeforeSend, .resolverCapacityUnavailable] {
+            let unsent = result(response: nil, outcome: outcome)
+            let evidence = ResolverOrganicUpstreamEvidence(occurredAt: later, result: unsent)
+            XCTAssertEqual(evidence.outcome, .declinedByPolicy)
+            XCTAssertEqual(evidence.attempts.map(\.outcome), [.notAttempted])
+            let neutral = ResolverHealthGateway.reduce(state: ResolverHealthEvidenceState(),
+                event: .organicUpstreamCompleted(ResolverHealthOrganicUpstreamCompletion(
+                    occurredAt: later, result: unsent)), projectingOnto: providerBase())
+            XCTAssertEqual(neutral.state.session.upstreamFailureCount, 0)
+            XCTAssertEqual(neutral.state.session.resolverFailureCounts, [:])
+            XCTAssertTrue(neutral.transition.effects.isEmpty)
+        }
+    }
+
+    func testLateValidReplyNeverCreatesPeerOrAggregateFailure() {
+        let late = result(response: nil, outcome: .replyAfterDeadline)
+        for clientExpired in [false, true] {
+            let evidence = ResolverOrganicUpstreamEvidence(
+                occurredAt: later, result: late, clientDeadlineExpired: clientExpired)
+            XCTAssertEqual(evidence.outcome, .declinedByPolicy)
+            XCTAssertEqual(evidence.attempts.map(\.outcome), [.success])
+            let reduced = ResolverHealthGateway.reduce(state: ResolverHealthEvidenceState(),
+                event: .organicUpstreamCompleted(ResolverHealthOrganicUpstreamCompletion(
+                    occurredAt: later, result: late, clientDeadlineExpired: clientExpired)),
+                projectingOnto: providerBase())
+            XCTAssertEqual(reduced.state.session.upstreamFailureCount, 0)
+            XCTAssertEqual(reduced.state.session.resolverFailureCounts, [:])
+            XCTAssertEqual(reduced.state.session.upstreamSuccessCount, 0)
+            XCTAssertEqual(reduced.state.session.resolverSuccessCounts.values.reduce(0, +), 1)
+        }
+    }
+
     func testStateGatewayConvertsOrganicEncryptedFallbackCarry() {
         let encryptedResult = result(
             response: acceptedAnswer(),

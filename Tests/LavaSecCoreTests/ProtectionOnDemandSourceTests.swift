@@ -607,6 +607,57 @@ final class ProtectionOnDemandSourceTests: XCTestCase {
         )
     }
 
+    func testStartupSnapshotPublicationKeepsItsOriginalGenerationFence() throws {
+        let block = try sourceBlock(
+            in: readAppViewModelSource(),
+            startingAt: "func reconcileTunnelSnapshotAfterLaunch() async",
+            endingBefore: "func sendTunnelMessage("
+        )
+        let capture = try XCTUnwrap(block.range(of: "let startupGeneration = configuration.configurationGeneration"))
+        let firstAwait = try XCTUnwrap(block.range(of: "await refreshProtectionStatus(force: true)"))
+        XCTAssertLessThan(capture.lowerBound, firstAwait.lowerBound)
+        XCTAssertTrue(block.contains("expectedConfigurationGeneration: startupGeneration"))
+        let superseded = try sourceBlock(
+            in: block,
+            startingAt: "catch is SharedFilterStatePersistence.StaleBaseGenerationError",
+            endingBefore: "} catch {"
+        )
+        let reload = try XCTUnwrap(superseded.range(of: "await reloadFilterStateForStartupRepair()"))
+        let retry = try XCTUnwrap(superseded.range(of: "scheduleFailClosedReconcileRetryIfNeeded()"))
+        XCTAssertLessThan(reload.lowerBound, retry.lowerBound)
+        XCTAssertFalse(superseded.contains("clearFailClosedReconcileRetryLadder()"))
+        XCTAssertTrue(superseded.contains("await reconcilePendingFilterSwitch()"))
+    }
+
+    func testStartupReloadRunsTheCommittedSwitchAdoptionTailBeforeClearingItsMarker() throws {
+        let source = try readAppViewModelSource()
+        let reload = try sourceBlock(
+            in: source,
+            startingAt: "func reloadFilterStateForStartupRepair() async -> Bool",
+            endingBefore: "func reconcilePendingFilterSwitch()"
+        )
+        XCTAssertTrue(reload.contains("guard !isForegroundManualSwitchInFlight"))
+        XCTAssertTrue(reload.contains("library.activeFilterID != previousLibrary.activeFilterID"))
+        XCTAssertTrue(reload.contains("library.activeFilter.lastCompiledToken == pointerToken"))
+        XCTAssertTrue(reload.contains("configuration = previousConfiguration"))
+        XCTAssertTrue(reload.contains("library = previousLibrary"))
+        XCTAssertTrue(reload.contains("await applyCommittedOnDiskActiveFilter(adoptToken: adoptToken, restoreRequest: restoreRequest)"))
+        let tail = try sourceBlock(
+            in: source,
+            startingAt: "private func applyCommittedOnDiskActiveFilter(",
+            endingBefore: "// The headless Focus warm-switch orchestration"
+        )
+        let blockEdits = try XCTUnwrap(tail.range(of: "hasPendingWarmSwitchCacheRehydration = true"))
+        let firstRead = try XCTUnwrap(tail.range(of: "await warmReusableSnapshotForSwitch("))
+        XCTAssertLessThan(blockEdits.lowerBound, firstRead.lowerBound)
+        XCTAssertTrue(tail.contains("retryPendingWarmSwitchCacheRehydration()"))
+        let retry = try sourceBlock(in: source, startingAt: "func retryPendingWarmSwitchCacheRehydration()",
+                                    endingBefore: "func duplicateName(of name:")
+        XCTAssertTrue(retry.contains("committedCacheOnly: true"))
+        XCTAssertEqual(retry.components(separatedBy: "!committedCacheOnly || warmCacheInputsArePublished()").count - 1, 2)
+        XCTAssertTrue(retry.contains("SharedFilterStatePersistence.matchesPublishedCacheInputs("))
+    }
+
     func testEnablingProtectionDoesNotPromptForNotifications() throws {
         // Notification authorization is requested only at the onboarding
         // notifications step (and contextually on first delivery), never as a

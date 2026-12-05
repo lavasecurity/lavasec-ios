@@ -2,6 +2,25 @@ import XCTest
 @testable import LavaSecKit
 
 final class DNSPatchInitialDiscoveryPolicyTests: XCTestCase {
+    func testRepeatedEquivalentPathsPreserveEvaluationButAChangedPathFencesIt() {
+        var gate = DNSPatchPathObservationGate<Int>()
+        var policy = DNSPatchInitialDiscoveryPolicy()
+        XCTAssertTrue(gate.observe(1, on: .cellular))
+        let first = token(policy.pathObserved(.cellular, isSatisfied: true))
+        policy.pathObserved(.wifi, isSatisfied: false)
+        for _ in 0..<100 { XCTAssertFalse(gate.observe(1, on: .cellular)) }
+        XCTAssertEqual(policy.evaluationCompleted(.cellular, token: first, endpointIsAdmitted: true), .complete(.succeeded))
+
+        policy = .init()
+        let old = token(policy.pathObserved(.cellular, isSatisfied: true))
+        XCTAssertTrue(gate.observe(2, on: .cellular))
+        let current = token(policy.pathObserved(.cellular, isSatisfied: true))
+        policy.pathObserved(.wifi, isSatisfied: false)
+        XCTAssertEqual(policy.evaluationCompleted(.cellular, token: old, endpointIsAdmitted: true), .none)
+        XCTAssertEqual(policy.evaluationCompleted(.cellular, token: current, endpointIsAdmitted: true), .complete(.succeeded))
+        XCTAssertTrue(gate.observe(2, on: .wifi), "Interfaces have independent observations.")
+    }
+
     private func token(_ action: DNSPatchInitialDiscoveryPolicy.Action) -> UInt64 {
         guard case .evaluate(let token) = action else {
             XCTFail("An active initial path requires a new evaluation token.")

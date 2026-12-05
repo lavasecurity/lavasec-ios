@@ -40,7 +40,8 @@ T0  upstream DNS =          (absent)
  ↓  through the tunnel
 T1  user's resolver         T1  user's resolver
  ↓  physical, split only     ↓  physical
-[one rung, by T1's transport — see below]
+T2  enabled selected        T2  enabled selected
+    fallback, if any            fallback, if any
  ↓
 (fail closed, INV-DNS-1)    (fail closed, INV-DNS-1)
 ```
@@ -96,6 +97,87 @@ the ordinary ladder.
 Whatever rung sits beneath T1 is the same in both columns, and while chained it runs on the
 RUNG'S own interface rather than the orchestrator's (`INV-CHAIN-7`).
 
+### Permission, answer meaning, and health are separate
+
+The implementation follows [infra PR #340](https://github.com/lavasecurity/lavasec-infra/pull/340).
+Before each transition, the same live lifecycle, latch, path, whole-query deadline,
+enabled selection, filtering and configured egress rules must still permit it.
+A full-tunnel hop anywhere in the chain forbids physical T1/T2 fallback. Split mode
+also requires the user's existing DNS fallback preference. No result grants a new interface.
+
+An authorized lower tier may run after silence, connection/send/receive failure,
+temporary interface or socket unavailability, exhausted usable endpoints, backoff,
+or the current tier's time budget. A tier that never sent a packet remains a local
+failure; advancing does not manufacture peer failure evidence. An unusable T1 does
+not remove an independently usable selected T2. Global worker/port exhaustion,
+stopped or replaced ownership, and whole-query expiry stop the ladder. Missing
+encrypted endpoints never substitute plain DNS or a public resolver that the user
+did not select. Existing bounded endpoint recovery remains the owner of backoff.
+
+Matched malformed replies may advance; wrong-source or mismatched replies do not
+authorize immediate fallback. UDP truncation takes the supported bounded retry to
+the same resolver first. The full EDNS RCODE and EDE evidence are inspected together:
+explicit block or DNSSEC/validation evidence forbids a second view even alongside
+an operational hint. EDE Not Ready, No Reachable Authority and Network Error can
+justify operational fallback. Bare REFUSED/SERVFAIL and unknown errors require
+the existing independent resolver-wide outage evidence. These verdicts never
+silently change the chosen transport or relax TLS verification.
+
+Ordinary valid NXDOMAIN and NOERROR/NODATA remain terminal and remain service
+evidence for their own tier. A positive answer followed by HTTP/TLS failure does
+not start another DNS ladder. `DNSFallbackResponseTests`,
+`ResolverOrchestratorTests.testLocalTierUnavailabilityCanUseAuthorizedFallbackWithoutPeerFailure`,
+`testStoppedExpiredExhaustedOrUnmatchedTierCannotMultiplyFallbackWork`,
+`testEmptyEncryptedEndpointsSkipToExplicitFallbackWithoutTransportDowngrade` and
+`testOperationalErrorsRequireCredibleEvidenceAtBothTierTransitions` enforce these boundaries.
+
+### Exact Wi-Fi portal exception
+
+Registry revision 1 contains only `deltawifi.com` and `wifi.delta.com`; it is not a
+suffix, redirect or arbitrary captive-network rule. A matching IN-class A/AAAA
+address-negative may continue through the enabled saved ladder toward Device DNS
+only on a currently satisfied Wi-Fi path, with usable Device DNS captured for the
+current path epoch, an enabled Device DNS tier, and permitted physical egress.
+The original name and every reachable alias must independently pass filtering
+and exact-registry admission. HTTPS/SVCB, unrelated or private
+names, unregistered aliases, invalid graphs, explicit policy and DNSSEC failures
+receive no exception. The first enabled tier completing the requested address
+family can serve; a fixed T1 positive does not force an extra Device DNS query.
+
+Current profiles contain resolver addresses and `AllowedIPs`, not exclusive DNS
+suffix ownership. `AllowedIPs` cannot establish which names a resolver owns. The
+exact public registry protects ordinary private and unknown names, but the model
+cannot detect an operator's private override of these same two public hostnames.
+Arbitrary managed-domain routing remains outside this change; adding ownership
+metadata later must add its admission gate before these lookups can continue.
+
+Only a valid selected Device DNS response with the requested-family terminal
+address earns Device portal-rescue credit. A CNAME-only answer, an address in an
+unrelated section, a negative or a failed rescue preserves the original valid
+negative and its cache lifetime. A DNS address does not establish web connectivity.
+Cache/coalescing context includes the current network, route/resolver identity,
+capture ownership and versioned operational/portal admission; changing that context
+cannot replay an earlier permission. Operational fallback and portal admission have
+independent policy flags and registry revision in `DNSFallbackQueryContext.cacheIdentity`.
+
+An empty system read while Lava owns DNS cannot refresh capture ownership. A usable
+cold capture may bind once to the monitor's first satisfied path; later handoffs or
+masked wake reads cannot relabel it. A fresh usable capture establishes new ownership.
+Fresh capture ownership is required for the portal negative-answer exception. Ordinary
+queries retain the existing UR-55 behavior: preserved Device DNS addresses remain usable
+under the normal route, backoff and bounded health/recovery owners. A stale provenance
+flag alone never empties their execution plan or strands an otherwise working resolver.
+`dnsFallbackPathEpoch` advances on every delivered path callback, including callbacks
+whose visible properties look unchanged. This conservative DNS capture/cache fence
+is separate from the health/backoff path epoch; it neither resets peer evidence nor
+uses a coarse Wi-Fi/cellular label as proof that DNS belongs to the same network.
+`DNSPortalTierFallbackTests.testAllEightPublicFixturesPermitOnlyTheScopedDeviceDNSContinuation`,
+`testEveryCurrentNetworkAndExistingTierPermissionIsRequired`,
+`testUnregisteredOrFilteredAliasCannotExpandPhysicalScope`,
+`ResolverOrchestratorTests.testFailedPortalRescuePreservesOriginalNegativeAndRawTierEvidence`,
+`testOrdinaryAndPrivateNegativesStayTerminalWithPortalContext` and
+`DeviceDNSCaptureProvenanceTests` qualify this exception.
+
 ## Naming rules
 
 - Identifiers say `tierZero`, `tierOne`, `tierTwo` and mean exactly the rows above. A tier token
@@ -131,6 +213,11 @@ were describing one setting with two numbers. Under this scaffold neither senten
 
 T0, T1 and T2 consume one lookup budget. Forwarding and broker work have eight active
 slots, at most 128 queued jobs / 512 KiB, and a 12-second continuous-clock deadline.
+Each admitted tier receives at most two seconds, capped by that same original
+deadline. Endpoint failover, bootstrap and TCP retry share the tier's time; returning
+to a tier cannot replenish it. An unsent tier-budget expiry can advance with neutral
+health evidence; whole-query expiry remains terminal. `ResolverTierExecutionBudgetTests`
+checks the distinction and immutable per-tier deadlines.
 Coalesced clients share the first lookup's remaining lifetime; the waiter owner caps
 256 clients, 16 per key, and 1 MiB including query/key bytes and metadata allowance.
 These small independent limits bound outage bursts below the extension's ~50 MiB
@@ -148,6 +235,11 @@ runtime and deadline while preserving the tier's existing egress rules. Encrypte
 that expires before sending is neutral for endpoint health and keeps its connection
 pool. Completed attempts still contribute evidence after client expiry, once only,
 without counting a late answer as delivered service or fallback rescue. See `INV-DNS-6`.
+A validated DoH reply processed after its attempt deadline is withheld from the client
+and ends the ladder: its hidden answer may carry a negative or policy verdict that
+cannot authorize another authority. It still proves peer liveness, without backoff or
+connection-pool reset. `ResolverTierEvidenceTests.testReplyAfterDeadlineProvesPeerLivenessWithoutClaimingService`
+enforces the distinction between terminal execution and a resolver failure.
 
 ## Enforcement
 
@@ -162,7 +254,12 @@ without counting a late answer as delivered service or fallback rescue. See `INV
 
 Execution and recovery use the same canonical tier identity. `DNSResolutionResult.tierEvidence`
 seals each raw T0, T1 and T2 leg before fallback attempts or replies merge. A promoted Device
-DNS fallback is still T2. Each leg carries its resolver source, actual egress, lifecycle/latch
+DNS fallback is still T2. Runtime promotion uses the same selected T2 as per-query fallback:
+an explicit alternative wins over a stale Device fallback flag in restored settings. Device
+mode requires a selected Device tier; a promoted or solely enabled T2 advertises no lower
+execution leg or cache suffix. The restored-configuration cases in `DNSResolverRuntimePlanTests`
+cover explicit provider precedence, legacy Device mode and terminal selected Device mode.
+Each leg carries its resolver source, actual egress, lifecycle/latch
 identity, send/launch path epoch, and its own service/reply/failure/refusal outcome. A physical
 rung whose destinations follow profile `AllowedIPs` reports tunnel or mixed egress, rather
 than claiming that every socket admitted by the split exception is physically carried.
@@ -229,6 +326,28 @@ fixed alternative cannot erase its attempt. Credit reduces the window count but 
 separate durable cooldown marker. The shared snapshot and connectivity diagnostics expose
 per-tier counters, actual routes, evidence times and typed repair status without queried names,
 resolver endpoints or network identifiers.
+
+The existing tier pane publishes the latest local admission reason and its own
+timestamp separately from the last actual resolver observation. A socket failure or
+missing usable capture says why the tier could not run, without incrementing
+peer failures, refreshing an old peer timestamp, or inventing a repair grant. A
+current local skip with no initiated repair shows "Not started" rather than "Not needed";
+an existing real deferred repair remains visible under its original freshness gate.
+A later neutral event with no admission reason clears the previous local explanation.
+`ResolverTierEvidenceTests.testLocalAdmissionReasonsStaySeparateFromPeerHealthAndRepair`
+and `testAbandonedWireAttemptClearsPriorAdmissionWithoutRewritingPeerHealth`, together
+with `DNSResolverTierHealthPresentationTests`, enforce this distinction.
+
+Numeric fallback diagnostics also persist independently of verbose debug-log eviction
+and domain-history consent: the last 24 hourly aggregates and eight incident summaries
+share a 128 KiB cap. Finite fields retain tier, transport/egress, attempted/sent/selected
+facts, result/reason, query type, full RCODE, requested-address presence, timing and
+capture provenance. They contain no names, endpoints, network identities or profile
+data. Local exports include `dns-fallback-history-*.json` and existing build/source
+provenance in the manifest. Clear all local logs clears this history through a durable
+cross-process watermark that also rejects callbacks originating before the clear;
+turning domain/count logging off does not erase or suppress numeric decisions.
+`DNSFallbackHistoryTests` covers retention, bounded decoding, privacy, export and clear replay.
 
 `ResolverTierEvidenceTests`, `ResolverOrchestratorTests`, `TunnelSelfReconnectPolicyTests`,
 `DNSResolverTierHealthSnapshotTests`, `DNSResolverTierHealthPresentationTests` and
@@ -317,3 +436,90 @@ model. Physical T1/T2 fallback requires every active profile to be split
 tunnel, as well as the user's fallback consent. A full-tunnel entry therefore
 blocks physical fallback even with a split exit. See [WireGuard chains](wireguard-chain.md)
 for capture scope, secret storage, and the transport contract.
+
+### Independent internet evidence
+
+A satisfied physical path and a DNS reply do not verify internet access. The unified
+`ConnectivityHealthSupervisor` includes `InternetPathHealth` alongside DNS, link and
+chained data-path evidence. The provider publishes its verdict through the existing
+`ProtectionStatusPublication` contract; Guard and the activity log consume that status.
+The diagnostics panel distinguishes the check result and its completion time from DNS
+success. Failed or expired checks say **Internet unverified**, not offline or captive:
+a network outage, endpoint block, system DNS profile or other interference can all prevent
+verification. Actual link loss and existing DNS repair states retain their precedence.
+
+The shared publication identity and heartbeat belong to every provider lifecycle, including
+DNS-only fallback. Chained mode persists that same identity with its existing crash marker;
+DNS-only proves its writer identity through fenced live IPC without creating a chained marker.
+The app retains canonical publication ownership in both modes, with the same ordering and
+expiry rules. Legacy providers without a DNS-only publication retain their health projection.
+
+Sampling consults `DNSHealthAuthority.physicalInterfaceHealthProbesMayRun`: it runs only
+in DNS-only mode, including after chained surrender. It never opens a physical exception
+while chaining is latched (full or split). Chained forwarding remains the existing tunnel
+supervisor's responsibility. This is independent evidence, not T3: positive DNS followed
+by failed HTTPS does not advance or reorder the T0/T1/T2 ladder.
+
+A sample makes HTTPS HEAD requests to `example.com` and `cloudflare.com`, with normal
+certificate validation and TLS 1.2 or later, bound to the observed physical interface.
+Either can verify access by returning a complete 2xx/3xx header; one blocked endpoint does not condemn the path. Redirects are not followed. Requests contain
+no cookies, user domains, account identifiers or telemetry; results stay in local health
+and user-exported diagnostics. These fixed requests are necessary to distinguish local
+DNS success from external connectivity. They are bounded to two connections, six seconds
+and 4 KiB of response headers per endpoint. The existing five-second status heartbeat
+schedules checks every five minutes after success; failure retries back off from 30 seconds
+to five minutes. Consequently, silent loss on an otherwise unchanged DNS-only path can
+take up to about five minutes to appear. A successful check is limited evidence about
+these endpoints, not a guarantee that every destination is reachable.
+
+Each delivered path observation invalidates prior evidence and outstanding work. A
+five-second admission floor bounds callback storms. The existing surrender recovery owner
+requires fresh evidence from that same path before admission, persistence and final cancel;
+its on-demand, lifecycle, recoverable-reason and rolling-budget guards still apply. A later
+successful check can resume recovery on an unchanged path after network authorization is
+restored. Repeated healthy samples do not initiate further recovery attempts. No new restart loop or network-specific exception is introduced.
+
+### DNS-profile preparation and recovery
+
+DNS-profile route discovery is a startup prerequisite under `INV-DNS-7`. A pending
+provider is not evidence that filtering is active: the shared `ProtectionStatusPublication`
+carries its startup phase and Guard shows **Preparing network** while discovery waits.
+Before connected identity is available, only this negative claim may be read, within the
+same ten-second lease, current boot and observed startup boundary. It grants no connected
+ownership or recovery authority.
+
+Each interface-bound discovery evaluation retains its five-second deadline. Equivalent
+`NWPath` callbacks preserve the in-progress evaluation; a changed path retires its old
+connection and token. Initial capture still requires both interface evaluations to settle.
+No timeout, working DNS probe, or independent Internet check approves an unknown NAT64
+capture destination (`INV-DNS-7`).
+
+The first 45 seconds of an incident use bounded active retry pacing. After four failed
+evaluations or expiry of that window, preparation enters **Waiting for network setup**,
+with a five-second evaluation after each 30-second quiet interval. Budget expiry does not
+fail `startTunnel` and does not request provider replacement. The start remains pending,
+with no claim that filtering is active. iOS may still end a pending provider independently.
+A boot-scoped record reserves work before evaluation and retains the original incident
+boundary and pacing across that replacement. Explicit Guard retry/new boot resets it;
+successful startup clears it. A meaningful path transition can expedite a retained wait
+with the same five-second floor; it cannot duplicate an in-flight evaluation. Cancelled
+scheduled work also checks its schedule generation before acting.
+
+Independent Internet diagnostics may run during preparation under the existing physical
+health authority only. Their evidence cannot clear surrender or cancel the unfinished
+provider; those recovery commits also require completed startup. The one startup-completion
+boundary revalidates current Internet evidence, even if repeated healthy samples consumed
+the original verification edge while waiting. Ordinary healthy polling remains edge-triggered.
+Physical self-reconnect stands down during preparation. WireGuard construction follows successful discovery so
+its outage budget is not consumed by a separate prerequisite.
+
+The shared publication admits both pending and blocked preparation as fresh negative
+startup states. Suspended and post-wake revalidation use **Checking protection**, without
+borrowing old healthy evidence or reporting an outage solely from suspension. Explicit
+network loss and failure retain precedence; missing/expired publications remain unavailable.
+
+Session-ending diagnostics record the classifier-approved cause, origin, runtime condition,
+session/verification ordinals, and ages of authenticated/forwarded evidence. They contain
+no queried domains, endpoint addresses, network identities or credentials. Physical-device
+validation remains necessary for the iOS/carrier-specific ENETDOWN condition; deterministic
+replay verifies the recovery contract, not a repair of the operating system's radio state.

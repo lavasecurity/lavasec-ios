@@ -35,9 +35,12 @@ public struct GuardStatusPresentation: Equatable, Sendable {
         case .paused:
             (materialIntent, tintRole, mascotState, primaryAction, actionTone, allowsPause) =
                 (.paused, .paused, .paused, .resume, .affirmative, false)
-        case .reconnecting, .vpnRecovering:
+        case .reconnecting, .vpnRecovering, .networkSetupPending, .networkSetupBlocked, .rechecking:
             (materialIntent, tintRole, mascotState, primaryAction, actionTone, allowsPause) =
                 (.recovery, .transitioning, .retrying, .turnOff, .recovery, false)
+        case .internetUnverified:
+            (materialIntent, tintRole, mascotState, primaryAction, actionTone, allowsPause) =
+                (.unknown, .attention, .concerned, .turnOff, .quiet, true)
         case .vpnUnconfirmed:
             (materialIntent, tintRole, mascotState, primaryAction, actionTone, allowsPause) =
                 (.unknown, .attention, .concerned, .turnOff, .recovery, false)

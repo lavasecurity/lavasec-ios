@@ -138,6 +138,9 @@ final class ChainedUpstreamEntitlementSourceTests: XCTestCase {
             "switch chainedUpstreamStoreIdentity",
             "chained-startup-failure-marker.json",
             "chained-startup-failure-marker.qa.json",
+            "case .production: \"dns-patch-startup-recovery.json\"",
+            "case .qa: \"dns-patch-startup-recovery.qa.json\"",
+            "containerURL?.appendingPathComponent(dnsPatchStartupRecoveryFilename)",
         ] {
             XCTAssertTrue(appGroup.contains(derived), derived)
         }

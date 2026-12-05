@@ -145,7 +145,7 @@ export function VPNChainingScreen() {
       <Section title="DNS fallback"><Group>
         <Toggle testID="vpn.fallback-toggle" title="Use Lava DNS settings as fallback" value={!!vpn?.fallback} disabled={locked} onChange={value=>toggle('fallback',value)}/>
       </Group>
-        <QuietFooter note="Uses your DNS settings outside the VPN when needed. Full-tunnel VPNs don’t use fallback." title="Review DNS settings" onPress={openDNS}/>
+        <QuietFooter note="Uses your enabled DNS choices when VPN DNS cannot answer. Known Wi-Fi sign-in pages can use Device DNS when enabled. Full-tunnel VPNs keep DNS inside the VPN." title="Review DNS settings" onPress={openDNS}/>
       </Section>
     </>}
     </>}

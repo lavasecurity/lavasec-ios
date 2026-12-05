@@ -155,7 +155,7 @@ final class DNSResolutionHealthTests: XCTestCase {
     func testTheSignalIdentifiesAsDNSResolution() {
         XCTAssertEqual(DNSResolutionHealth().id, .dnsResolution)
         // The id space is fixed from the start so B/C are adds, not renumbers.
-        XCTAssertEqual(ConnectivityHealthSignalID.allCases, [.dnsResolution, .linkPath, .dataPath])
+        XCTAssertEqual(ConnectivityHealthSignalID.allCases, [.dnsResolution, .linkPath, .dataPath, .internetPath])
     }
 
     func testEachSeverityMapsToTheExpectedLevelAndReason() {

@@ -19,8 +19,10 @@ final class FocusFilterSwitchWiringSourceTests: XCTestCase {
         )
         let inactivityGate = try XCTUnwrap(block.range(of:
             "if !publicationStarted, !stampsForegroundSwitch, UIApplication.shared.applicationState != .active {")?.lowerBound)
-        let rollback = try XCTUnwrap(block.range(of:
-            "configuration = applyingFilterPlan(from: previousConfiguration, onto: configuration)")?.lowerBound)
+        let failureHandling = try XCTUnwrap(block.range(of: "let keepsLocalRecords =")?.lowerBound)
+        let rollback = try XCTUnwrap(block.range(
+            of: "configuration = applyingFilterPlan(from: previousConfiguration, onto: configuration)",
+            range: failureHandling..<block.endIndex)?.lowerBound)
         XCTAssertLessThan(inactivityGate, rollback,
                           "A preparation failure after inactivity must leave the durable selection to the headless writer.")
         let deferred = String(block[inactivityGate..<rollback])
@@ -564,6 +566,18 @@ final class FocusFilterSwitchWiringSourceTests: XCTestCase {
                       "The aborted-flip branch must early-return (defer to the reconcile) rather than stamping success.")
         XCTAssertTrue(abortArm.contains("isFilterPreparationScreenPresented = false"),
                       "The aborted-flip branch must dismiss the preparation cover.")
+        let staleWriteArm = try sourceBlock(
+            in: block,
+            startingAt: "if failureError is SharedFilterStatePersistence.StaleBaseGenerationError {",
+            endingBefore: "let keepsLocalRecords ="
+        )
+        XCTAssertTrue(staleWriteArm.contains("library.setActiveFilter(id: previousActiveID)"))
+        XCTAssertTrue(staleWriteArm.contains("isFilterPreparationScreenPresented = false"))
+        XCTAssertTrue(staleWriteArm.contains("filterPreparationState = .idle"))
+        XCTAssertTrue(staleWriteArm.contains("return"))
+        XCTAssertFalse(staleWriteArm.contains("persistConfigurationOnly("))
+        XCTAssertFalse(staleWriteArm.contains(".failed("))
+        XCTAssertFalse(staleWriteArm.contains("ProtectionHapticFeedback.play"))
     }
 
     /// A Focus-driven reconcile apply (`switchToFilter(stampsForegroundSwitch: false)`) must be SILENT —

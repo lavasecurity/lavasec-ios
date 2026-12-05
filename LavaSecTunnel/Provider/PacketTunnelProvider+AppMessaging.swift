@@ -375,11 +375,13 @@ extension PacketTunnelProvider {
                     sessionGeneration: stats?.sessionGeneration, forwardedBytes: stats?.forwardedNonDNSByteCount,
                     transportGeneration: stats?.transportGeneration,
                     setupReady: self.tunnelStartupDidComplete && stats?.setupReady == true,
-                    providerLifecycleID: chained ? self.latchedChainedLifecycleEvidenceID : nil,
+                    providerLifecycleID: self.protectionStatusLifecycleID,
                     verificationEpoch: runtime?.verificationEpoch,
                     forwardingBaseline: runtime?.forwardingBaseline ?? 0,
                     runtimeCondition: runtime?.runtimeCondition ?? (chained ? .recovering : .normal),
-                    statusPublication: self.protectionStatusPublication)
+                    statusPublication: self.protectionStatusPublication,
+                    chainedFailure: self.latchedDataPathRefusal == .chainedSurrendered
+                        && self.latchedDataPathRefusalGeneration == self.tunnelLifecycleGeneration)
                 evidence.statusPublication = self.sampleProtectionStatusPublication(evidence: evidence)
                 completion.complete(try? JSONEncoder().encode(evidence))
             }

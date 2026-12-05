@@ -151,29 +151,94 @@ extension PacketTunnelProvider {
     @discardableResult
     private func setDeviceDNSResolverAddresses(
         _ addresses: [String],
-        preserveOnEmptyCapture: Bool = true
+        preserveOnEmptyCapture: Bool = true,
+        isStartup: Bool = false
     ) -> [String] {
+        let update = {
+            if isStartup { self.deviceDNSCaptureProvenance = DeviceDNSCaptureProvenance() }
+            self.deviceDNSResolverAddresses = DeviceDNSFallbackPolicy.refreshedResolverAddresses(
+                current: self.deviceDNSResolverAddresses, captured: addresses,
+                preserveOnEmptyCapture: preserveOnEmptyCapture)
+            self.deviceDNSCaptureProvenance.recordCapture(
+                hasUsableAddresses: !addresses.isEmpty, pathEpoch: self.dnsFallbackPathEpoch,
+                awaitingInitialPath: isStartup || self.resolverTierObservedPathKind == nil, now: Date())
+            return self.deviceDNSResolverAddresses
+        }
         if DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true {
-            deviceDNSResolverAddresses = DeviceDNSFallbackPolicy.refreshedResolverAddresses(
-                current: deviceDNSResolverAddresses,
-                captured: addresses,
-                preserveOnEmptyCapture: preserveOnEmptyCapture
-            )
-            return deviceDNSResolverAddresses
+            return update()
         }
-
-        return dnsStateQueue.sync {
-            deviceDNSResolverAddresses = DeviceDNSFallbackPolicy.refreshedResolverAddresses(
-                current: deviceDNSResolverAddresses,
-                captured: addresses,
-                preserveOnEmptyCapture: preserveOnEmptyCapture
-            )
-            return deviceDNSResolverAddresses
-        }
+        return dnsStateQueue.sync(execute: update)
     }
 
     func currentDeviceDNSFallbackModeActive() -> Bool {
         currentResolverHealthSchedulingView().deviceDNSFallbackModeActive
+    }
+
+    // Versioned local switches allow either rule to be rolled back without rewriting
+    // saved resolver choices. Both revisions participate in cache and coalescing scope.
+    static let operationalDNSFallbackRevision = 1
+    static let portalDNSFallbackRevision = 1
+
+    /// Current provider facts for the existing tier ladder; this never grants a socket allowance.
+    /// The registry is deliberately tiny, so normal filtering can admit every possible alias
+    /// before a negative answer is allowed to request a second DNS view.
+    func currentDNSFallbackQueryContext() -> DNSFallbackQueryContext {
+        let derive = { [self] in
+            let configuration = latchedChainedTierOneResolverConfiguration ?? appConfiguration
+            // Execution can omit a Device fallback with no capture. Saved enabled rows
+            // still distinguish that unavailable selection from a user-disabled tier.
+            let deviceIsEnabled = configuration.dnsResolutionSelections.contains {
+                $0.isEnabled && $0.resolver?.transport == .deviceDNS
+            }
+            let physicalIsPermitted: Bool
+            let capture: [String]
+            switch latchedDataPathMode {
+            case .chainedUpstream(let upstream):
+                physicalIsPermitted = !protocolConfiguration.includeAllNetworks
+                    && latchedChainedTierOneResolverConfiguration != nil
+                    && ChainedResolverEgressPolicy.permitsTierOneFallbackOnPhysicalInterface(
+                        chainedIsLatched: true, routingPolicy: upstream.effectiveRoutingPolicy)
+                capture = Self.admittedDeviceFallbackAddresses(
+                    capture: deviceDNSResolverAddresses, upstream: upstream).filter {
+                        !ChainedResolverEgressPolicy.allowedIPsCover(
+                            destination: $0, allowedIPs: upstream.capturedAllowedIPs)
+                    }
+            case .dnsOnly:
+                physicalIsPermitted = !protocolConfiguration.includeAllNetworks
+                capture = deviceDNSResolverAddresses.filter(DeviceDNSFallbackPolicy.isUsableResolverAddress)
+            }
+            let permittedHosts = Set(DNSPortalTierFallback.registeredHosts.filter {
+                filterDecision(forNormalizedDomain: $0).action == .allow
+            })
+            return DNSFallbackQueryContext(
+                operationalFallbackEnabled: Self.operationalDNSFallbackRevision > 0,
+                portalRescueEnabled: Self.portalDNSFallbackRevision > 0,
+                isSatisfiedWiFi: resolverTierObservedPathKind == .wifi && latestMonitoredPathIsSatisfied,
+                hasEnabledDeviceDNSTier: deviceIsEnabled,
+                hasCurrentDeviceDNSCapture: !capture.isEmpty
+                    && deviceDNSCaptureProvenance.isCurrent(pathEpoch: dnsFallbackPathEpoch),
+                permitsPhysicalDeviceDNS: physicalIsPermitted, permittedPortalHosts: permittedHosts)
+        }
+        if DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true { return derive() }
+        return dnsStateQueue.sync(execute: derive)
+    }
+
+    /// Cache scope changes for every delivered path and for both independent policy revisions.
+    func currentDNSFallbackCacheIdentity() -> String {
+        let derive = { [self] in
+            "\(currentDNSFallbackQueryContext().cacheIdentity)|path:\(dnsFallbackPathEpoch)"
+                + "|capture:" + deviceDNSResolverAddresses.sorted().joined(separator: ",")
+                + "|latch:\(tunnelDataPathLatchEpoch)"
+                + "|operational:\(Self.operationalDNSFallbackRevision)|portal:\(Self.portalDNSFallbackRevision)"
+        }
+        if DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true { return derive() }
+        return dnsStateQueue.sync(execute: derive)
+    }
+
+    /// Fallback's current path ownership, independent of delayed resolver-health epoch changes.
+    func currentDNSFallbackPathEpoch() -> Int {
+        if DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true { return dnsFallbackPathEpoch }
+        return dnsStateQueue.sync { dnsFallbackPathEpoch }
     }
 
     func refreshDeviceDNSResolverAddresses(
@@ -183,7 +248,8 @@ extension PacketTunnelProvider {
         let addresses = Self.currentSystemDNSServerAddresses()
         let activeAddresses = setDeviceDNSResolverAddresses(
             addresses,
-            preserveOnEmptyCapture: preserveOnEmptyCapture
+            preserveOnEmptyCapture: preserveOnEmptyCapture,
+            isStartup: reason == "startTunnel"
         )
 
         LavaSecDeviceDebugLog.append(component: "tunnel", event: "device-dns-captured", details: [
@@ -204,6 +270,9 @@ extension PacketTunnelProvider {
             captured: addresses,
             preserveOnEmptyCapture: preserveOnEmptyCapture
         )
+        deviceDNSCaptureProvenance.recordCapture(
+            hasUsableAddresses: !addresses.isEmpty, pathEpoch: dnsFallbackPathEpoch,
+            awaitingInitialPath: resolverTierObservedPathKind == nil, now: Date())
 
         // Log only episode transitions (UR-48 Phase 2a): on a masked network this read runs
         // on every wake/retry and `count=0` was the log's dominant line (832 of 858 reads in
@@ -456,14 +525,14 @@ extension PacketTunnelProvider {
         // DEVICE DNS IS ADDRESS-GATED LIKE PLAIN, because it IS plain: `DNSResolverRuntimePlan.make`
         // puts the captured device resolvers straight into `plainAddresses` for this transport.
         // So the dedupe-against-T0 and usability questions are both askable, and the
-        // no-admitted-address guard is exactly right — a device with no captured resolver, or one
-        // whose only resolver is the conf's own, has no second opinion to ask.
+        // address admission is required — a device with no captured resolver, or one
+        // whose only resolver is the conf's own, has no second opinion on that tier.
         let transport = configuration.resolverPreset.transport
         let resolvesOverPlainDNS = transport == .plainDNS || transport == .deviceDNS
-        // NO ADMITTED ADDRESS, NO RUNG — for a plain selection only. Every address deduped into
-        // T0 or refused by a usability gate means there is no second opinion to ask, and
-        // asking the conf's own resolver again is exactly what the rung exists to avoid.
-        if resolvesOverPlainDNS, admitted.isEmpty { return nil }
+        // Every address deduped into T0 or refused by a usability gate is excluded from T1.
+        // Asking the conf's own resolver again is exactly what this admission avoids.
+        // Admission may empty T1 while an independently selected T2 remains usable.
+        // restrictingPlainAddresses retains that lower tier; do not discard the entire ladder here.
         let schedulingView = currentResolverHealthSchedulingView()
         let plan = DNSResolverRuntimePlan.make(
             configuration: configuration,
@@ -513,6 +582,8 @@ extension PacketTunnelProvider {
         // an encrypted selection because there is no address list to narrow — but an encrypted
         // selection still HAS a device leg, and its addresses are just as unadmitted.
         let admittedPlan = plan.restrictingDeviceDNSFallbackAddresses(to: admittedDeviceFallback)
+        // Preserve ordinary Device DNS continuity under the existing recovery owner.
+        // Fresh capture is required separately before a portal negative may open this rung.
         guard resolvesOverPlainDNS else { return admittedPlan }
         return admittedPlan.restrictingPlainAddresses(to: admitted)
     }

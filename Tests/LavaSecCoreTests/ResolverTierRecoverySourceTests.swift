@@ -44,13 +44,13 @@ final class ResolverTierRecoverySourceTests: XCTestCase {
             XCTAssertTrue(dispatch.contains(action), action)
         }
         XCTAssertTrue(dispatch.contains("guard resolverTierEvidenceIsCurrent(evidence)"))
-        XCTAssertTrue(dispatch.contains("resolverTierHealth.apply(evidence, at: now, observationSequence: observationSequence)"))
+        XCTAssertTrue(dispatch.contains("resolverTierHealth.apply(evidence, at: now, observationSequence: observationSequence,"))
         XCTAssertTrue(dispatch.containsTierPinsInOrder([
             "case .recaptureDeviceDNS:", "evaluateDeviceDNSTierRecapture(",
             "evidence: evidence, observationSequence: observationSequence, now: now)"
         ]))
         XCTAssertTrue(dispatch.containsTierPinsInOrder([
-            "case .none:", "if evidence.outcome == .failure, evidence.resolverKind == .device",
+            "case .none:", "if evidence.isDeviceRepairCandidate, evidence.resolverKind == .device",
             "resolverTierHealth.deviceDNSConfirmationNeeded(for: evidence.tier)",
             "scheduleDeviceDNSTierConfirmation(evidence: evidence, now: now)"
         ]))
@@ -260,7 +260,7 @@ final class ResolverTierRecoverySourceTests: XCTestCase {
                                        endingBefore: "static func isOnDemandConfirmedEnabled()")
         for pin in ["self.tunnelLifecycleIsActive", "self.currentResolverTierContextIdentity() == tierGrant.contextIdentity",
                     "self.resolverRuntimeGeneration == tierGrant.runtimeGeneration",
-                    "self.latestResolverTierEvidence[tierGrant.evidence.tier]?.outcome == .failure",
+                    "self.latestResolverTierEvidence[tierGrant.evidence.tier]?.isDeviceRepairCandidate == true",
                     "let sendSequence = tierGrant.evidence.sendSequence",
                     "self.resolverTierHealth.deviceDNSRecaptureIsConfirmed(",
                     "observationSequence: tierGrant.observationSequence)",

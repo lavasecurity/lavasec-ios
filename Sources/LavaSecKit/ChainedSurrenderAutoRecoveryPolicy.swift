@@ -14,6 +14,13 @@ import Foundation
 /// windows apart — while a live flap of one dead path still exhausts the budget in a single
 /// window and converges to "stay DNS-only until the user turns protection on" (which resets it).
 public enum ChainedSurrenderAutoRecoveryPolicy {
+    /// A satisfied radio path and working local DNS do not authorize a VPN retry.
+    /// Require fresh independent evidence belonging to this exact delivered path.
+    public static func hasVerifiedInternet(_ evidence: InternetPathHealthSnapshot?,
+        pathEpoch: UInt64, pathIsSatisfied: Bool, now: Date) -> Bool {
+        pathIsSatisfied && evidence?.pathEpoch == pathEpoch && evidence?.isVerified(now: now) == true
+    }
+
     /// The most auto-recoveries permitted within ``windowSeconds``. Conservative: one roam or
     /// reconnect spends exactly one, so a handful of genuine transitions recover freely while a
     /// live flap exhausts the budget in one window. Tunable from a device re-pull.

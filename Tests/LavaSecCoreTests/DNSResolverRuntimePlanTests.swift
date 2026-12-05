@@ -56,6 +56,75 @@ final class DNSResolverRuntimePlanTests: XCTestCase {
         XCTAssertTrue(plan.usesDeviceDNSFallbackMode)
     }
 
+    func testRestoredExplicitAlternativeWinsOverStaleDeviceFallbackFlag() throws {
+        let original = AppConfiguration(resolverPresetID: DNSResolverPreset.quad9UnfilteredDoH.id,
+            fallbackToDeviceDNS: true, usesEncryptedDeviceDNSFallback: true, usesExplicitDNSTiers: true,
+            fallbackResolverPresetID: DNSResolverPreset.cloudflareDoH.id)
+        let restored = try JSONDecoder().decode(AppConfiguration.self, from: JSONEncoder().encode(original))
+        XCTAssertTrue(restored.fallbackToDeviceDNS)
+        XCTAssertTrue(restored.usesExplicitDNSTiers)
+        XCTAssertTrue(restored.usesEncryptedDeviceDNSFallback)
+        XCTAssertNil(restored.savedDNSResolutionSelections)
+        XCTAssertEqual(restored.resolverLadderInputs.configuredFallbackResolver, .cloudflareDoH)
+
+        let inactive = DNSResolverRuntimePlan.make(configuration: restored,
+            deviceDNSAddresses: ["192.168.1.1"], networkKind: .wifi, deviceDNSFallbackModeActive: false)
+        let active = DNSResolverRuntimePlan.make(configuration: restored,
+            deviceDNSAddresses: ["192.168.1.1"], networkKind: .wifi, deviceDNSFallbackModeActive: true)
+
+        XCTAssertEqual(active, inactive, "runtime Device mode cannot promote an unselected resolver")
+        XCTAssertEqual(active.transport, .dnsOverHTTPS)
+        XCTAssertEqual(active.dohEndpoints, DNSResolverPreset.quad9UnfilteredDoH.dohEndpoints)
+        XCTAssertFalse(active.usesDeviceDNSFallbackMode)
+        XCTAssertFalse(active.shouldFallbackToDeviceDNS)
+        XCTAssertTrue(active.shouldFallbackToEncrypted)
+        XCTAssertEqual(active.encryptedFallback?.plan.dohEndpoints, DNSResolverPreset.cloudflareDoH.dohEndpoints)
+        XCTAssertEqual(active.encryptedFallback, inactive.encryptedFallback)
+        XCTAssertEqual(active.cacheIdentifier, inactive.cacheIdentifier)
+    }
+
+    func testRestoredLegacyDormantAlternativeStillPermitsDeviceFallbackPromotion() throws {
+        let original = AppConfiguration(resolverPresetID: DNSResolverPreset.quad9UnfilteredDoH.id,
+            fallbackToDeviceDNS: true, usesEncryptedDeviceDNSFallback: true, usesExplicitDNSTiers: false,
+            fallbackResolverPresetID: DNSResolverPreset.cloudflareDoH.id)
+        let restored = try JSONDecoder().decode(AppConfiguration.self, from: JSONEncoder().encode(original))
+        XCTAssertEqual(restored.resolverLadderInputs.configuredFallbackResolver, .device)
+        for allowsQueryFallback in [true, false] {
+            let active = DNSResolverRuntimePlan.make(configuration: restored,
+                deviceDNSAddresses: ["192.168.1.1"], networkKind: .wifi,
+                deviceDNSFallbackModeActive: true, allowsQueryFallback: allowsQueryFallback)
+            XCTAssertEqual(active.transport, .deviceDNS)
+            XCTAssertEqual(active.plainAddresses, ["192.168.1.1"])
+            XCTAssertTrue(active.usesDeviceDNSFallbackMode)
+            XCTAssertFalse(active.shouldFallbackToDeviceDNS)
+            XCTAssertFalse(active.shouldFallbackToEncrypted)
+            XCTAssertNil(active.encryptedFallback)
+            XCTAssertEqual(active.cacheIdentifier, "device:192.168.1.1|mode:device-dns-fallback")
+        }
+    }
+
+    func testRestoredExplicitDeviceAlternativeCanPromoteOnlyTheTerminalDeviceTier() throws {
+        for staleDeviceFlag in [true, false] {
+            let original = AppConfiguration(resolverPresetID: DNSResolverPreset.quad9UnfilteredDoH.id,
+                fallbackToDeviceDNS: staleDeviceFlag, usesEncryptedDeviceDNSFallback: true, usesExplicitDNSTiers: true,
+                fallbackResolverPresetID: DNSResolverPreset.device.id)
+            let restored = try JSONDecoder().decode(AppConfiguration.self, from: JSONEncoder().encode(original))
+            XCTAssertEqual(restored.resolverLadderInputs.configuredFallbackResolver, .device)
+            for allowsQueryFallback in [true, false] {
+                let active = DNSResolverRuntimePlan.make(configuration: restored,
+                    deviceDNSAddresses: ["192.168.1.1"], networkKind: .wifi,
+                    deviceDNSFallbackModeActive: true, allowsQueryFallback: allowsQueryFallback)
+                XCTAssertEqual(active.transport, .deviceDNS)
+                XCTAssertEqual(active.plainAddresses, ["192.168.1.1"])
+                XCTAssertTrue(active.usesDeviceDNSFallbackMode)
+                XCTAssertFalse(active.shouldFallbackToDeviceDNS)
+                XCTAssertFalse(active.shouldFallbackToEncrypted, "promoted T2 cannot advertise a third execution leg")
+                XCTAssertNil(active.encryptedFallback)
+                XCTAssertEqual(active.cacheIdentifier, "device:192.168.1.1|mode:device-dns-fallback")
+            }
+        }
+    }
+
     func testDeviceDNSAlternativeUsesTheSelectedIPTransportAndNoRecursiveFallback() throws {
         let plan = DNSResolverRuntimePlan.make(
             resolver: .device, fallbackToDeviceDNS: true,
@@ -612,6 +681,74 @@ final class DNSResolverRuntimePlanTests: XCTestCase {
     /// Every address deduped into T0 or refused by a usability gate means there is no second
     /// opinion to ask, and a plan with an empty address list would produce an attempt record
     /// against nothing.
+    func testCapturedExecutionContextSurvivesEveryQueryOverlay() throws {
+        let original = DNSResolverRuntimePlan.make(
+            resolver: .device, fallbackToDeviceDNS: false,
+            usesEncryptedDeviceDNSFallback: true, deviceDNSAddresses: ["192.168.1.1"],
+            networkKind: .wifi, deviceDNSFallbackModeActive: false)
+        XCTAssertNil(original.executionContextIdentity)
+        let scoped = original.appendingExecutionContext("capture-1:portal-1:path-4")
+        XCTAssertEqual(scoped.executionContextIdentity, "capture-1:portal-1:path-4")
+        XCTAssertEqual(original.cacheIdentifier, scoped.cacheIdentifier)
+        XCTAssertNotEqual(scoped.queryCacheIdentifier, scoped.appendingExecutionContext("other-network").queryCacheIdentifier)
+        let overlays = [
+            scoped.restrictingDeviceDNSFallbackAddresses(to: []),
+            try XCTUnwrap(scoped.restrictingPlainAddresses(to: [])),
+            scoped.recomputingResolverRejectionFallbackTrigger(deviceResolverWedged: true)
+        ]
+        for overlay in overlays {
+            XCTAssertEqual(overlay.executionContextIdentity, scoped.executionContextIdentity)
+            XCTAssertEqual(overlay.cacheIdentifier, scoped.cacheIdentifier)
+        }
+        XCTAssertEqual(scoped.appendingExecutionContext("capture-2").executionContextIdentity, "capture-2")
+    }
+
+    func testMissingEndpointMetadataNeverSelectsAnUnconfiguredPublicResolver() {
+        for transport in [DNSResolverTransport.plainDNS, .dnsOverHTTPS, .dnsOverTLS, .dnsOverQUIC] {
+            let preset = DNSResolverPreset(id: "missing", displayName: "Missing",
+                ipv4Servers: [], ipv6Servers: [], notes: "", hasUpstreamFiltering: false,
+                transport: transport)
+            let plan = DNSResolverRuntimePlan.make(
+                resolver: preset, fallbackToDeviceDNS: false, deviceDNSAddresses: [],
+                networkKind: .wifi, deviceDNSFallbackModeActive: false)
+            XCTAssertEqual(plan.transport, transport)
+            XCTAssertTrue(plan.plainAddresses.isEmpty)
+            XCTAssertTrue(plan.dohEndpoints.isEmpty && plan.dotEndpoints.isEmpty && plan.doqEndpoints.isEmpty)
+            XCTAssertFalse(plan.shouldFallbackToDeviceDNS || plan.shouldFallbackToEncrypted)
+        }
+    }
+
+    func testExecutionContextInvalidatesCacheWithoutChangingSelectedResolvers() {
+        let plan = DNSResolverRuntimePlan.make(
+            resolver: .device, fallbackToDeviceDNS: false,
+            usesEncryptedDeviceDNSFallback: true, deviceDNSAddresses: ["192.168.1.1"],
+            networkKind: .wifi, deviceDNSFallbackModeActive: false)
+        let first = plan.appendingExecutionContext("network-1:portal-1")
+        let next = plan.appendingExecutionContext("network-2:portal-1")
+        XCTAssertNotEqual(first.queryCacheIdentifier, next.queryCacheIdentifier)
+        XCTAssertEqual(first.cacheIdentifier, next.cacheIdentifier)
+        XCTAssertEqual(first.primaryCacheIdentifier, plan.primaryCacheIdentifier)
+        XCTAssertEqual(first.encryptedFallback, plan.encryptedFallback)
+        XCTAssertEqual(first.plainAddresses, plan.plainAddresses)
+        XCTAssertEqual(first.configuredPrimaryTier, plan.configuredPrimaryTier)
+    }
+
+    func testUnavailablePrimaryRetainsIndependentlySelectedTierTwo() throws {
+        for primary in [DNSResolverPreset.device, .google] {
+            let plan = DNSResolverRuntimePlan.make(
+                resolver: primary, fallbackToDeviceDNS: false,
+                usesEncryptedDeviceDNSFallback: true, usesExplicitDNSTiers: true,
+                deviceDNSAddresses: ["192.168.1.1"], networkKind: .wifi,
+                deviceDNSFallbackModeActive: false, encryptedFallbackResolver: .quad9UnfilteredDoH)
+            let narrowed = try XCTUnwrap(plan.restrictingPlainAddresses(to: []))
+            XCTAssertTrue(narrowed.plainAddresses.isEmpty)
+            XCTAssertEqual(narrowed.transport, plan.transport)
+            XCTAssertEqual(narrowed.configuredPrimaryTier, .tierOne)
+            XCTAssertEqual(narrowed.encryptedFallback?.plan.configuredPrimaryTier, .tierTwo)
+            XCTAssertFalse(narrowed.encryptedFallbackEndpoints.isEmpty)
+        }
+    }
+
     func testAPlainPlanWithNothingAdmittedIsNoPlanAtAll() {
         let plan = DNSResolverRuntimePlan(
             transport: .plainDNS,

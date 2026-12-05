@@ -218,8 +218,9 @@ extension PacketTunnelProvider {
             timestamp: now,
             event: event,
             lavaState: LavaStateSnapshot(
-                protectionStatus: "Connected",
-                connectivityStatus: connectivitySeverity.diagnosticLabel,
+                protectionStatus: protectionStatusPublication?.status.diagnosticLabel ?? "unavailable",
+                connectivityStatus: frozenHealthContext?.connectivitySeverity.diagnosticLabel
+                    ?? protectionStatusPublication?.status.diagnosticLabel ?? connectivitySeverity.diagnosticLabel,
                 networkKind: frozenHealthContext?.networkKind ?? health.networkKind,
                 networkPathIsSatisfied: frozenHealthContext?.networkPathIsSatisfied
                     ?? health.networkPathIsSatisfied,

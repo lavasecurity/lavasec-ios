@@ -1344,7 +1344,7 @@ final class AppViewModelSourceTests: XCTestCase {
         XCTAssertTrue(source.contains("enableProtection"))
     }
 
-    func testProtectionConnectedNetworkActivityIsLoggedOnStatusTransition() throws {
+    func testProtectionActivityWaitsForProviderOwnedStatus() throws {
         let source = try readAppViewModelSource()
         let updateStatusBlock = try sourceBlock(
             in: source,
@@ -1354,7 +1354,10 @@ final class AppViewModelSourceTests: XCTestCase {
 
         XCTAssertTrue(updateStatusBlock.contains("previousStatus != .connected"))
         XCTAssertTrue(updateStatusBlock.contains("currentStatus == .connected"))
-        XCTAssertTrue(updateStatusBlock.contains("appendNetworkActivity(.protectionConnected)"))
+        XCTAssertFalse(updateStatusBlock.contains("appendNetworkActivity(.protectionConnected)"))
+        let provider = try readPacketTunnelProviderSource()
+        XCTAssertTrue(provider.contains("appendNetworkActivity(event: .protectionStatusChanged(next.status)"))
+        XCTAssertFalse(provider.contains("protectionStatus: \"Connected\""))
     }
 
     func testNonCriticalAppGroupDefaultsDoNotForceSynchronousFlushes() throws {

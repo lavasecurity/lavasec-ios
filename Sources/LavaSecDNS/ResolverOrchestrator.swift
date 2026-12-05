@@ -2,8 +2,8 @@ import Foundation
 import LavaSecKit
 
 // Upstream resolution orchestration, extracted from PacketTunnelProvider:
-// transport routing, degradation to plain DNS when an encrypted plan has no
-// endpoints, per-endpoint failover with backoff gates, attempt assembly, and
+// transport routing, selected-tier unavailability, per-endpoint failover
+// with backoff gates, attempt assembly, and
 // device-DNS fallback sequencing. Wire-level execution stays behind injected
 // executors so the policy is testable with fakes; backoff STATE also stays
 // with the caller — the orchestrator only consults the injected gate.
@@ -46,6 +46,9 @@ public enum ResolverAttemptOutcome: String, CaseIterable, Sendable {
     /// no penalty and end the ladder. Anything added here later must ask the same question first:
     /// would charging the endpoint for this be a lie?
     case socketUnavailable = "socket-unavailable"
+    /// The process or kernel cannot allocate another resolver socket. Trying another tier
+    /// would multiply work against the same exhausted global resource; no packet was sent.
+    case resolverCapacityUnavailable = "resolver-capacity-unavailable"
     /// The resolver socket has no tunnel interface to pin to yet: `NEPacketTunnelProvider.virtualInterface`
     /// lags a few seconds after a chained tunnel starts, so `currentResolverSocketBinding()` refuses.
     ///
@@ -129,6 +132,12 @@ public enum ResolverAttemptOutcome: String, CaseIterable, Sendable {
     case refusedAfterLatchReplaced = "refused-after-latch-replaced"
     /// The lookup expired before sending; it ends the ladder without charging the endpoint.
     case expiredBeforeSend = "expired-before-send"
+    /// This tier exhausted its reserved execution slice before sending; another enabled
+    /// tier may still use the original lookup's remaining lifetime.
+    case tierBudgetExpiredBeforeSend = "tier-budget-expired-before-send"
+    /// A valid reply was processed after its execution budget, proving liveness without client service.
+    /// Its withheld body may carry a terminal negative or policy verdict, so the ladder stops.
+    case replyAfterDeadline = "reply-after-deadline"
     /// A tunnel-carried answer arrived with the TC bit set and was not relayed (S6).
     ///
     /// Its own outcome because it is neither: the resolver ANSWERED — promptly and
@@ -154,7 +163,7 @@ public enum ResolverAttemptOutcome: String, CaseIterable, Sendable {
     /// deliberately rather than defaulting into "the resolver misbehaved".
     public var isDeliberateRefusal: Bool {
         switch self {
-        case .refusedByEgressPolicy, .refusedAfterLifecycleEnded, .refusedAfterLatchReplaced, .expiredBeforeSend,
+        case .refusedByEgressPolicy, .refusedAfterLifecycleEnded, .refusedAfterLatchReplaced, .expiredBeforeSend, .tierBudgetExpiredBeforeSend, .resolverCapacityUnavailable,
             .tunnelInterfaceUnavailable, .physicalInterfaceUnavailable, .resolverPortUnavailable:
             // `.tunnelInterfaceUnavailable` is a decision we made too: the tunnel interface is not
             // bound yet, so we refuse to send rather than attempting — nothing is wrong with the
@@ -176,15 +185,19 @@ public enum ResolverAttemptOutcome: String, CaseIterable, Sendable {
             .mismatchedResponse,
             .unexpectedSourceResponse,
             .deviceDNSUnavailable,
+            .replyAfterDeadline,
             .truncatedAnswer:
             return false
         }
     }
 
-    /// True for the refusals that END A LADDER rather than failing one rung of it.
+    /// True when an outcome ends the ladder rather than failing only one rung.
     ///
-    /// An ended session, replaced path, or spent deadline cannot admit another rung.
-    /// The refusal stays last in `attempts`, keeping unsent work neutral for resolver health.
+    /// An ended session, replaced path, spent whole deadline or exhausted global socket/port
+    /// capacity cannot admit another rung. The refusal stays last in `attempts`, keeping unsent
+    /// work neutral for resolver health and preventing allocation amplification during overload.
+    /// A withheld late reply also stops: its unserved body may contain a legitimate negative or
+    /// explicit policy verdict, so it grants no permission to ask a different DNS authority.
     ///
     /// A CATEGORY RATHER THAN AN EQUALITY TEST AT EACH LADDER, because there are four such tests
     /// across the plain/device ladders alone and another refusal added later would have to find
@@ -193,16 +206,13 @@ public enum ResolverAttemptOutcome: String, CaseIterable, Sendable {
     /// pinned: TunnelledPlainDNSResolutionTests.testOnlyOutcomesThatProveADatagramWentOutReachTheWire
     public var endsTheResolutionLadder: Bool {
         switch self {
-        case .refusedAfterLifecycleEnded, .refusedAfterLatchReplaced, .expiredBeforeSend:
+        case .refusedAfterLifecycleEnded, .refusedAfterLatchReplaced, .expiredBeforeSend,
+            .resolverCapacityUnavailable, .resolverPortUnavailable, .replyAfterDeadline:
             return true
         case .success, .timeout, .httpStatusFailure, .backedOff, .sendFailed, .receiveFailed,
             .invalidAddress, .unsupported, .socketUnavailable, .mismatchedResponse,
-            .unexpectedSourceResponse, .deviceDNSUnavailable, .truncatedAnswer,
-            .refusedByEgressPolicy, .tunnelInterfaceUnavailable, .physicalInterfaceUnavailable,
-            .resolverPortUnavailable:
-            // `.resolverPortUnavailable` deliberately does NOT end the ladder: the registry drains
-            // on its own, so the next address — or the retry one layer up — may well succeed where
-            // this attempt did not. It is transient in a way the two lifecycle refusals are not.
+            .unexpectedSourceResponse, .deviceDNSUnavailable, .truncatedAnswer, .tierBudgetExpiredBeforeSend,
+            .refusedByEgressPolicy, .tunnelInterfaceUnavailable, .physicalInterfaceUnavailable:
             return false
         }
     }
@@ -217,9 +227,10 @@ public enum ResolverAttemptOutcome: String, CaseIterable, Sendable {
     /// of the eight bounded resolver slots for the duration — a burst of them stalling unrelated
     /// DNS work (Codex, PR #622).
     ///
-    /// The three that qualify share one shape: the local resource was momentarily unavailable and
-    /// nothing about the request was wrong. A descriptor the kernel has not released, a send that
-    /// hit transient buffer pressure, a port table that drains on its own. Everything else is
+    /// The two that qualify share one shape: the local resource was momentarily unavailable and
+    /// nothing about the request was wrong. A per-socket setup refusal or a send that hit transient
+    /// buffer pressure can clear on retry. Exhausted global socket/port capacity cannot authorize
+    /// further allocation in this lookup. Everything else is
     /// either a decision we made (policy, lifecycle, latch), a fact about the configuration
     /// (invalid address, unsupported transport), or a condition measured in seconds rather than
     /// milliseconds (``tunnelInterfaceUnavailable``'s interface lag, ``backedOff``'s 30 s penalty)
@@ -231,13 +242,14 @@ public enum ResolverAttemptOutcome: String, CaseIterable, Sendable {
     /// pinned: ResolverOrchestratorTests.testOnlyTransientLocalFailuresAreWorthRetrying
     public var isTransientLocalFailure: Bool {
         switch self {
-        case .sendFailed, .socketUnavailable, .resolverPortUnavailable:
+        case .sendFailed, .socketUnavailable:
             return true
         case .success, .timeout, .httpStatusFailure, .backedOff, .receiveFailed,
             .invalidAddress, .unsupported, .mismatchedResponse, .unexpectedSourceResponse,
-            .deviceDNSUnavailable, .truncatedAnswer, .refusedByEgressPolicy,
+            .deviceDNSUnavailable, .truncatedAnswer, .refusedByEgressPolicy, .resolverPortUnavailable,
             .tunnelInterfaceUnavailable, .physicalInterfaceUnavailable,
-            .refusedAfterLifecycleEnded, .refusedAfterLatchReplaced, .expiredBeforeSend:
+            .refusedAfterLifecycleEnded, .refusedAfterLatchReplaced, .expiredBeforeSend, .tierBudgetExpiredBeforeSend, .resolverCapacityUnavailable,
+            .replyAfterDeadline:
             return false
         }
     }
@@ -268,14 +280,14 @@ public enum ResolverAttemptOutcome: String, CaseIterable, Sendable {
         // was on the wire. `.timeout` and `.receiveFailed` are the whole point: silence AFTER a
         // send is exactly the forwarding failure the panel exists to report.
         case .success, .truncatedAnswer, .timeout, .receiveFailed, .mismatchedResponse,
-            .unexpectedSourceResponse, .httpStatusFailure:
+            .unexpectedSourceResponse, .httpStatusFailure, .replyAfterDeadline:
             return true
         // Nothing was sent: we refused, we could not build a socket, we had no interface to pin
         // to, the address was not an endpoint, or the send itself failed.
         case .backedOff, .sendFailed, .invalidAddress, .unsupported, .socketUnavailable,
             .tunnelInterfaceUnavailable, .physicalInterfaceUnavailable,
             .resolverPortUnavailable, .deviceDNSUnavailable,
-            .refusedByEgressPolicy, .refusedAfterLifecycleEnded, .refusedAfterLatchReplaced, .expiredBeforeSend:
+            .refusedByEgressPolicy, .refusedAfterLifecycleEnded, .refusedAfterLatchReplaced, .expiredBeforeSend, .tierBudgetExpiredBeforeSend, .resolverCapacityUnavailable:
             return false
         }
     }
@@ -298,6 +310,10 @@ public enum ResolverAttemptOutcome: String, CaseIterable, Sendable {
             self = .unexpectedSourceResponse
         case .expiredBeforeSend:
             self = .expiredBeforeSend
+        case .tierBudgetExpiredBeforeSend:
+            self = .tierBudgetExpiredBeforeSend
+        case .replyAfterDeadline:
+            self = .replyAfterDeadline
         case .refusedAfterLatchReplaced:
             // The same refusal the plain and device seams produce (PR #610), reached through the
             // encrypted transports' own send seam. `endsTheResolutionLadder` therefore stops the
@@ -329,6 +345,8 @@ public struct ResolverAttempt: Sendable {
     /// Provider observation order captured immediately before an actual Device DNS send.
     /// Missing stamps cannot establish an independent confirmation attempt.
     public let sendSequence: UInt64?
+    /// A failed UDP send specifically reported an unusable local destination route.
+    public let destinationRouteUnavailable: Bool
     /// Raw reply order observed before a later TCP retry or endpoint can delay this leg.
     public private(set) var replySequence: UInt64?
 
@@ -342,8 +360,9 @@ public struct ResolverAttempt: Sendable {
         pathEpoch: Int? = nil,
         actualEgress: DNSResolverTierHealthSnapshot.Egress? = nil,
         sendSequence: UInt64? = nil,
-        replySequence: UInt64? = nil
+        replySequence: UInt64? = nil, destinationRouteUnavailable: Bool = false
     ) {
+        self.destinationRouteUnavailable = destinationRouteUnavailable
         self.address = address
         self.outcome = outcome
         self.transport = transport
@@ -366,10 +385,9 @@ public struct ResolverAttempt: Sendable {
 
 /// Aggregate result of primary and optional fallback resolution, with attempts retained in execution order.
 public struct DNSResolutionResult: Sendable {
-    /// DNS response bytes selected for the caller; a failed encrypted fallback may replace a primary packet with `nil`.
+    /// DNS response selected for the caller; a failed fallback preserves a valid earlier reply.
     public let response: Data?
-    /// Resolver identifier retained during combination; it may remain non-`nil`
-    /// when an encrypted fallback leaves `response` nil.
+    /// Identifier of the resolver whose reply was selected for the caller.
     public let successfulResolverAddress: String?
     /// Every attempted or backoff-suppressed endpoint in execution order.
     public let attempts: [ResolverAttempt]
@@ -404,10 +422,8 @@ public struct DNSResolutionResult: Sendable {
     /// A browser does exactly that with a sub-resource: the page loads and the video never appears
     /// (field, 2026-08-29).
     ///
-    /// `reachedTheWire` is the same bar the T1 rung's admission uses
-    /// (``ResolverOrchestrator/upstreamDeclinedToServe``), deliberately — a resolution that may not
-    /// open the fallback because it never asked the upstream is exactly a resolution that may not
-    /// report the upstream as broken. One fact, one predicate, two consumers.
+    /// This remains a wire-evidence predicate even when an authorized next tier can run after
+    /// local unavailability. Opening that tier must not manufacture a transmission to T0.
     ///
     /// An EMPTY attempt list satisfies this, and correctly: no attempts is no datagrams.
     /// pinned: ResolverOrchestratorTests.testARefusalBeforeTheWireIsNotAnAnswer
@@ -417,7 +433,9 @@ public struct DNSResolutionResult: Sendable {
 
     /// The refusal above, and retrying it could plausibly do something.
     ///
-    /// TWO CONDITIONS, and neither implies the other. At least one attempt must be a transient
+    /// The ladder may retry its one selected resolver only before another tier has run. Otherwise
+    /// a local refusal across T0/T1/T2 would repeat that whole ladder and replenish tier budgets.
+    /// At least one attempt must be a transient
     /// local failure (``ResolverAttemptOutcome/isTransientLocalFailure``) — otherwise there is
     /// nothing for a retry to catch — and NO attempt may end the ladder
     /// (``ResolverAttemptOutcome/endsTheResolutionLadder``), because a ladder that ended on a dead
@@ -428,6 +446,7 @@ public struct DNSResolutionResult: Sendable {
     /// pinned: ResolverOrchestratorTests.testOnlyTransientLocalFailuresAreWorthRetrying
     public var isWorthRetryingBeforeTheWire: Bool {
         wasRefusedBeforeTheWire
+            && tierOneRung == nil && tierEvidence.count <= 1
             && !attempts.contains { $0.outcome.endsTheResolutionLadder }
             && attempts.contains { $0.outcome.isTransientLocalFailure }
     }
@@ -476,6 +495,9 @@ public struct DNSResolutionResult: Sendable {
     /// pinned: ResolverOrchestratorTests.testARescueByTheRungsOwnFallbackIsNotCreditedToTheSelection
     public private(set) var tierOneSelectionOutcome: ResolverOrchestrator.TierOneRungOutcome?
 
+    /// Tier that supplied the selected response, recorded when its raw evidence is sealed.
+    public private(set) var selectedResponseTier: DNSResolverTier?
+
     /// Independent evidence for every configured resolver leg, sealed before fallback merging.
     public private(set) var tierEvidence: [ResolverTierEvidence]
 
@@ -495,7 +517,8 @@ public struct DNSResolutionResult: Sendable {
         durationMilliseconds: Int? = nil,
         tierOneRung: ResolverOrchestrator.TierOneRungEvidence? = nil,
         tierOneSelectionOutcome: ResolverOrchestrator.TierOneRungOutcome? = nil,
-        tierEvidence: [ResolverTierEvidence] = []
+        tierEvidence: [ResolverTierEvidence] = [],
+        selectedResponseTier: DNSResolverTier? = nil
     ) {
         self.response = response
         self.successfulResolverAddress = successfulResolverAddress
@@ -511,6 +534,7 @@ public struct DNSResolutionResult: Sendable {
         self.durationMilliseconds = durationMilliseconds
         self.tierOneRung = tierOneRung
         self.tierOneSelectionOutcome = tierOneSelectionOutcome
+        self.selectedResponseTier = response == nil ? nil : selectedResponseTier
         self.tierEvidence = tierEvidence
     }
 
@@ -548,6 +572,7 @@ public struct DNSResolutionResult: Sendable {
     /// Returns a copy carrying one raw tier result before fallback legs merge.
     public func appendingTierEvidence(_ evidence: ResolverTierEvidence) -> DNSResolutionResult {
         var copy = self
+        if tierEvidence.isEmpty, response != nil { copy.selectedResponseTier = evidence.tier }
         copy.tierEvidence.append(evidence)
         return copy
     }
@@ -573,8 +598,43 @@ public struct DNSResolutionResult: Sendable {
             // Carried for the same reason, and it is the SELECTION's verdict rather than the
             // ladder's — see ``tierOneSelectionOutcome``.
             tierOneSelectionOutcome: tierOneSelectionOutcome,
-            tierEvidence: tierEvidence
+            tierEvidence: tierEvidence,
+            selectedResponseTier: selectedResponseTier
         )
+    }
+
+    /// Removes a selected packet that cannot be validated against this lookup. Raw attempts and
+    /// tier evidence remain intact for reachability diagnostics, while clients fail closed.
+    public func validatingSelectedResponse(matching query: Data) -> DNSResolutionResult {
+        guard let response else { return self }
+        let kind = DNSFallbackResponse.classify(response, matching: query).kind
+        guard kind == .malformed || kind == .mismatched || kind == .truncated else { return self }
+        return DNSResolutionResult(response: nil, successfulResolverAddress: nil,
+            attempts: attempts, transport: transport, udpTruncated: udpTruncated,
+            tcpFallbackAttempted: tcpFallbackAttempted, tcpFallbackSucceeded: tcpFallbackSucceeded,
+            deviceDNSFallbackAttempted: deviceDNSFallbackAttempted,
+            deviceDNSFallbackSucceeded: false, deviceDNSUnavailable: deviceDNSUnavailable,
+            usedEncryptedFallback: false, durationMilliseconds: durationMilliseconds,
+            tierOneRung: tierOneRung, tierOneSelectionOutcome: tierOneSelectionOutcome,
+            tierEvidence: tierEvidence)
+    }
+
+    /// Distinguishes a reserved tier slice from the immutable whole-query deadline without
+    /// charging an endpoint for work that never sent. Runtime replacement always wins.
+    public func normalizingTierBudgetExpiry(
+        wholeLifetime: DNSResolutionLifetime, tierLifetime: DNSResolutionLifetime
+    ) -> DNSResolutionResult {
+        guard wholeLifetime.isAdmitted, tierLifetime.runtimeIsCurrent,
+            tierLifetime.deadline.hasExpired() else { return self }
+        return withAttempts(attempts.map { attempt in
+            guard attempt.outcome == .expiredBeforeSend
+                || attempt.outcome == .refusedAfterLifecycleEnded else { return attempt }
+            return ResolverAttempt(address: attempt.address, outcome: .tierBudgetExpiredBeforeSend,
+                transport: attempt.transport, usedTCP: attempt.usedTCP,
+                negotiatedDoHProtocol: attempt.negotiatedDoHProtocol, pathEpoch: attempt.pathEpoch,
+                actualEgress: attempt.actualEgress, sendSequence: attempt.sendSequence,
+                replySequence: attempt.replySequence)
+        })
     }
 
     /// Combine a primary result with an *encrypted* fallback (Device-DNS primary →
@@ -582,21 +642,22 @@ public struct DNSResolutionResult: Sendable {
     /// deviceDNSFallback flags — the encrypted fallback is a per-query safety net,
     /// not the device-DNS-fallback *mode* — so on success the result just looks
     /// like a normal resolution on the fallback's (DoH) transport.
-    internal func withEncryptedFallback(_ fallbackResult: DNSResolutionResult) -> DNSResolutionResult {
+    internal func withEncryptedFallback(
+        _ fallbackResult: DNSResolutionResult, selectFallbackResponse: Bool = true
+    ) -> DNSResolutionResult {
         DNSResolutionResult(
-            response: fallbackResult.response,
-            successfulResolverAddress: fallbackResult.response == nil
-                ? successfulResolverAddress
-                : fallbackResult.successfulResolverAddress,
+            response: selectFallbackResponse ? fallbackResult.response : response,
+            successfulResolverAddress: selectFallbackResponse
+                ? fallbackResult.successfulResolverAddress : successfulResolverAddress,
             attempts: attempts + fallbackResult.attempts,
-            transport: fallbackResult.response == nil ? transport : fallbackResult.transport,
-            udpTruncated: udpTruncated,
-            tcpFallbackAttempted: tcpFallbackAttempted,
-            tcpFallbackSucceeded: tcpFallbackSucceeded,
+            transport: selectFallbackResponse && fallbackResult.response != nil ? fallbackResult.transport : transport,
+            udpTruncated: selectFallbackResponse ? fallbackResult.udpTruncated : udpTruncated,
+            tcpFallbackAttempted: tcpFallbackAttempted || fallbackResult.tcpFallbackAttempted,
+            tcpFallbackSucceeded: tcpFallbackSucceeded || fallbackResult.tcpFallbackSucceeded,
             deviceDNSFallbackAttempted: deviceDNSFallbackAttempted,
             deviceDNSFallbackSucceeded: deviceDNSFallbackSucceeded,
             deviceDNSUnavailable: deviceDNSUnavailable,
-            usedEncryptedFallback: usedEncryptedFallback || fallbackResult.response != nil,
+            usedEncryptedFallback: usedEncryptedFallback || (selectFallbackResponse && fallbackResult.response != nil),
             durationMilliseconds: durationMilliseconds,
             // Carried, never dropped: these transformers run AFTER the rung has merged
             // (`recordingDuration` on every resolution), so rebuilding without it would
@@ -605,21 +666,25 @@ public struct DNSResolutionResult: Sendable {
             // Carried for the same reason, and it is the SELECTION's verdict rather than the
             // ladder's — see ``tierOneSelectionOutcome``.
             tierOneSelectionOutcome: tierOneSelectionOutcome,
-            tierEvidence: tierEvidence + fallbackResult.tierEvidence
+            tierEvidence: tierEvidence + fallbackResult.tierEvidence,
+            selectedResponseTier: selectFallbackResponse ? fallbackResult.selectedResponseTier : selectedResponseTier
         )
     }
 
-    internal func withDeviceDNSFallback(_ fallbackResult: DNSResolutionResult) -> DNSResolutionResult {
+    internal func withDeviceDNSFallback(
+        _ fallbackResult: DNSResolutionResult, selectFallbackResponse: Bool = true
+    ) -> DNSResolutionResult {
         DNSResolutionResult(
-            response: fallbackResult.response,
-            successfulResolverAddress: fallbackResult.successfulResolverAddress,
+            response: selectFallbackResponse ? fallbackResult.response : response,
+            successfulResolverAddress: selectFallbackResponse
+                ? fallbackResult.successfulResolverAddress : successfulResolverAddress,
             attempts: attempts + fallbackResult.attempts,
-            transport: fallbackResult.response == nil ? transport : .deviceDNS,
-            udpTruncated: udpTruncated || fallbackResult.udpTruncated,
+            transport: selectFallbackResponse && fallbackResult.response != nil ? .deviceDNS : transport,
+            udpTruncated: selectFallbackResponse ? fallbackResult.udpTruncated : udpTruncated,
             tcpFallbackAttempted: tcpFallbackAttempted || fallbackResult.tcpFallbackAttempted,
             tcpFallbackSucceeded: tcpFallbackSucceeded || fallbackResult.tcpFallbackSucceeded,
             deviceDNSFallbackAttempted: true,
-            deviceDNSFallbackSucceeded: fallbackResult.response != nil,
+            deviceDNSFallbackSucceeded: selectFallbackResponse && fallbackResult.response != nil,
             deviceDNSUnavailable: fallbackResult.deviceDNSUnavailable,
             usedEncryptedFallback: usedEncryptedFallback,
             durationMilliseconds: durationMilliseconds,
@@ -630,7 +695,8 @@ public struct DNSResolutionResult: Sendable {
             // Carried for the same reason, and it is the SELECTION's verdict rather than the
             // ladder's — see ``tierOneSelectionOutcome``.
             tierOneSelectionOutcome: tierOneSelectionOutcome,
-            tierEvidence: tierEvidence + fallbackResult.tierEvidence
+            tierEvidence: tierEvidence + fallbackResult.tierEvidence,
+            selectedResponseTier: selectFallbackResponse ? fallbackResult.selectedResponseTier : selectedResponseTier
         )
     }
 
@@ -670,7 +736,8 @@ public struct DNSResolutionResult: Sendable {
             // Carried for the same reason, and it is the SELECTION's verdict rather than the
             // ladder's — see ``tierOneSelectionOutcome``.
             tierOneSelectionOutcome: tierOneSelectionOutcome,
-            tierEvidence: tierEvidence
+            tierEvidence: tierEvidence,
+            selectedResponseTier: selectedResponseTier
         )
     }
 
@@ -695,7 +762,8 @@ public struct DNSResolutionResult: Sendable {
             // some path.
             tierOneRung: tierOneRung,
             tierOneSelectionOutcome: tierOneSelectionOutcome,
-            tierEvidence: tierEvidence
+            tierEvidence: tierEvidence,
+            selectedResponseTier: selectedResponseTier
         )
     }
 }
@@ -728,6 +796,7 @@ public struct ResolverOrchestrator: Sendable {
         // pins to the tunnel whenever chained is latched unless told otherwise. A device resolver
         // is a LAN address — sending it through the peer is a guaranteed timeout.
         internal var resolveDevice: @Sendable (Data, [String], UInt64, UInt64?, EgressInterface, DNSResolverTier) -> DNSResolutionResult
+        internal var beginTier: @Sendable (DNSResolverTier) -> Void
         internal var observeTierReply: @Sendable (ResolverTierEvidence) -> ResolverTierEvidence
 
         /// Captures the backoff gate and transport executors without transferring ownership of their underlying clients.
@@ -741,6 +810,7 @@ public struct ResolverOrchestrator: Sendable {
             resolvePlain: @escaping @Sendable (Data, [String], DNSResolverTransport, UInt64, UInt64?, EgressInterface) -> DNSResolutionResult,
             resolveTunnelledPlain: @escaping @Sendable (Data, TunnelledPlainDNSRoute) -> DNSResolutionResult,
             resolveDevice: @escaping @Sendable (Data, [String], UInt64, UInt64?, EgressInterface, DNSResolverTier) -> DNSResolutionResult,
+            beginTier: @escaping @Sendable (DNSResolverTier) -> Void = { _ in },
             observeTierReply: @escaping @Sendable (ResolverTierEvidence) -> ResolverTierEvidence = { $0 }
         ) {
             self.isEndpointBackedOff = isEndpointBackedOff
@@ -751,6 +821,7 @@ public struct ResolverOrchestrator: Sendable {
             self.resolvePlain = resolvePlain
             self.resolveTunnelledPlain = resolveTunnelledPlain
             self.resolveDevice = resolveDevice
+            self.beginTier = beginTier
             self.observeTierReply = observeTierReply
         }
     }
@@ -851,7 +922,7 @@ public struct ResolverOrchestrator: Sendable {
         /// ``tierOneFallbackAllowance``. Before that hoist a chained user whose preset was
         /// encrypted was refused here and never reached the tunnel: every query answered SERVFAIL
         /// with the upstream's resolver sitting there, willing and unasked.
-        /// pinned: ResolverOrchestratorTests.testWhileChainedEveryTransportRidesTierZeroIncludingADegradedEncryptedPlan
+        /// pinned: ResolverOrchestratorTests.testWhileChainedEveryTransportRidesTierZeroIncludingAnUnavailableEncryptedPlan
         public let permitsEncryptedTransports: Bool
 
         /// Whether plain UDP DNS may run ON THE PHYSICAL INTERFACE.
@@ -1005,32 +1076,10 @@ public struct ResolverOrchestrator: Sendable {
             permitsTierOneFallbackOnPhysicalInterface: true)
     }
 
-    /// Plain UDP DNS, or the refusal that stands in for it.
-    ///
-    /// THE ONLY PATH to `executors.resolvePlain`, and that is the point. Guarding the
-    /// `.plainDNS` branch alone left three others open: an encrypted plan with no endpoints of
-    /// its own DEGRADES to plain DNS, and those branches called the executor directly. The
-    /// transport check above them tests `plan.transport` — what was PLANNED — so a DoH plan was
-    /// admitted on the encrypted allowance and then egressed as plain DNS, which the allowance
-    /// may separately forbid. The guard and the egress were about different transports.
-    ///
-    /// Reachable now on the T1 RUNG, whose derived allowance permits both plain and the
-    /// encrypted transports — a degraded encrypted plan on that rung resolves as plain, on the
-    /// physical interface, which is the resolver the user picked answering a name T0 did not
-    /// serve. Under the two PLANNED-rung allowances it stays unreachable as before: `dnsOnlyMode`
-    /// permits everything and `chainedMode` permits nothing.
-    ///
-    /// NO LONGER THE CHAINED DECISION POINT. The S6 rule was that an encrypted plan degrading
-    /// here while chained is REFUSED rather than carried, because answering via the upstream's
-    /// plain resolver would silently change the operator the user chose. That reasoning held
-    /// while their selection WAS the chained primary. It is not: the tunnelled T0 consult
-    /// now runs ahead of the transport switch for every transport, so a chained resolution
-    /// reaches this function only when there is no tunnelled route at all, or when it IS the
-    /// T1 rung — where the user's own selection is exactly what is being resolved, on the
-    /// physical interface, under the derived allowance.
-    ///
-    /// Answered rather than dropped, per `INV-DNS-1`, with the attempt recorded so a refusal is
-    /// not rendered as success by `failureSummary ?? "success"`.
+    /// Executes the user's selected plain-DNS route under the current rung's permission.
+    /// Missing encrypted endpoint metadata never reaches this seam: only an explicitly selected
+    /// plain tier authorizes unencrypted DNS. Refusals retain an attempt so diagnostics cannot
+    /// confuse a prevented leak with a successful response.
     private func resolvePlainWithinAllowance(
         _ query: Data,
         plan: DNSResolverRuntimePlan,
@@ -1253,12 +1302,9 @@ public struct ResolverOrchestrator: Sendable {
             tcpFallbackSucceeded: false)
     }
 
-    // Primary resolution then a single fallback, run only when the primary
-    // produced no response and the plan allows it. The fallback direction depends
-    // on the primary: an encrypted primary falls back to Device DNS
-    // (shouldFallbackToDeviceDNS); a Device-DNS primary falls back to an encrypted
-    // resolver (shouldFallbackToEncrypted, Quad9 DoH). The two are mutually
-    // exclusive.
+    // Primary resolution followed by the one optional selected T2. Operational unavailability
+    // and credible error evidence may advance; ordinary negatives stop except for the reviewed
+    // current-network portal rule. These decisions never relax a tier's egress permission.
     /// Resolves the primary route and, only when policy permits, performs a single device or encrypted fallback.
     /// - Parameter admittedAtEpoch: the session that ACCEPTED this work, when the caller
     ///   accepted it somewhere earlier than this call. Defaults to a snapshot taken here.
@@ -1274,6 +1320,7 @@ public struct ResolverOrchestrator: Sendable {
         plan: DNSResolverRuntimePlan,
         usesIsolatedEncryptedConnections: Bool = false,
         admittedAtEpoch: UInt64? = nil,
+        context: DNSFallbackQueryContext = .disabled,
         completion: @escaping @Sendable (DNSResolutionResult) -> Void
     ) {
         // Snapshot at the caller's entry and threaded down — never re-read as "the current
@@ -1285,7 +1332,8 @@ public struct ResolverOrchestrator: Sendable {
             plan: plan,
             usesIsolatedEncryptedConnections: usesIsolatedEncryptedConnections,
             admittedAtEpoch: admittedAtEpoch ?? admissionEpoch(),
-            completion: completion)
+            context: context,
+            completion: { completion($0.validatingSelectedResponse(matching: query)) })
     }
 
     /// - Parameter rung: which rung of the chained ladder this resolution IS. `.planned` is the
@@ -1308,18 +1356,18 @@ public struct ResolverOrchestrator: Sendable {
         usesIsolatedEncryptedConnections: Bool,
         admittedAtEpoch: UInt64,
         rung: ResolutionRung = .planned,
+        context: DNSFallbackQueryContext,
         completion: @escaping @Sendable (DNSResolutionResult) -> Void
     ) {
         let executors = executors
         let observationPathEpoch = currentPathEpoch()
-        let selectedTier: DNSResolverTier = plan.usesDeviceDNSFallbackMode
-            ? .tierTwo : plan.configuredPrimaryTier
+        let selectedTier = plan.effectivePrimaryTier
         resolvePrimaryUpstream(
             query,
             plan: plan,
             usesIsolatedEncryptedConnections: usesIsolatedEncryptedConnections,
             admittedAtEpoch: admittedAtEpoch,
-            rung: rung, tier: selectedTier
+            rung: rung, tier: selectedTier, context: context
         ) { rawPrimaryResult in
             // THE SELECTION'S OWN VERDICT, STAMPED HERE AND NOWHERE LATER. Below this line the
             // rung's device-DNS and encrypted legs merge their attempts and their response into
@@ -1335,13 +1383,12 @@ public struct ResolverOrchestrator: Sendable {
             // T2 can serve the physical ladder without crediting the disabled T1 selection.
             // pinned: ResolverOrchestratorTests.testSoleEnabledSavedTierTwoKeepsItsNumberInDNSOnlyAndChainedSplitExecution
             let selectedResult = selectedTier == .tierOne
-                ? Self.stampingTierOneSelectionOutcome(rawPrimaryResult, rung: rung)
+                ? Self.stampingTierOneSelectionOutcome(rawPrimaryResult, rung: rung, query: query)
                 : rawPrimaryResult
             let primaryResult = self.stampingPhysicalTierEvidenceIfNeeded(
                 selectedResult, tier: selectedTier,
-                plan: plan, admittedAtEpoch: admittedAtEpoch, rung: rung,
+                plan: plan, admittedAtEpoch: admittedAtEpoch, rung: rung, query: query,
                 observationPathEpoch: observationPathEpoch)
-            let hasResponse = primaryResult.response != nil
 
             // Re-checked before the FALLBACK, not just at entry, because the primary is
             // exactly what makes this late: a device-DNS or plain primary spends real UDP
@@ -1375,15 +1422,22 @@ public struct ResolverOrchestrator: Sendable {
                 return
             }
 
+            // T2 is the terminal user-selected rung, including when Device DNS mode promoted
+            // it above the inactive/failed T1. A malformed snapshot cannot turn its fallback
+            // flags into another T2 leg or obtain a replenished canonical-tier budget.
+            // pinned: ResolverOrchestratorTests.testAlreadySelectedTierTwoCannotExecuteADuplicateDeviceFallbackLeg
+            // pinned: ResolverOrchestratorTests.testPromotedDeviceTierTwoCannotExecuteADuplicateAlternativeFallbackLeg
+            guard selectedTier != .tierTwo else {
+                completion(primaryResult)
+                return
+            }
+
             if plan.shouldFallbackToDeviceDNS,
                 rung.allowance(self.egressAllowance).permits(.deviceDNS) {
-                // Encrypted primary → Device DNS, but ONLY when there was no response
-                // at all. A resolver-declared SERVFAIL/REFUSED (e.g. a DNSSEC
-                // validation or policy failure from a configured encrypted resolver)
-                // is an authoritative verdict; silently retrying it on the
-                // less-filtered Device DNS would change/leak the answer, so the
-                // device-fallback contract stays "no response only".
-                guard !hasResponse else {
+                guard Self.mayAdvance(
+                    primaryResult, query: query, context: context,
+                    resolverWideOutage: plan.transport == .deviceDNS && plan.treatsResolverRejectionAsFallbackTrigger,
+                    hasRemainingDeviceTier: true) else {
                     completion(primaryResult)
                     return
                 }
@@ -1394,16 +1448,19 @@ public struct ResolverOrchestrator: Sendable {
                 // back through the provider's default mode would aim the rescue at the path
                 // that just failed.
                 let fallbackPathEpoch = self.currentPathEpoch()
+                executors.beginTier(.tierTwo)
                 let rawFallbackResult = executors.resolveDevice(
                     query, plan.deviceDNSFallbackAddresses, admittedAtEpoch,
                     rung.admittedAtLatchEpoch, rung.egressInterface, .tierTwo)
                 let evidence = self.observingDeviceTierReply(ResolverTierEvidence(
                     tier: .tierTwo, resolverKind: .device, egress: .physical,
-                    result: rawFallbackResult,
+                    result: rawFallbackResult, matchingQuery: query,
                     originatingLifecycle: rung.originatingLifecycle ?? admittedAtEpoch,
                     originatingLatchEpoch: rung.admittedAtLatchEpoch,
                     observationPathEpoch: fallbackPathEpoch))
                 let fallbackResult = rawFallbackResult.appendingTierEvidence(evidence)
+                let selectFallback = Self.shouldSelectFallback(
+                    fallbackResult, over: primaryResult, query: query, context: context)
                 // Re-checked AFTER the synchronous fallback as well: the device ladder
                 // spends real UDP timeouts, and a session that ends inside them would
                 // otherwise complete this resolution with only real failures — which the
@@ -1413,10 +1470,10 @@ public struct ResolverOrchestrator: Sendable {
                 // this covers a session that ends after the last wire attempt returns.
                 guard self.admissionIsCurrent(admittedAtEpoch) else {
                     completion(
-                        primaryResult.withDeviceDNSFallback(fallbackResult).markingLifecycleEnded())
+                        primaryResult.withDeviceDNSFallback(fallbackResult, selectFallbackResponse: selectFallback).markingLifecycleEnded())
                     return
                 }
-                completion(primaryResult.withDeviceDNSFallback(fallbackResult))
+                completion(primaryResult.withDeviceDNSFallback(fallbackResult, selectFallbackResponse: selectFallback))
             // NOT A SECOND CONSULT OF THE TUNNELLED ROUTE — which is a narrower condition than
             // "not while chained", and the narrowing is this diff.
             //
@@ -1446,22 +1503,10 @@ public struct ResolverOrchestrator: Sendable {
             // pinned: ResolverOrchestratorTests.testTheTierOneRungRunsTheFullFallbackLadder
             } else if plan.shouldFallbackToEncrypted, let fallbackPlan = plan.encryptedFallback?.plan,
                 !rung.consultsTunnelledRoute || tunnelledPlainDNSRoute() == nil {
-                // Device-DNS primary → encrypted fallback resolved through the
-                // user-selected fallback resolver and its transport. The primary
-                // produced no usable answer when it returned nothing, OR returned a
-                // server-side failure or malformed response *while the resolver is already
-                // health-confirmed as broadly wedged*. The latter is the stale
-                // off-network resolver case (a reachable-but-stale Device-DNS address
-                // refuses every query) — a bare `response == nil` guard would hand that
-                // failing reply back. But a refusal on an otherwise-healthy resolver is
-                // an authoritative per-domain verdict (a managed-network block or a
-                // DNSSEC failure) and must pass through untouched, so the rejection
-                // path is gated on `treatsResolverRejectionAsFallbackTrigger`.
-                // Structurally valid NOERROR/NODATA and NXDOMAIN remain authoritative.
-                let isWedgeRejection = plan.treatsResolverRejectionAsFallbackTrigger
-                    && DNSResolverSmokeProbe.indicatesResolverFailure(primaryResult.response)
-                let deviceUsable = hasResponse && !isWedgeRejection
-                guard !deviceUsable else {
+                guard Self.mayAdvance(
+                    primaryResult, query: query, context: context,
+                    resolverWideOutage: plan.transport == .deviceDNS && plan.treatsResolverRejectionAsFallbackTrigger,
+                    hasRemainingDeviceTier: fallbackPlan.transport == .deviceDNS) else {
                     completion(primaryResult)
                     return
                 }
@@ -1474,20 +1519,34 @@ public struct ResolverOrchestrator: Sendable {
                     plan: fallbackPlan,
                     usesIsolatedEncryptedConnections: usesIsolatedEncryptedConnections,
                     admittedAtEpoch: admittedAtEpoch,
-                    rung: rung, tier: .tierTwo
+                    rung: rung, tier: .tierTwo, context: context
                 ) { fallbackResult in
                     let evidence = self.observingDeviceTierReply(ResolverTierEvidence(
                         tier: .tierTwo, resolverKind: fallbackPlan.transport == .deviceDNS ? .device : .fixed,
-                        egress: .physical, result: fallbackResult,
+                        egress: .physical, result: fallbackResult, matchingQuery: query,
                         originatingLifecycle: rung.originatingLifecycle ?? admittedAtEpoch,
                         originatingLatchEpoch: rung.admittedAtLatchEpoch,
                         observationPathEpoch: fallbackPathEpoch))
-                    completion(primaryResult.withEncryptedFallback(fallbackResult.appendingTierEvidence(evidence)))
+                    let sealedFallback = fallbackResult.appendingTierEvidence(evidence)
+                    completion(primaryResult.withEncryptedFallback(sealedFallback,
+                        selectFallbackResponse: Self.shouldSelectFallback(
+                            sealedFallback, over: primaryResult, query: query, context: context)))
                 }
             } else {
                 completion(primaryResult)
             }
         }
+    }
+
+    // Missing encrypted endpoints are local unavailability. Only an enabled selected lower
+    // tier can change authority/transport; empty metadata must never invent a plain/public DNS leg.
+    // pinned: ResolverOrchestratorTests.testEmptyEncryptedEndpointsSkipToExplicitFallbackWithoutTransportDowngrade
+    private static func unavailableSelectedTransportResult(for plan: DNSResolverRuntimePlan) -> DNSResolutionResult {
+        DNSResolutionResult(response: nil, successfulResolverAddress: nil,
+            attempts: [ResolverAttempt(address: refusedEndpointIdentity(for: plan),
+                                       outcome: .unsupported, transport: plan.transport)],
+            transport: plan.transport, udpTruncated: false,
+            tcpFallbackAttempted: false, tcpFallbackSucceeded: false)
     }
 
     /// Executes only the plan's primary route, including ordered endpoint failover but no cross-route fallback.
@@ -1497,6 +1556,7 @@ public struct ResolverOrchestrator: Sendable {
         plan: DNSResolverRuntimePlan,
         usesIsolatedEncryptedConnections: Bool = false,
         admittedAtEpoch: UInt64? = nil,
+        context: DNSFallbackQueryContext = .disabled,
         completion: @escaping @Sendable (DNSResolutionResult) -> Void
     ) {
         let epoch = admittedAtEpoch ?? admissionEpoch()
@@ -1506,25 +1566,26 @@ public struct ResolverOrchestrator: Sendable {
             plan: plan,
             usesIsolatedEncryptedConnections: usesIsolatedEncryptedConnections,
             admittedAtEpoch: epoch,
-            tier: plan.usesDeviceDNSFallbackMode ? .tierTwo : plan.configuredPrimaryTier
+            tier: plan.effectivePrimaryTier,
+            context: context
         ) { result in
             completion(self.stampingPhysicalTierEvidenceIfNeeded(
-                result, tier: plan.usesDeviceDNSFallbackMode ? .tierTwo : plan.configuredPrimaryTier,
-                plan: plan, admittedAtEpoch: epoch, rung: .planned,
-                observationPathEpoch: observationPathEpoch))
+                result, tier: plan.effectivePrimaryTier,
+                plan: plan, admittedAtEpoch: epoch, rung: .planned, query: query,
+                observationPathEpoch: observationPathEpoch).validatingSelectedResponse(matching: query))
         }
     }
 
     private func stampingPhysicalTierEvidenceIfNeeded(
         _ result: DNSResolutionResult, tier: DNSResolverTier, plan: DNSResolverRuntimePlan,
-        admittedAtEpoch: UInt64, rung: ResolutionRung, observationPathEpoch: Int?
+        admittedAtEpoch: UInt64, rung: ResolutionRung, query: Data, observationPathEpoch: Int?
     ) -> DNSResolutionResult {
         // A chained planned result already owns its T0 and physical-rung evidence. Stamping
         // the final rescued response here would invent a second T1 and erase the boundary.
         guard result.tierEvidence.isEmpty else { return result }
         let evidence = observingDeviceTierReply(ResolverTierEvidence(
             tier: tier, resolverKind: plan.transport == .deviceDNS ? .device : .fixed,
-            egress: .physical, result: result,
+            egress: .physical, result: result, matchingQuery: query,
             originatingLifecycle: rung.originatingLifecycle ?? admittedAtEpoch,
             originatingLatchEpoch: rung.admittedAtLatchEpoch,
             observationPathEpoch: observationPathEpoch))
@@ -1548,33 +1609,81 @@ public struct ResolverOrchestrator: Sendable {
     /// Whether T0's result is the UPSTREAM declining to serve — the only thing that may open
     /// the physical rung.
     ///
-    /// STRICTLY NARROWER THAN ``declinedToServe``, and the difference is the whole point. That
-    /// predicate asks "is this an answer the client can be given", which is the right question at
-    /// the MERGE. Here the question is different: "did the upstream's own resolver fail to serve
-    /// this name" — and a result with no reply is only evidence about the upstream if a datagram
-    /// actually left the device.
-    ///
-    /// TWO REAL T0 SHAPES NEVER REACH THE WIRE, and both are ordinary rather than exotic:
-    /// `.backedOff` (the provider returns every address backed off WITHOUT running the tunnelled
-    /// loop at all) and `.socketUnavailable` / `.tunnelInterfaceUnavailable` /
-    /// `.physicalInterfaceUnavailable` (no interface to send on yet — the first fires for seconds
-    /// at every chained connect, the second when a floor-claimed destination has no live physical
-    /// pin). Opening the rung on those sent
-    /// DNS out the PHYSICAL interface because of a LOCAL condition, for the whole backoff window
-    /// or the whole connect gap, while the upstream resolver had never been asked (adversarial
-    /// review, PR #590).
-    ///
-    /// This is the same distinction PR #575 drew for the fallback counters, where counting local
-    /// refusals made the panel report "your VPN isn't forwarding" after three queries that were
-    /// never sent. `reachedTheWire` is that predicate; it belongs at this gate too.
-    ///
-    /// An error reply needs no such test — a reply is proof of the wire.
-    /// pinned: ResolverOrchestratorTests.testALocalRefusalOfTierZeroDoesNotOpenThePhysicalRung
-    private static func upstreamDeclinedToServe(_ result: DNSResolutionResult) -> Bool {
+    /// A tier may be locally unavailable without proving a remote resolver failure. Permission
+    /// to try the next selected tier is separate from the raw wire evidence retained for health.
+    /// Global resource pressure, stale ownership and the whole-query deadline still stop work.
+    /// pinned: ResolverOrchestratorTests.testLocalTierUnavailabilityCanUseAuthorizedFallbackWithoutPeerFailure
+    private static func mayAdvanceAfterUnavailableTier(_ result: DNSResolutionResult) -> Bool {
+        guard !result.attempts.contains(where: {
+            $0.outcome.endsTheResolutionLadder || $0.outcome == .resolverPortUnavailable
+                || $0.outcome == .refusedByEgressPolicy
+        }) else { return false }
+        return result.attempts.isEmpty || result.attempts.contains { attempt in
+            switch attempt.outcome {
+            case .timeout, .httpStatusFailure, .backedOff, .sendFailed, .receiveFailed,
+                .invalidAddress, .unsupported, .socketUnavailable, .tunnelInterfaceUnavailable,
+                .physicalInterfaceUnavailable, .deviceDNSUnavailable, .truncatedAnswer,
+                .tierBudgetExpiredBeforeSend:
+                return true
+            case .success, .mismatchedResponse, .unexpectedSourceResponse,
+                .refusedByEgressPolicy, .refusedAfterLifecycleEnded, .refusedAfterLatchReplaced,
+                .expiredBeforeSend, .resolverPortUnavailable, .resolverCapacityUnavailable, .replyAfterDeadline:
+                return false
+            }
+        }
+    }
+
+    /// The answer decision is identical at both transitions. Explicit policy and DNSSEC verdicts
+    /// take precedence over an outage hint; an ordinary negative remains useful service evidence.
+    private static func mayAdvance(
+        _ result: DNSResolutionResult, query: Data, context: DNSFallbackQueryContext,
+        resolverWideOutage: Bool, hasRemainingDeviceTier: Bool
+    ) -> Bool {
+        guard !result.attempts.contains(where: {
+            $0.outcome.endsTheResolutionLadder || $0.outcome == .resolverPortUnavailable
+        }) else { return false }
         guard let response = result.response else {
+            if context.operationalFallbackEnabled { return mayAdvanceAfterUnavailableTier(result) }
             return result.attempts.contains { $0.outcome.reachedTheWire }
         }
-        return DNSResolverSmokeProbe.indicatesResolverFailure(response)
+        switch DNSFallbackResponse.classify(response, matching: query).kind {
+        case .negative:
+            return hasRemainingDeviceTier
+                && DNSPortalTierFallback.decision(query: query, response: response, context: context).isEligible
+        case .positive, .prohibited, .mismatched:
+            return false
+        case .transientFailure:
+            return context.operationalFallbackEnabled || resolverWideOutage
+        case .ambiguousFailure:
+            return resolverWideOutage
+        case .malformed, .truncated:
+            return context.operationalFallbackEnabled
+        }
+    }
+
+    /// A failed portal attempt retains the exact earlier negative. General operational
+    /// fallback also keeps a valid upstream error when the lower tier supplies nothing usable.
+    private static func shouldSelectFallback(
+        _ fallback: DNSResolutionResult, over original: DNSResolutionResult,
+        query: Data, context: DNSFallbackQueryContext
+    ) -> Bool {
+        if let originalResponse = original.response,
+            DNSPortalTierFallback.decision(query: query, response: originalResponse, context: context).isEligible {
+            guard let response = fallback.response else { return false }
+            // The first enabled tier completing the scoped address lookup serves it. Device
+            // rescue credit remains separate in the provider; a fixed T1 positive is ordinary
+            // selected-tier service and must not force another Device DNS query.
+            return DNSPortalTierFallback.isRescueAnswer(response, matching: query, context: context)
+        }
+        guard let response = fallback.response else { return false }
+        switch DNSFallbackResponse.classify(response, matching: query).kind {
+        case .positive, .negative:
+            return true
+        case .transientFailure, .ambiguousFailure, .prohibited:
+            return original.response == nil
+        case .malformed, .mismatched, .truncated:
+            return false
+        }
     }
 
     /// Stamps a T1 rung's primary result with its own outcome, before its fallback legs run.
@@ -1583,10 +1692,10 @@ public struct ResolverOrchestrator: Sendable {
     /// nil — the field means "what the T1 SELECTION did", and a DNS-only resolution has no
     /// T1 selection to describe.
     private static func stampingTierOneSelectionOutcome(
-        _ selection: DNSResolutionResult, rung: ResolutionRung
+        _ selection: DNSResolutionResult, rung: ResolutionRung, query: Data
     ) -> DNSResolutionResult {
         guard case .tierOneFallback = rung else { return selection }
-        return selection.stampingTierOneSelectionOutcome(Self.selectionOutcome(selection))
+        return selection.stampingTierOneSelectionOutcome(Self.selectionOutcome(selection, query: query))
     }
 
     /// Classifies the T1 SELECTION alone, by the same three bars T0 is judged by.
@@ -1610,13 +1719,16 @@ public struct ResolverOrchestrator: Sendable {
     /// resolver the user chose still failed. Tying them together is what made a dead selection
     /// render as working (PR #606).
     private static func selectionOutcome(
-        _ selection: DNSResolutionResult
+        _ selection: DNSResolutionResult, query: Data
     ) -> TierOneRungOutcome? {
         guard selection.attempts.contains(where: { $0.outcome.reachedTheWire }) else { return nil }
-        if !Self.declinedToServe(selection) { return .served }
+        if let response = selection.response {
+            let kind = DNSFallbackResponse.classify(response, matching: query).kind
+            if kind == .positive || kind == .negative { return .served }
+        }
         let replied = selection.attempts.contains {
             $0.outcome == .success || $0.outcome == .truncatedAnswer
-                || $0.outcome == .mismatchedResponse
+                || $0.outcome == .mismatchedResponse || $0.outcome == .replyAfterDeadline
         }
         return replied ? .answered : .attempted
     }
@@ -1644,30 +1756,20 @@ public struct ResolverOrchestrator: Sendable {
     /// more to the client than a synthesized one, and the rung failing does not erase it.
     /// pinned: ResolverOrchestratorTests.testTheRungKeepsTierZerosAttemptsAndItsAnswerWhenNothingServed
     private static func merging(
-        planned: DNSResolutionResult, rung: DNSResolutionResult, route: TunnelledPlainDNSRoute
+        planned: DNSResolutionResult, rung: DNSResolutionResult, route: TunnelledPlainDNSRoute,
+        selectRung: Bool? = nil
     ) -> DNSResolutionResult {
         let attempts = planned.attempts + rung.attempts
         // `response != nil` IS NOT THE BAR: a T1 SERVFAIL or REFUSED is a packet, so it would
         // count as served and replace T0's real answer, resolver address and transport — with
         // a failure of exactly the class `declinedToServe` names (Codex, PR #590).
         //
-        // THE ENTRY BAR AND THIS ONE ARE DELIBERATELY DIFFERENT, and an earlier version of this
-        // comment claimed they were the same predicate. They were, until the rung's gate narrowed
-        // to `upstreamDeclinedToServe` — which additionally requires a no-reply T0 result to
-        // have REACHED THE WIRE, because a local refusal is no evidence the upstream declined
-        // (Kilo, PR #590).
-        //
-        // THIS SIDE MUST KEEP THE BROADER PREDICATE. The questions differ: the gate asks "did the
-        // UPSTREAM fail to serve", this asks "did the RUNG serve". Swapping this to the narrow one
-        // would invert the answer for a rung that never reached the wire — refused by the
-        // allowance, or handed a plan with nowhere to send — because `upstreamDeclinedToServe`
-        // returns FALSE there, making `served` true and letting the rung's nil response displace
-        // T0's real answer. The contract is still two halves; they are simply two questions
-        // rather than one.
-        let served = !Self.declinedToServe(rung)
+        // Selection is held to the served-answer bar independently of why fallback was admitted.
+        // An unsent local refusal must never replace a real upstream reply with nil.
+        let served = selectRung ?? !Self.declinedToServe(rung)
         // Response selection and rescue credit share the same full-RCODE and structural bar.
         // The selection's own outcome remains separate because its configured T2 can rescue it.
-        let ladderServedTheClient = Self.ladderServedTheClient(rung)
+        let ladderServedTheClient = served && Self.ladderServedTheClient(rung)
         return DNSResolutionResult(
             response: served ? rung.response : planned.response,
             successfulResolverAddress: served
@@ -1774,7 +1876,8 @@ public struct ResolverOrchestrator: Sendable {
             // property that is always nil at the only point anyone can read it is worse than
             // absent: it reads as "no selection ran" (Codex P2, PR #606).
             tierOneSelectionOutcome: rung.tierOneSelectionOutcome,
-            tierEvidence: planned.tierEvidence + rung.tierEvidence)
+            tierEvidence: planned.tierEvidence + rung.tierEvidence,
+            selectedResponseTier: served ? rung.selectedResponseTier : planned.selectedResponseTier)
     }
 
     /// Which INTERFACE a plain resolution must leave on — the decision the SOCKET needs, and the
@@ -1951,6 +2054,7 @@ public struct ResolverOrchestrator: Sendable {
         admittedAtEpoch: UInt64,
         rung: ResolutionRung = .planned,
         tier: DNSResolverTier,
+        context: DNSFallbackQueryContext = .disabled,
         completion: @escaping @Sendable (DNSResolutionResult) -> Void
     ) {
         // Ahead of the egress allowance, because "who is asking" precedes "may they egress":
@@ -1974,23 +2078,17 @@ public struct ResolverOrchestrator: Sendable {
         // refused by the guard below and never reached the tunnel at all — every query answered
         // SERVFAIL with the upstream's own resolver sitting there, willing and unasked.
         //
-        // THE RUNG FIRES ON A NON-ANSWER, NOT ON A NEGATIVE. `indicatesResolverFailure`
-        // or no response at all: those are T0 declining to serve.
-        // NXDOMAIN and NODATA are deliberately NOT here — they are authoritative answers, and
-        // re-asking a public resolver about a name the upstream's own resolver just answered
-        // negatively is how a split-DNS name gets a stranger's NXDOMAIN instead of its real
-        // negative (the failure PR #589 reverted). A resolver that is authoritative for its own
-        // zone and answers every public name NXDOMAIN is a real shape, but it is indistinguishable
-        // at the wire from a genuine negative, so it is left to field evidence rather than
-        // guessed at here.
-        // pinned: ResolverOrchestratorTests.testASplitTunnelTierOneRungRunsOnThePhysicalInterface
+        // The provider owns egress permission. Operational unavailability can advance without
+        // claiming that T0 was sent; only the exact portal exception permits another DNS view
+        // of an otherwise valid negative. Full tunnel still has no physical ladder.
         // pinned: ResolverOrchestratorTests.testAnAuthoritativeNegativeFromTierZeroIsNotSecondGuessed
         if rung.consultsTunnelledRoute, let route = tunnelledPlainDNSRoute() {
             let observationPathEpoch = currentPathEpoch()
+            executors.beginTier(.tierZero)
             let rawPlanned = executors.resolveTunnelledPlain(query, route)
             let planned = rawPlanned.appendingTierEvidence(ResolverTierEvidence(
                 tier: .tierZero, resolverKind: .upstream, egress: .tunnel,
-                result: rawPlanned, originatingLifecycle: route.originatingLifecycle,
+                result: rawPlanned, matchingQuery: query, originatingLifecycle: route.originatingLifecycle,
                 originatingLatchEpoch: route.originatingLatchEpoch,
                 observationPathEpoch: observationPathEpoch))
             // THREE INDEPENDENT CONDITIONS, and each one alone is a reason to stop at T0:
@@ -2004,9 +2102,11 @@ public struct ResolverOrchestrator: Sendable {
             // closed onto T0's own answer.
             // pinned: ResolverOrchestratorTests.testNoRungRunsWhenTheUserHasNotOptedIntoATierOneFallback
             // pinned: ResolverOrchestratorTests.testTheRungResolvesTheAlternativePlanRatherThanThePrimary
-            guard Self.upstreamDeclinedToServe(planned),
-                let rungAllowance = allowance.tierOneFallbackAllowance,
-                let rungPlan = tierOneFallbackPlan()
+            guard let rungAllowance = allowance.tierOneFallbackAllowance,
+                let rungPlan = tierOneFallbackPlan(),
+                Self.mayAdvance(planned, query: query, context: context,
+                    resolverWideOutage: false,
+                    hasRemainingDeviceTier: rungPlan.hasEnabledUsableDeviceDNSTier)
             else {
                 completion(planned)
                 return
@@ -2044,9 +2144,12 @@ public struct ResolverOrchestrator: Sendable {
                 // addresses", not "it names the exact install the plan came from".
                 rung: .tierOneFallback(
                     rungAllowance, originatingLifecycle: route.originatingLifecycle,
-                    admittedAtLatchEpoch: route.originatingLatchEpoch)
+                    admittedAtLatchEpoch: route.originatingLatchEpoch),
+                context: context
             ) { rungResult in
-                completion(Self.merging(planned: planned, rung: rungResult, route: route))
+                completion(Self.merging(planned: planned, rung: rungResult, route: route,
+                    selectRung: Self.shouldSelectFallback(
+                        rungResult, over: planned, query: query, context: context)))
             }
             return
         }
@@ -2089,12 +2192,11 @@ public struct ResolverOrchestrator: Sendable {
             }
         }
 
+        executors.beginTier(tier)
         switch plan.transport {
         case .dnsOverHTTPS:
             guard !plan.dohEndpoints.isEmpty else {
-                resolvePlainWithinAllowance(
-                    query, plan: plan, admittedAtEpoch: admittedAtEpoch, rung: rung,
-                    completion: completion)
+                completion(Self.unavailableSelectedTransportResult(for: plan))
                 return
             }
 
@@ -2115,9 +2217,7 @@ public struct ResolverOrchestrator: Sendable {
 
         case .dnsOverTLS:
             guard !plan.dotEndpoints.isEmpty else {
-                resolvePlainWithinAllowance(
-                    query, plan: plan, admittedAtEpoch: admittedAtEpoch, rung: rung,
-                    completion: completion)
+                completion(Self.unavailableSelectedTransportResult(for: plan))
                 return
             }
 
@@ -2140,9 +2240,7 @@ public struct ResolverOrchestrator: Sendable {
 
         case .dnsOverQUIC:
             guard !plan.doqEndpoints.isEmpty else {
-                resolvePlainWithinAllowance(
-                    query, plan: plan, admittedAtEpoch: admittedAtEpoch, rung: rung,
-                    completion: completion)
+                completion(Self.unavailableSelectedTransportResult(for: plan))
                 return
             }
 
@@ -2341,7 +2439,11 @@ public struct ResolverOrchestrator: Sendable {
         let resolverAddress = cacheIdentifier(endpoint)
 
         let continueOrFinish: @Sendable (DNSResolutionResult) -> Void = { result in
-            guard result.response == nil, index < endpoints.index(before: endpoints.endIndex) else {
+            guard result.response == nil,
+                !result.attempts.contains(where: {
+                    $0.outcome.endsTheResolutionLadder || $0.outcome == .tierBudgetExpiredBeforeSend
+                        || $0.outcome == .resolverPortUnavailable
+                }), index < endpoints.index(before: endpoints.endIndex) else {
                 // Checked on the TERMINAL path too, not only when advancing. The re-entry
                 // guard at the top of this function never runs for the last rung, so a
                 // resolution whose session ended during its final endpoint handed a live

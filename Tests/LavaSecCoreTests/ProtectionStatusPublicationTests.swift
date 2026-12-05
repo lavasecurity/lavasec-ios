@@ -17,6 +17,56 @@ final class ProtectionStatusPublicationTests: XCTestCase {
               transportGeneration: transport, setupReady: ready, providerLifecycleID: id,
               verificationEpoch: epoch, forwardingBaseline: baseline, runtimeCondition: condition)
     }
+    func testPendingStartupCannotClaimFilteringOrInternetFailureInEitherMode() throws {
+        for chained in [false, true] {
+            var publisher = ProtectionStatusPublisher()
+            var health = TunnelHealthSnapshot(startedAt: date)
+            health.internetPath = .init(state: .checking, pathEpoch: 1, checkedAt: nil)
+            for phase: ProtectionStartupPhase in [.starting, .discoveringDNSRoutes, .waitingForDNSRoutes, .installingRoutes] {
+                let input = ProtectionStatusEvidence(sampledAt: date.addingTimeInterval(1), lifecycleIsActive: true,
+                    health: health, pauseUntil: date.addingTimeInterval(100), isChained: chained,
+                    sessionGeneration: 1, forwardedBytes: 100, setupReady: true, providerLifecycleID: "provider-A",
+                    chainedFailure: true, startupPhase: phase)
+                XCTAssertEqual(input.status(now: date.addingTimeInterval(1)), phase.status)
+                let value = try XCTUnwrap(publisher.observe(input, clock: clock(1)))
+                XCTAssertEqual(value.status, phase.status)
+                XCTAssertFalse(GuardStatusPresentation(status: value.status).allowsPause)
+            }
+        }
+    }
+
+    func testWorkingInternetCannotApproveBlockedRoutePreparation() throws {
+        var health = TunnelHealthSnapshot(startedAt: date, networkPathIsSatisfied: true)
+        health.internetPath = .init(state: .verified, pathEpoch: 1, checkedAt: date)
+        var publisher = ProtectionStatusPublisher()
+        let input = ProtectionStatusEvidence(sampledAt: date.addingTimeInterval(1), lifecycleIsActive: true,
+            health: health, pauseUntil: nil, isChained: false, sessionGeneration: nil, forwardedBytes: nil,
+            providerLifecycleID: "provider-A", startupPhase: .blockedDNSRoutes)
+        let publication = try XCTUnwrap(publisher.observe(input, clock: clock(1)))
+        XCTAssertEqual(publication.status, .networkSetupBlocked)
+        XCTAssertEqual(publication.pendingStartupStatus(clock: clock(2), notBefore: date), .networkSetupBlocked)
+        XCTAssertNil(publication.pendingStartupStatus(clock: clock(11), notBefore: date))
+        XCTAssertNil(publication.pendingStartupStatus(clock: clock(2, boot: "replacement"), notBefore: date))
+        XCTAssertFalse(publication.status.recommendsReconnect)
+        XCTAssertFalse(GuardStatusPresentation(status: publication.status).allowsPause)
+    }
+
+    func testOnlyFreshNegativeStartupCanDisplayBeforeConnectedIdentityProof() throws {
+        var publisher = ProtectionStatusPublisher()
+        let input = ProtectionStatusEvidence(sampledAt: date.addingTimeInterval(1), lifecycleIsActive: true,
+            health: .init(startedAt: date), pauseUntil: nil, isChained: false,
+            sessionGeneration: nil, forwardedBytes: nil, providerLifecycleID: "provider-A",
+            startupPhase: .waitingForDNSRoutes)
+        let publication = try XCTUnwrap(publisher.observe(input, clock: clock(1)))
+        XCTAssertEqual(publication.pendingStartupStatus(clock: clock(2), notBefore: date), .networkSetupPending)
+        XCTAssertNil(publication.pendingStartupStatus(clock: clock(11), notBefore: date))
+        XCTAssertNil(publication.pendingStartupStatus(clock: clock(2, boot: "new-boot"), notBefore: date))
+        XCTAssertNil(publication.pendingStartupStatus(clock: clock(2), notBefore: date.addingTimeInterval(2)))
+        XCTAssertNil(publication.pendingStartupStatus(clock: clock(0), notBefore: date))
+        let positive = try XCTUnwrap(publisher.observe(evidence(2), clock: clock(2)))
+        XCTAssertNil(positive.pendingStartupStatus(clock: clock(3), notBefore: date))
+    }
+
     func testProviderKeepsIdleProofWhileAppIsAwayAndPendingTrafficDoesNotEraseSetup() throws {
         var publisher = ProtectionStatusPublisher()
         var publication = try XCTUnwrap(publisher.observe(evidence(1), clock: clock(1)))
@@ -32,7 +82,7 @@ final class ProtectionStatusPublicationTests: XCTestCase {
     func testKnownNegativeEvidenceImmediatelyReplacesHealthyPublication() throws {
         for (condition, expected): (ChainedRuntimeCondition, ProtectionStatus) in [
             (.recovering, .vpnRecovering), (.offline, .connected(.networkUnavailable)),
-            (.suspended, .unavailable), (.retired, .unavailable)
+            (.suspended, .rechecking), (.revalidating, .rechecking), (.retired, .unavailable)
         ] {
             var publisher = ProtectionStatusPublisher()
             _ = publisher.observe(evidence(1), clock: clock(1))
@@ -43,6 +93,39 @@ final class ProtectionStatusPublicationTests: XCTestCase {
         XCTAssertEqual(publisher.observe(evidence(1.1, online: false), clock: clock(1.1))?.status,
                        .connected(.networkUnavailable))
         XCTAssertEqual(publisher.observe(evidence(1.2, active: false), clock: clock(1.2))?.status, .unavailable)
+    }
+
+    func testDNSOnlyPublicationCarriesInternetFailureAndUsesTheSameLeaseAndIncarnationFence() throws {
+        var publisher = ProtectionStatusPublisher()
+        func evidence(_ second: Double, verified: Bool) -> ProtectionStatusEvidence {
+            var health = TunnelHealthSnapshot(startedAt: date, networkPathIsSatisfied: true)
+            health.internetPath = .init(state: verified ? .verified : .unverified, pathEpoch: 1,
+                checkedAt: date.addingTimeInterval(second))
+            return .init(sampledAt: date.addingTimeInterval(second), lifecycleIsActive: true, health: health,
+                pauseUntil: nil, isChained: false, sessionGeneration: nil, forwardedBytes: nil,
+                providerLifecycleID: "dns-provider")
+        }
+        let publication = try XCTUnwrap(publisher.observe(evidence(1, verified: false), clock: clock(1)))
+        XCTAssertEqual(publication.status, .internetUnverified)
+        let reply = ChainedHandshakeStatus(isChained: false, hasHandshake: false, everHandshaked: false,
+            statusPublication: publication)
+        XCTAssertNil(reply.providerLifecycleID, "DNS-only must not invent chained runtime evidence")
+        XCTAssertEqual(ChainedHandshakeStatus.decode(reply.encoded())?.statusPublication, publication)
+        var reader = ProtectionStatusPublicationReader()
+        XCTAssertTrue(reader.admit(publication, clock: clock(2), providerLifecycleID: "dns-provider", connectedAt: date))
+        XCTAssertEqual(reader.status(clock: clock(2), providerLifecycleID: "dns-provider", connectedAt: date), .internetUnverified)
+        XCTAssertEqual(reader.status(clock: clock(11), providerLifecycleID: "dns-provider", connectedAt: date), .unavailable)
+        XCTAssertEqual(reader.status(clock: clock(2), providerLifecycleID: "new-provider", connectedAt: date), .unavailable)
+        let recovered = try XCTUnwrap(publisher.observe(evidence(12, verified: true), clock: clock(12)))
+        XCTAssertEqual(recovered.status, .connected(.healthy))
+        XCTAssertTrue(reader.admit(recovered, clock: clock(12), providerLifecycleID: "dns-provider", connectedAt: date))
+        XCTAssertFalse(reader.admit(publication, clock: clock(12), providerLifecycleID: "dns-provider", connectedAt: date))
+        // No semantic-change nudge is needed: the app consumes the file's renewal at its old deadline.
+        let renewal = try XCTUnwrap(publisher.observe(evidence(17, verified: true), clock: clock(17)))
+        XCTAssertTrue(reader.admit(renewal, clock: clock(22), providerLifecycleID: "dns-provider", connectedAt: date))
+        XCTAssertEqual(reader.status(clock: clock(22), providerLifecycleID: "dns-provider", connectedAt: date), .connected(.healthy))
+        XCTAssertFalse(reader.admit(nil, clock: clock(27), providerLifecycleID: "dns-provider", connectedAt: date))
+        XCTAssertEqual(reader.status(clock: clock(27), providerLifecycleID: "dns-provider", connectedAt: date), .unavailable)
     }
     func testWakeAndTransportEpochCannotBorrowOldForwardingProof() throws {
         var publisher = ProtectionStatusPublisher()

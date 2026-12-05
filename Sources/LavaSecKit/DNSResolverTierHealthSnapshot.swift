@@ -48,6 +48,27 @@ public struct DNSResolverTierHealthSnapshot: Codable, Equatable, Sendable {
         case notAttempted
     }
 
+    /// A local admission result, independent of what the remote resolver last established.
+    public enum AdmissionReason: String, Codable, Sendable {
+        /// A temporary local socket, send or interface problem prevented the lookup.
+        case temporarilyUnavailable
+        /// No usable Device DNS capture was available for this local attempt.
+        /// Stale provenance alone does not disable ordinary preserved-capture execution.
+        case deviceDNSCaptureUnavailable
+        /// The selected tier had no usable admitted endpoint.
+        case noUsableEndpoint
+        /// Existing endpoint backoff deferred the attempt.
+        case backedOff
+        /// Current egress policy prohibited the attempt.
+        case notPermitted
+        /// Global bounded resolver capacity was unavailable.
+        case capacityUnavailable
+        /// The tier or whole-query time budget expired.
+        case deadlineExpired
+        /// The accepted lifecycle or latch changed before the attempt.
+        case contextChanged
+    }
+
     /// The repair this tier's resolver source can support.
     public enum RecoveryKind: String, Codable, Sendable {
         /// The upstream session's recovery owner handles this tier.
@@ -110,6 +131,10 @@ public struct DNSResolverTierHealthSnapshot: Codable, Equatable, Sendable {
     public var lastObservedAt: Date?
     /// A bounded outcome label describing the latest tier failure, without endpoint data.
     public var lastFailureReason: String?
+    /// Latest local admission reason; it never overwrites remote peer-health evidence.
+    public var lastAdmissionReason: AdmissionReason?
+    /// Time of that local admission decision, independent of the last remote observation.
+    public var lastAdmissionObservedAt: Date?
     /// The repair appropriate to this tier's source and admitted egress.
     public var recoveryKind: RecoveryKind
     /// The admission or progress of the tier's current repair.
@@ -132,6 +157,8 @@ public struct DNSResolverTierHealthSnapshot: Codable, Equatable, Sendable {
         consecutiveRejectedResponseCount: Int = 0,
         lastObservedAt: Date? = nil,
         lastFailureReason: String? = nil,
+        lastAdmissionReason: AdmissionReason? = nil,
+        lastAdmissionObservedAt: Date? = nil,
         recoveryKind: RecoveryKind = .none,
         recoveryStatus: RecoveryStatus = .notNeeded
     ) {
@@ -150,6 +177,8 @@ public struct DNSResolverTierHealthSnapshot: Codable, Equatable, Sendable {
         self.consecutiveRejectedResponseCount = consecutiveRejectedResponseCount
         self.lastObservedAt = lastObservedAt
         self.lastFailureReason = lastFailureReason
+        self.lastAdmissionReason = lastAdmissionReason
+        self.lastAdmissionObservedAt = lastAdmissionObservedAt
         self.recoveryKind = recoveryKind
         self.recoveryStatus = recoveryStatus
     }

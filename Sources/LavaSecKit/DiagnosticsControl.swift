@@ -6,14 +6,18 @@ public struct DiagnosticsControl: Equatable, Codable, Sendable {
     public let clearDomainHistoryRequestedAt: Date?
     /// The most recent request to clear filtering counts, if any.
     public let clearFilteringCountsRequestedAt: Date?
+    /// The most recent explicit all-logs clear of numeric DNS fallback evidence.
+    public let clearDNSFallbackHistoryRequestedAt: Date?
 
     /// Creates diagnostics control state from optional clear-request timestamps.
     public init(
         clearDomainHistoryRequestedAt: Date? = nil,
-        clearFilteringCountsRequestedAt: Date? = nil
+        clearFilteringCountsRequestedAt: Date? = nil,
+        clearDNSFallbackHistoryRequestedAt: Date? = nil
     ) {
         self.clearDomainHistoryRequestedAt = clearDomainHistoryRequestedAt
         self.clearFilteringCountsRequestedAt = clearFilteringCountsRequestedAt
+        self.clearDNSFallbackHistoryRequestedAt = clearDNSFallbackHistoryRequestedAt
     }
 }
 

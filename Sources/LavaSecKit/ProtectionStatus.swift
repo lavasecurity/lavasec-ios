@@ -10,6 +10,12 @@ public enum ProtectionStatus: Codable, Equatable, Sendable {
     case paused(Date)
     /// iOS is starting the tunnel.
     case turningOn
+    /// DNS-profile route preparation is pending; filtering has not started yet.
+    case networkSetupPending
+    /// Route discovery remains blocked; automatic checks continue without claiming protection.
+    case networkSetupBlocked
+    /// A suspended or resumed session is awaiting fresh evidence, not a confirmed failure.
+    case rechecking
     /// A chained tunnel is still establishing its upstream.
     case establishing
     /// iOS is stopping the tunnel.
@@ -20,6 +26,8 @@ public enum ProtectionStatus: Codable, Equatable, Sendable {
     case vpnRecovering
     /// The chained tunnel has not demonstrated general traffic forwarding.
     case vpnUnconfirmed
+    /// Local filtering is active but physical internet access has not been verified.
+    case internetUnverified
     /// Chaining stopped forwarding; local DNS filtering remains active until an explicit retry.
     case chainingFailed
     /// Setup and handshake are verified; no general forwarded traffic has been observed.
@@ -28,6 +36,32 @@ public enum ProtectionStatus: Codable, Equatable, Sendable {
     case connected(ProtectionConnectivitySeverity)
     /// There is no authoritative current observation.
     case unavailable
+
+    /// Stable, locale-independent activity evidence from the canonical status owner.
+    public var diagnosticLabel: String {
+        switch self {
+        case .off: "off"
+        case .notInstalled: "not-installed"
+        case .paused: "paused"
+        case .turningOn: "turning-on"
+        case .networkSetupPending: "network-setup-pending"
+        case .networkSetupBlocked: "network-setup-blocked"
+        case .rechecking: "rechecking"
+        case .establishing: "establishing"
+        case .turningOff: "turning-off"
+        case .reconnecting: "reconnecting"
+        case .vpnRecovering: "vpn-recovering"
+        case .vpnUnconfirmed: "vpn-unconfirmed"
+        case .internetUnverified: "internet-unverified"
+        case .chainingFailed: "chaining-failed"
+        case .tunnelReady: "tunnel-ready"
+        case .connected(let severity): severity.diagnosticLabel
+        case .unavailable: "unavailable"
+        }
+    }
+
+    /// Negative startup states may be published before connected identity is available.
+    public var isPendingNetworkSetup: Bool { self == .networkSetupPending || self == .networkSetupBlocked }
 
     public var recommendsReconnect: Bool {
         GuardStatusPresentation(status: self).primaryAction == .reconnect
@@ -46,6 +80,7 @@ public enum ProtectionStatus: Codable, Equatable, Sendable {
         observationUnavailable: Bool = false,
         forwardingUnconfirmed: Bool = false,
         chainedFailure: Bool = false,
+        internetUnverified: Bool = false,
         setupReady: Bool = false,
         runtimeCondition: ChainedRuntimeCondition = .normal,
         awaitingOnDemandReconnect: Bool = false,
@@ -63,10 +98,19 @@ public enum ProtectionStatus: Codable, Equatable, Sendable {
                 }
                 return .vpnRecovering
             case .offline: return .connected(.networkUnavailable)
-            case .suspended, .retired: return .unavailable
+            case .suspended, .revalidating:
+                if connectivity == .networkUnavailable { return .connected(.networkUnavailable) }
+                if chainedFailure { return .chainingFailed }
+                if let connectivity, connectivity == .dnsSlow || connectivity == .needsReconnect {
+                    return .connected(connectivity)
+                }
+                return .rechecking
+            case .retired: return .unavailable
             case .normal: break
             }
             if connectivity == .networkUnavailable { return .connected(.networkUnavailable) }
+            if internetUnverified, connectivity == .healthy || connectivity == .usingDeviceDNSFallback
+                || connectivity == .usingEncryptedFallback { return .internetUnverified }
             if chainedFailure { return .chainingFailed }
             // A current adverse health report outranks uncertainty and startup presentation.
             if let connectivity, !connectivity.yieldsToUnconfirmedChainedForwarding {
@@ -97,10 +141,27 @@ public enum ProtectionStatus: Codable, Equatable, Sendable {
     }
 }
 
+/// Startup belongs to the same operational publication as connected health. Missing on
+/// legacy replies; never infer completed setup from an active provider lifecycle alone.
+public enum ProtectionStartupPhase: String, Codable, Sendable {
+    case starting, discoveringDNSRoutes, waitingForDNSRoutes, blockedDNSRoutes, installingRoutes
+
+    /// A pending phase cannot claim active filtering or verified internet access.
+    public var status: ProtectionStatus {
+        switch self {
+        case .starting, .installingRoutes: .turningOn
+        case .discoveringDNSRoutes, .waitingForDNSRoutes: .networkSetupPending
+        case .blockedDNSRoutes: .networkSetupBlocked
+        }
+    }
+}
+
 /// A fresh, minimal provider reply. Reading it never flushes or repairs persisted state.
 public struct ProtectionStatusEvidence: Codable, Sendable {
     /// Time the running provider sampled its state.
     public let sampledAt: Date
+    /// Explicit pending setup; nil retains legacy completed-start semantics.
+    public let startupPhase: ProtectionStartupPhase?
     /// Whether the provider still owns a live tunnel lifecycle.
     public let lifecycleIsActive: Bool
     /// The same DNS health input used by the Guard screen.
@@ -109,6 +170,8 @@ public struct ProtectionStatusEvidence: Codable, Sendable {
     public let pauseUntil: Date?
     /// Whether the provider's live path is chained, independent of saved settings.
     public let isChained: Bool
+    /// The provider surrendered a requested chain to DNS-only; absent on older providers.
+    public let chainedFailure: Bool?
     /// The live runner identity; nil means no runner is available.
     public let sessionGeneration: UInt64?
     /// General traffic delivered through the current transport, excluding DNS replies.
@@ -130,12 +193,15 @@ public struct ProtectionStatusEvidence: Codable, Sendable {
                 transportGeneration: UInt64? = nil, setupReady: Bool? = nil,
                 providerLifecycleID: String? = nil, verificationEpoch: UInt64? = nil,
                 forwardingBaseline: UInt64 = 0, runtimeCondition: ChainedRuntimeCondition = .normal,
-                statusPublication: ProtectionStatusPublication? = nil) {
+                statusPublication: ProtectionStatusPublication? = nil, chainedFailure: Bool? = nil,
+                startupPhase: ProtectionStartupPhase? = nil) {
+        self.startupPhase = startupPhase
         self.sampledAt = sampledAt
         self.lifecycleIsActive = lifecycleIsActive
         self.health = health
         self.pauseUntil = pauseUntil
         self.isChained = isChained
+        self.chainedFailure = chainedFailure
         self.sessionGeneration = sessionGeneration
         self.forwardedBytes = forwardedBytes
         self.transportGeneration = transportGeneration
@@ -152,6 +218,7 @@ public struct ProtectionStatusEvidence: Codable, Sendable {
     /// `isChained == false` even when the user's chained forwarding request has failed.
     public func status(now: Date, chainedFailure: Bool = false) -> ProtectionStatus {
         guard lifecycleIsActive, (0...5).contains(now.timeIntervalSince(sampledAt)) else { return .unavailable }
+        if let startupPhase { return startupPhase.status }
         let pause = pauseUntil.flatMap { $0 > now ? $0 : nil }
         var chainedState = ChainedConnectLifecyclePolicy.State()
         // This is a local projection only: no returned effect is executed. The provider's
@@ -177,7 +244,9 @@ public struct ProtectionStatusEvidence: Codable, Sendable {
             chainedEstablishing: chainedState.claim == .establishing,
             observationUnavailable: chainedState.claim == .checking,
             forwardingUnconfirmed: chainedState.claim == .unconfirmed,
-            chainedFailure: chainedFailure,
+            chainedFailure: chainedFailure || self.chainedFailure == true,
+            internetUnverified: ConnectivityHealthSupervisor().assess(for: .init(isConnected: true, health: health),
+                authority: .init(chainedIsLatched: isChained), now: now).verdict(for: .internetPath).level != .healthy,
             setupReady: chainedState.setupReady,
             runtimeCondition: runtimeCondition ?? .normal,
             connectivity: ProtectionConnectivityPolicy.assessment(isConnected: true, health: health, now: now).severity)

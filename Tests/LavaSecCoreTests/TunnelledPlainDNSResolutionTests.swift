@@ -991,7 +991,7 @@ final class TunnelledPlainDNSResolutionTests: XCTestCase {
         // fails here instead of being silently absent.
         let sentOutcomes: Set<ResolverAttemptOutcome> = [
             .success, .truncatedAnswer, .timeout, .receiveFailed,
-            .mismatchedResponse, .unexpectedSourceResponse, .httpStatusFailure,
+            .mismatchedResponse, .unexpectedSourceResponse, .httpStatusFailure, .replyAfterDeadline,
         ]
         for outcome in ResolverAttemptOutcome.allCases {
             XCTAssertEqual(

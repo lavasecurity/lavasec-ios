@@ -467,6 +467,21 @@ extension AppViewModel {
             let diagnosticFailure = error as? FocusSwitchDiagnosticFailure
             let failureError = diagnosticFailure?.underlying ?? error
             let failureEvent = diagnosticFailure?.event ?? diagnosticEvent
+            if failureError is SharedFilterStatePersistence.StaleBaseGenerationError {
+                // The pair was refused before either file changed. Match the superseded-flip
+                // path: restore only this attempt's local plan, never roll back the newer
+                // on-disk selection or report its successful automation as a failed user switch.
+                // pinned: FocusFilterSwitchWiringSourceTests.testForegroundSwitchTreatsAbortedSupersededFlipAsDeferredNotSuccess
+                if publicationStarted {
+                    configuration = applyingFilterPlan(from: previousConfiguration, onto: configuration)
+                    library.setActiveFilter(id: previousActiveID)
+                }
+                filterEditTargetID = nil
+                pendingSwitchFilterID = nil
+                filterPreparationState = .idle
+                isFilterPreparationScreenPresented = false
+                return
+            }
             let keepsLocalRecords = configuration.keepNetworkActivity
             if publicationStarted {
                 // Capture the generation before restoring the plan. This is our successful pair
@@ -686,6 +701,31 @@ extension AppViewModel {
         )
     }
 
+    /// A replacement can supersede a warm read and then roll back. Only install cache
+    /// entries for the filter whose configuration, library and artifact are all published.
+    func retryPendingWarmSwitchCacheRehydration() {
+        guard hasPendingWarmSwitchCacheRehydration else { return }
+        let token = configurationReplacementGate.epoch
+        let filterID = library.activeFilterID
+        Task { [weak self] in
+            await self?.rehydrateRuleSetCachesAfterWarmSwitch(
+                switchToken: token, filterID: filterID, committedCacheOnly: true)
+        }
+    }
+
+    private func warmCacheInputsArePublished() -> Bool {
+        guard hasPendingWarmSwitchCacheRehydration,
+              let configurationURL, let filterLibraryURL, let directory = LavaSecAppGroup.containerURL,
+              case .loaded(let persisted) = SharedStateFileReader.read(AppConfiguration.self, from: configurationURL),
+              case .loaded(let storedLibrary) = SharedStateFileReader.read(FilterLibrary.self, from: filterLibraryURL),
+              let publishedToken = FilterArtifactStore(directoryURL: directory).loadArtifactPointer()?.token else {
+            return false
+        }
+        return SharedFilterStatePersistence.matchesPublishedCacheInputs(
+            configuration: configuration, library: library, persistedConfiguration: persisted,
+            persistedLibrary: storedLibrary, artifactToken: publishedToken)
+    }
+
     /// Background rehydration of the per-source rule-set caches after an instant (warm) switch, so
     /// they describe the now-active filter instead of the previous one. A warm switch reuses the
     /// published artifact and never loads the per-source sets, leaving `cachedBlockRuleSets` stale;
@@ -693,10 +733,13 @@ extension AppViewModel {
     /// those caches would use the wrong filter's sources. Cache-only (no network, no artifact
     /// re-publish) and superseded-checked, so it never clobbers a newer switch/restore/edit or moves
     /// the published pointer. (Codex #133 r4.)
-    func rehydrateRuleSetCachesAfterWarmSwitch(switchToken: Int, filterID: String) async {
+    func rehydrateRuleSetCachesAfterWarmSwitch(
+        switchToken: Int, filterID: String, committedCacheOnly: Bool = false
+    ) async {
         guard let cacheURL = catalogCacheURL,
               configurationReplacementGate.isCurrent(switchToken),
-              library.activeFilterID == filterID else {
+              library.activeFilterID == filterID,
+              !committedCacheOnly || warmCacheInputsArePublished() else {
             return
         }
         let enabledIDs = configuration.enabledBlocklistIDs
@@ -716,7 +759,7 @@ extension AppViewModel {
             // authoritative catalog sync — which reloads the caches, republishes, and clears the flag
             // via applyCatalogSyncResult — so the gate self-heals instead of blocking edits until the
             // next incidental sync. Only if this warm switch is still the live owner.
-            if configurationReplacementGate.isCurrent(switchToken), library.activeFilterID == filterID {
+            if !committedCacheOnly, configurationReplacementGate.isCurrent(switchToken), library.activeFilterID == filterID {
                 await syncCatalog()
             }
             return
@@ -737,7 +780,8 @@ extension AppViewModel {
               library.activeFilterID == filterID,
               configuration.enabledBlocklistIDs == enabledIDs,
               enabledCustomBlocklists(in: configuration) == customSources,
-              results.0.catalog == currentCatalog else {
+              results.0.catalog == currentCatalog,
+              !committedCacheOnly || warmCacheInputsArePublished() else {
             return
         }
         applySyncResults(catalogResult: results.0, customResult: results.1)

@@ -119,16 +119,16 @@ final class ChainedTelemetrySurfaceSourceTests: XCTestCase {
     func testTheMirrorRunsAtStartAndRefreshAndIsClearedOnStop() throws {
         let provider = try readPacketTunnelProviderSource()
 
-        // Start: kicked right after the chained runtime is built, before the path monitor.
+        // Start: after discovery and runtime construction, before settings installation.
         let build = try XCTUnwrap(
             provider.range(
                 of: "buildChainedRuntimeIfLatched(lifecycleGeneration: lifecycleGeneration)\n"))
-        let startMonitor = try XCTUnwrap(
+        let initialSettings = try XCTUnwrap(
             provider.range(
-                of: "startPathMonitor(lifecycleGeneration: lifecycleGeneration)",
+                of: "let makeInitialSettings:",
                 range: build.upperBound..<provider.endIndex))
         XCTAssertTrue(
-            String(provider[build.upperBound..<startMonitor.lowerBound])
+            String(provider[build.upperBound..<initialSettings.lowerBound])
                 .contains("mirrorChainedHealthCountersIfChanged()"),
             "the mirror must run at start, not only on the 60 s tick")
 

@@ -10,6 +10,7 @@ import LavaSecChainedUpstream
 import LavaSecDNS
 import LavaSecFilterPipeline
 import LavaSecKit
+import LavaSecNetworking
 
 // One concern of `PacketTunnelProvider`, split out of the former single-file provider.
 // Stored state lives in LavaSecTunnel/PacketTunnelProvider.swift (extensions cannot declare
@@ -27,6 +28,10 @@ extension PacketTunnelProvider {
             }
 
             self.health = TunnelHealthSnapshot(networkKind: self.currentNetworkKind())
+            if self.dnsHealthAuthority().physicalInterfaceHealthProbesMayRun {
+                self.internetPathHealthMonitor.reset(pathEpoch: UInt64(self.dnsFallbackPathEpoch))
+                self.health.internetPath = self.internetPathHealthMonitor.snapshot
+            }
             // The manual-rule diagnostic is per-session evidence; a reused provider instance must
             // not carry the previous session's dedup into the next.
             self.manualRuleDiagnosticState.withLock { $0.loggedKeys.removeAll() }
@@ -41,10 +46,8 @@ extension PacketTunnelProvider {
             // pending masked-handoff capture retry from the previous session is moot.
             self.cancelDeviceDNSCaptureRetry()
             self.applyResolverHealthEvent(.lifecycleReset(occurredAt: Date()))
-            if self.latchedChainedLifecycleEvidenceID != nil {
-                self.publishProtectionStatus()
-                self.startProtectionStatusHeartbeat()
-            }
+            self.publishProtectionStatus()
+            self.startProtectionStatusHeartbeat()
         }
     }
 
@@ -77,6 +80,8 @@ extension PacketTunnelProvider {
             self.chainedBootRecoveryPathGate = ChainedBootRecoveryPathGate(generation: lifecycleGeneration)
             self.chainedBootRecoveryPathObservation = 0
             self.latestMonitoredPathIsSatisfied = true
+            self.lastPhysicalDNSHandoffEpoch = nil
+            self.exhaustedMaskedDNSHandoffEpoch = nil
             self.resolverTierObservedPathKind = nil
             self.lastObservedPathKind = nil
             self.lastObservedPathIsSatisfied = nil
@@ -103,16 +108,31 @@ extension PacketTunnelProvider {
             // `health.networkPathIsSatisfied` (which lands a hop later) so it can't cancel
             // into a path update that's been delivered but not yet applied.
             let nextPhysicalIndex = Self.routedInterface(on: path).map { UInt32($0.index) }
+            let isInitialDNSCaptureObservation = self.resolverTierObservedPathKind == nil
+            // NWPath's interface/kind cannot establish that two Wi-Fi observations belong
+            // to the same network. Never transfer a preserved capture across that ambiguity.
+            // pinned: DNSFallbackProviderScopeSourceTests.testEveryDeliveredPathInvalidatesFallbackScopeIndependentlyOfHealth
+            // Fence query ownership immediately. Reclassify after the deferred path update
+            // has applied its settings, so the old resolution cannot acquire a successor waiter.
+            let displacedClients = self.inFlightQueryCoalescer.drainAll()
+            let previousRouteEpoch = self.resolverBackoffPathEpoch
+            self.dnsFallbackPathEpoch += 1
             if self.resolverTierObservedPathKind != update.kind
                 || self.latestMonitoredPathIsSatisfied != update.isSatisfied
                 || self.latestPhysicalInterfaceIndex != nextPhysicalIndex {
                 // Fence old-path evidence HERE, not in the deferred health transition. A
                 // queued old timeout must not authorize recapture on a newly delivered link.
                 // Same-kind interface changes matter even when the aggregate path stays healthy.
+                self.lastPhysicalDNSHandoffEpoch = isInitialDNSCaptureObservation ? nil : self.dnsFallbackPathEpoch
+                self.exhaustedMaskedDNSHandoffEpoch = nil
                 self.resolverBackoffPathEpoch += 1
                 self.resetResolverTierEvidence()
                 self.resolverBackoffStateQueue.sync { self.resolverBackoffPolicy.reset() }
             }
+            self.deviceDNSCaptureProvenance.observePath(
+                epoch: self.dnsFallbackPathEpoch,
+                isInitialObservation: isInitialDNSCaptureObservation,
+                isSatisfied: update.isSatisfied)
             self.resolverTierObservedPathKind = update.kind
             self.latestMonitoredPathIsSatisfied = update.isSatisfied
             self.chainedBootRecoveryPathObservation += 1
@@ -129,17 +149,30 @@ extension PacketTunnelProvider {
             // refuses it. dnsStateQueue-confined (this handler runs on that queue), read
             // through `currentPhysicalInterfaceIndex()`.
             self.latestPhysicalInterfaceIndex = nextPhysicalIndex
+            self.internetPathProbe?.cancel()
+            self.internetPathProbe = nil
+            self.internetPathProbeInterface = Self.routedInterface(on: path)
+            if self.dnsHealthAuthority().physicalInterfaceHealthProbesMayRun {
+                self.internetPathHealthMonitor.reset(pathEpoch: UInt64(self.dnsFallbackPathEpoch),
+                    preserveFailureBackoff: previousRouteEpoch == self.resolverBackoffPathEpoch)
+            } else {
+                self.internetPathHealthMonitor.stop()
+            }
+            self.health.internetPath = self.internetPathHealthMonitor.snapshot
             // The chained runtime's path feed lives HERE, the one hook holding the full
             // `Network.NWPath` — `NetworkPathUpdate` deliberately discards interface
             // identity, and a same-kind interface swap is exactly what the chained
             // socket must rebuild for.
             self.noteChainedPathObservation(path, satisfied: update.isSatisfied)
             self.dnsStateQueue.async { [weak self] in
-                guard let self,
-                      self.isCurrentTunnelLifecycle(lifecycleGeneration) else {
+                guard let self else { return }
+                guard self.isCurrentTunnelLifecycle(lifecycleGeneration) else {
+                    self.recordUnansweredDNSBatch(reason: "replay-stale-lifecycle", pendingResponses: displacedClients)
                     return
                 }
                 self.handleNetworkPathUpdate(update)
+                self.replayPendingAfterResolverChange(displacedClients, reason: "network-path-changed")
+                self.sampleInternetPathHealthIfDue()
                 self.chainedBootRecoveryPathGate.observeHealth(generation: lifecycleGeneration,
                     serial: bootObservation,
                     isSatisfied: self.currentResolverHealthSchedulingView().networkPathIsSatisfied)
@@ -148,6 +181,58 @@ extension PacketTunnelProvider {
         }
 
         monitor.start(queue: dnsStateQueue)
+    }
+
+    /// Evidence sampling uses the shared authority and existing heartbeat. DNS tier
+    /// transitions and automatic recovery retain their existing owners and budgets.
+    func sampleInternetPathHealthIfDue() {
+        dispatchPrecondition(condition: .onQueue(dnsStateQueue))
+        guard tunnelLifecycleIsActive,
+              dnsHealthAuthority().physicalInterfaceHealthProbesMayRun,
+              latestMonitoredPathIsSatisfied, let interface = internetPathProbeInterface,
+              Self.eligibleChainedInterface(first: interface) != nil,
+              let token = internetPathHealthMonitor.begin(now: Double(ProtectionStatusPublicationClock.capture().continuousNanoseconds) / 1_000_000_000,
+                  permitsPhysicalProbe: true) else { return }
+        let generation = tunnelLifecycleGeneration
+        internetPathProbe = InternetPathProbe(interface: interface) { [weak self] verified in
+            guard let self else { return }
+            self.dnsStateQueue.async { [weak self] in
+                guard let self, self.isCurrentTunnelLifecycle(generation),
+                      self.dnsHealthAuthority().physicalInterfaceHealthProbesMayRun else { return }
+                guard self.internetPathHealthMonitor.complete(token, verified: verified,
+                    now: Double(ProtectionStatusPublicationClock.capture().continuousNanoseconds) / 1_000_000_000,
+                    date: Date()) else { return }
+                self.internetPathProbe = nil
+                self.health.internetPath = self.internetPathHealthMonitor.snapshot
+                self.health.updatedAt = Date()
+                self.persistHealthIfNeeded(force: true)
+                self.publishProtectionStatus()
+                self.connectivitySignalNotifier.postNotification(named: TunnelHealthSignal.darwinNotificationName)
+                LavaSecDeviceDebugLog.append(component: "tunnel", event: "internet-path-check", details: [
+                    "state": verified ? "verified" : "unverified", "pathEpoch": "\(self.dnsFallbackPathEpoch)"
+                ])
+                // Steady healthy samples must not refill the rolling recovery loop. Only new
+                // positive evidence (new path, initial check, or unverified → verified) retries.
+                if self.internetPathHealthMonitor.hasNewVerification { self.attemptChainedSurrenderAutoRecoveryIfNeeded() }
+            }
+        }
+    }
+
+    /// Preparation evidence may diagnose upstream health but cannot restart an unfinished provider.
+    func resumeChainedRecoveryAfterPreparation() {
+        // Preparation can span several healthy samples, consuming the edge flag. This
+        // one readiness boundary revalidates current evidence through the existing owner.
+        if tunnelStartupDidComplete {
+            _ = attemptChainedSurrenderAutoRecoveryIfNeeded()
+        }
+    }
+
+    func stopInternetPathHealth() {
+        internetPathProbe?.cancel()
+        internetPathProbe = nil
+        internetPathProbeInterface = nil
+        internetPathHealthMonitor.stop()
+        health.internetPath = nil
     }
 
     /// Feeds one path observation to the chained runtime: stash the egress policy's
@@ -240,6 +325,7 @@ extension PacketTunnelProvider {
         let previousIsSatisfied = lastObservedPathIsSatisfied
         let isInitialPathUpdate = previousKind == nil && previousIsSatisfied == nil
         let didMeaningfullyChange = previousKind != update.kind || previousIsSatisfied != update.isSatisfied
+        if !isInitialPathUpdate, didMeaningfullyChange { nudgeDNSPatchPreparationAfterPathChange() }
         let now = Date()
 
         lastObservedPathKind = update.kind
@@ -370,24 +456,30 @@ extension PacketTunnelProvider {
     /// (until a user turn-on) rather than looping recover→surrender→recover.
     /// pinned: ChainedSurrenderAutoRecoverySourceTests.testASatisfiedPathTriggersBoundedAutoRecovery
     /// Whether a pending hands-free recovery task should still commit: the originating lifecycle
-    /// is current AND the freshest delivered path is still satisfied. Read on `dnsStateQueue`
+    /// is current AND the freshest delivered path is still satisfied with fresh internet evidence. Read on `dnsStateQueue`
     /// (the stamp's confinement) via the same specific-key dual-entry as ``isCurrentTunnelLifecycle``.
     /// The path term guards a satisfied→unsatisfied FLAP landing while the async Keychain work is
     /// pending — the same generation, so the lifecycle fence alone would still permit a cancel into
     /// a dead path (Codex, PR #569); the self-reconnect teardown revalidates the same stamp.
-    private func chainedAutoRecoveryRemainsViable(generation: UInt64) -> Bool {
+    private func chainedAutoRecoveryRemainsViable(generation: UInt64, pathEpoch: UInt64) -> Bool {
         if DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true {
-            return generation == tunnelLifecycleGeneration && latestMonitoredPathIsSatisfied
+            return generation == tunnelLifecycleGeneration && tunnelLifecycleIsActive && tunnelStartupDidComplete
+                && ChainedSurrenderAutoRecoveryPolicy.hasVerifiedInternet(health.internetPath,
+                    pathEpoch: pathEpoch, pathIsSatisfied: latestMonitoredPathIsSatisfied, now: Date())
+                && UInt64(dnsFallbackPathEpoch) == pathEpoch
         }
         return dnsStateQueue.sync {
-            generation == tunnelLifecycleGeneration && latestMonitoredPathIsSatisfied
+            generation == tunnelLifecycleGeneration && tunnelLifecycleIsActive && tunnelStartupDidComplete
+                && ChainedSurrenderAutoRecoveryPolicy.hasVerifiedInternet(health.internetPath,
+                    pathEpoch: pathEpoch, pathIsSatisfied: latestMonitoredPathIsSatisfied, now: Date())
+                && UInt64(dnsFallbackPathEpoch) == pathEpoch
         }
     }
 
     /// - Parameter completeAbortedOnly: when true (a new lifecycle's initial satisfied update),
     ///   restart ONLY to finish an aborted handoff whose surrender the store already shows cleared;
-    ///   never clear a standing surrender. Keeps a fresh startup surrender DNS-only until a real
-    ///   network change, while still completing the handoff gap (Codex, PR #569).
+    ///   never clear a standing surrender. A later successful internet check may run full recovery
+    ///   even on an unchanged path; all store reason and rolling-budget guards still apply.
     /// - Returns: `true` only if a recovery task was ADMITTED (the coalescing marker was claimed and a
     ///   global task dispatched). `false` at every early guard — not surrendered, on-demand off,
     ///   COALESCED (another in-flight task owns this generation's marker), or store unavailable. The
@@ -422,6 +514,8 @@ extension PacketTunnelProvider {
         // op that outlives it cannot tear down a newer, healthy session (Codex, PR #569); it also
         // keys the coalescing marker below.
         let generation = tunnelLifecycleGeneration
+        let pathEpoch = UInt64(dnsFallbackPathEpoch)
+        guard chainedAutoRecoveryRemainsViable(generation: generation, pathEpoch: pathEpoch) else { return false }
         // Coalesce: at most ONE CONCURRENTLY IN-FLIGHT recovery task per lifecycle (the marker is held
         // from here until the task's completion clears it), or a flapping surrendered network would
         // pile up blocked global tasks on a wedged Keychain until the NE is jetsammed (INV-MEM-1,
@@ -469,7 +563,7 @@ extension PacketTunnelProvider {
                         ChainedReconnectPolicy.Surrender(rawValue: $0)?.isResolvableByNetworkChange
                             ?? false
                     },
-                    isStillWanted: { self.chainedAutoRecoveryRemainsViable(generation: generation) })
+                    isStillWanted: { self.chainedAutoRecoveryRemainsViable(generation: generation, pathEpoch: pathEpoch) })
             } catch {
                 self.clearChainedAutoRecoveryInFlight(generation: generation)
                 LavaSecDeviceDebugLog.append(
@@ -516,7 +610,8 @@ extension PacketTunnelProvider {
                     self.tunnelLifecycleIsActive,
                     self.tunnelLifecycleGeneration == generation,
                     self.latchedDataPathRefusalGeneration == generation,
-                    self.latestMonitoredPathIsSatisfied
+                    self.latestMonitoredPathIsSatisfied,
+                    self.chainedAutoRecoveryRemainsViable(generation: generation, pathEpoch: pathEpoch)
                 else {
                     LavaSecDeviceDebugLog.append(
                         component: "tunnel", event: "chained-surrender-autorecovery-skipped",

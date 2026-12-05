@@ -5,7 +5,7 @@ final class DNSResolverTierHealthSourceTests: XCTestCase {
     func testManualTierRepairUsesTheSharedGuardActionAcrossTheExistingBridgeAndHandler() throws {
         let app = try readSource(.appViewModelCore)
         let projection = try sourceBlock(in: app, startingAt: "var guardStatusPresentation:",
-                                         endingBefore: "private var guardNetworkUnavailableOverridesNotice:")
+                                         endingBefore: "private func visibleGuardPanelNotice(")
         XCTAssertTrue(projection.contains("offersDeviceDNSRecapture: offersManualDeviceDNSTierRecapture"))
         XCTAssertTrue(projection.contains("!profile.includeAllNetworks"))
         XCTAssertTrue(projection.contains("tunnelHealth.networkPathIsSatisfied"))

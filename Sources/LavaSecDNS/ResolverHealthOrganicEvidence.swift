@@ -42,6 +42,7 @@ struct ResolverOrganicUpstreamEvidence: Equatable, Sendable {
             case .httpStatusFailure:
                 self = .httpStatusFailure
             case .refusedByEgressPolicy, .refusedAfterLifecycleEnded, .refusedAfterLatchReplaced, .expiredBeforeSend,
+                .tierBudgetExpiredBeforeSend, .resolverCapacityUnavailable,
                 .tunnelInterfaceUnavailable, .physicalInterfaceUnavailable, .resolverPortUnavailable:
                 // All are decisions WE made — an egress-policy refusal, a lifecycle-ended refusal,
                 // the tunnel interface not being bound yet, F2's missing physical pin for a
@@ -49,13 +50,15 @@ struct ResolverOrganicUpstreamEvidence: Equatable, Sendable {
                 // port; see `isDeliberateRefusal`. None is a resolver fault, so none scores against
                 // resolver health (Codex, PR #570).
                 self = .notAttempted
-            case .truncatedAnswer:
+            case .truncatedAnswer, .replyAfterDeadline:
                 // The resolver answered — promptly and correctly — that the response does
                 // not fit UDP (S6, resolved decision 3: TC is liveness). For per-resolver
                 // health that is a working resolver; scoring it as failure would count a
                 // large-response domain against the upstream's own resolver. The client's
                 // SERVFAIL is fail-closed policy, not resolver behaviour, and the
                 // truncation itself is recorded via `udpTruncated`.
+                // A complete valid late reply likewise proves liveness; the reserved deadline
+                // withholds its client bytes without condemning the endpoint or connection.
                 self = .success
             case .backedOff,
                 .sendFailed,
@@ -81,7 +84,8 @@ struct ResolverOrganicUpstreamEvidence: Equatable, Sendable {
     enum Outcome: Equatable, Sendable {
         case totalFailure(reason: String?)
         case resolved(Resolution)
-        /// The egress policy declined every transport; nothing was attempted.
+        /// Work was locally declined or its reply was withheld by the execution budget.
+        /// No aggregate resolver verdict is established; real per-attempt evidence is retained.
         ///
         /// A third outcome because the other two are both wrong for it, and marking the
         /// per-attempt outcome `.notAttempted` was not enough: `response` is nil for a
@@ -167,6 +171,14 @@ struct ResolverOrganicUpstreamEvidence: Equatable, Sendable {
         // physical path is not in use. See `Outcome.governedByOutageSupervisor`.
         if chainedDataPathLatched {
             outcome = .governedByOutageSupervisor
+            return
+        }
+
+        // A complete valid peer reply observed after its budget establishes liveness, even
+        // after the client lifetime. Withholding that answer is not a timeout of the peer.
+        // pinned: ResolverHealthOrganicEvidenceTests.testLateValidReplyNeverCreatesPeerOrAggregateFailure
+        if result.attempts.last?.outcome == .replyAfterDeadline {
+            outcome = .declinedByPolicy
             return
         }
 

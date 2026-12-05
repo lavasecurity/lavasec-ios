@@ -198,6 +198,7 @@ extension AppViewModel {
     /// it; void callers show it via catalogStatusMessage) so the edit is refused, not silently wrong.
     private func deferralReasonForInPlaceBlocklistEdit() -> String? {
         guard hasPendingWarmSwitchCacheRehydration else { return nil }
+        retryPendingWarmSwitchCacheRehydration()
         return "Finishing the filter switch. Try again in a moment."
     }
 

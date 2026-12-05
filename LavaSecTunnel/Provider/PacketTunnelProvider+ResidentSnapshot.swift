@@ -361,7 +361,7 @@ extension PacketTunnelProvider {
             )
         }
 
-        writeServerFailures(for: pendingResponses, reason: "resolver-configuration-changed")
+        replayPendingAfterResolverChange(pendingResponses, reason: "resolver-configuration-changed")
     }
 
     private func resetResolverRuntimeStateOnDNSQueueIfNeeded(identifier: String) {
@@ -369,7 +369,7 @@ extension PacketTunnelProvider {
             identifier: identifier,
             reason: "resolver-configuration-changed"
         )
-        writeServerFailures(for: pendingResponses, reason: "resolver-configuration-changed")
+        replayPendingAfterResolverChange(pendingResponses, reason: "resolver-configuration-changed")
     }
 
     func resetResolverRuntimeForTunnelLifecycle(reason: String) {
@@ -600,6 +600,72 @@ extension PacketTunnelProvider {
         for shape in queriesByShape.keys.sorted() {
             guard let entry = queriesByShape[shape] else { continue }
             recordUnansweredDNSQuery(reason: reason, query: entry.query, clientQueries: entry.count)
+        }
+    }
+
+    /// A callback burst shares one dispatch. Each genuinely new scope can reclassify
+    /// a client, but none can renew its original deadline or replay twice in one scope.
+    func replayPendingAfterResolverChange(_ pending: [PendingDNSResponse], reason: String) {
+        guard !pending.isEmpty else { return }
+        guard DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true else {
+            dnsStateQueue.async { [weak self] in self?.replayPendingAfterResolverChange(pending, reason: reason) }
+            return
+        }
+        var retired: [PendingDNSResponse] = []
+        var failed: [PendingDNSResponse] = []
+        for client in pending {
+            guard tunnelLifecycleIsActive, client.lifecycle == tunnelLifecycleGeneration else {
+                retired.append(client)
+                continue
+            }
+            let cost = 2 * client.request.dnsPayload.count
+            guard client.canReplay(on: dnsFallbackPathEpoch),
+                  resolverReplayClients.count < 256, cost <= 1_048_576 - resolverReplayBytes else {
+                failed.append(client)
+                continue
+            }
+            resolverReplayClients.append(client)
+            resolverReplayBytes += cost
+        }
+        if !retired.isEmpty { recordUnansweredDNSBatch(reason: "replay-stale-lifecycle", pendingResponses: retired) }
+        writeServerFailures(for: failed, reason: reason)
+        scheduleResolverClientReplaysIfNeeded()
+    }
+
+    private func scheduleResolverClientReplaysIfNeeded() {
+        guard !resolverReplayScheduled, !resolverReplayClients.isEmpty else { return }
+        resolverReplayScheduled = true
+        dnsStateQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+            guard let self else { return }
+            let clients = self.resolverReplayClients
+            self.resolverReplayClients.removeAll(keepingCapacity: true)
+            self.resolverReplayBytes = 0
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                for client in clients {
+                    guard let session = client.lifecycle, self.isCurrentTunnelLifecycle(session) else {
+                        self.recordUnansweredDNSBatch(reason: "replay-stale-lifecycle", pendingResponses: [client])
+                        continue
+                    }
+                    guard let deadline = client.deadline, !deadline.hasExpired() else {
+                        self.dnsStateQueue.sync {
+                            if self.tunnelLifecycleIsActive, self.tunnelLifecycleGeneration == session {
+                                self.writeServerFailures(for: [client], reason: "resolver-work-expired")
+                            } else {
+                                self.recordUnansweredDNSBatch(reason: "replay-stale-lifecycle", pendingResponses: [client])
+                            }
+                        }
+                        continue
+                    }
+                    self.handleDNSRequest(client.request, protocolNumber: client.protocolNumber,
+                        allowsTransientBootstrapDeferral: false, expectedLifecycleGeneration: session,
+                        isReplayOfARecordedDecision: client.isReplayOfARecordedDecision, pathReplayDeadline: deadline)
+                }
+                self.dnsStateQueue.async {
+                    self.resolverReplayScheduled = false
+                    self.scheduleResolverClientReplaysIfNeeded()
+                }
+            }
         }
     }
 

@@ -34,6 +34,7 @@ struct ResolverTunnelSessionEvidence: Equatable, Sendable {
     var lastDoHHTTPVersion: String?
     var lastDNSSmokeProbeAt: Date?
     var lastDNSSmokeProbeSucceeded: Bool?
+    var lastDNSSmokeProbeFailureReason: String?
     var dnsSmokeProbeSuccessCount = 0
     var lastUpstreamFailureAt: Date?
     var lastNetworkChangeAt: Date?
@@ -395,6 +396,7 @@ struct ResolverHealthSnapshotProjection: Equatable, Sendable {
         snapshot.consecutiveUpstreamFailureCount = state.episode.consecutiveUpstreamFailureCount
         snapshot.lastDoHHTTPVersion = state.session.lastDoHHTTPVersion
         snapshot.lastDNSSmokeProbeAt = state.session.lastDNSSmokeProbeAt
+        snapshot.lastDNSSmokeProbeFailureReason = state.session.lastDNSSmokeProbeFailureReason
         snapshot.lastDNSSmokeProbeSucceeded = state.session.lastDNSSmokeProbeSucceeded
         snapshot.dnsSmokeProbeSuccessCount = state.session.dnsSmokeProbeSuccessCount
         snapshot.lastUpstreamFailureAt = state.session.lastUpstreamFailureAt

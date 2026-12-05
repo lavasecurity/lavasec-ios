@@ -56,9 +56,10 @@ public final class UDPResolverSocket {
 
     /// Why a resolver socket could not be created.
     ///
-    /// TWO CASES, and the cut is where the responsibility changes hands. `.socket` means the OS
-    /// would not give us a usable socket — `socket(2)`, the receive timeout, or pinning to the
-    /// required interface. `.port` means the OS WOULD have, and our own
+    /// The cases distinguish a per-socket refusal from exhausted shared resources and our
+    /// own resolver-port registry. That boundary decides whether another tier may allocate.
+    /// `.socket` means a per-socket allocation/setup refusal: non-capacity `socket(2)` errors,
+    /// the receive timeout, or pinning to the required interface. `.port` means the OS WOULD have, and our own
     /// `ChainedResolverPortRegistry` declined to name the source port.
     ///
     /// They were one `nil` until device 2026-08-29, when they turned out to be the whole
@@ -75,6 +76,26 @@ public final class UDPResolverSocket {
         case socket
         /// Our own port registry refused the carve-out.
         case port
+        /// The process or kernel socket resources are exhausted; another tier cannot allocate.
+        case capacity
+
+        /// Classifies only the errno captured immediately after a failed socket(2) call.
+        /// Interface/setup errors remain local; these allocation failures are process/kernel wide.
+        public static func classifyingSocketErrno(_ errorCode: Int32) -> CreationFailure {
+            switch errorCode {
+            case EMFILE, ENFILE, ENOBUFS, ENOMEM: return .capacity
+            default: return .socket
+            }
+        }
+
+        /// The neutral or local attempt outcome corresponding to this creation refusal.
+        public var attemptOutcome: ResolverAttemptOutcome {
+            switch self {
+            case .socket: return .socketUnavailable
+            case .port: return .resolverPortUnavailable
+            case .capacity: return .resolverCapacityUnavailable
+            }
+        }
     }
 
     /// Performs every fallible step ONCE, for both entry points below.
@@ -89,7 +110,7 @@ public final class UDPResolverSocket {
         ownResolverPorts: ChainedResolverPortRegistry
     ) -> Result<(descriptor: Int32, claim: ChainedResolverPortRegistry.Claim?), CreationFailure> {
         let descriptor = socket(endpoint.family, SOCK_DGRAM, IPPROTO_UDP)
-        guard descriptor >= 0 else { return .failure(.socket) }
+        guard descriptor >= 0 else { return .failure(.classifyingSocketErrno(errno)) }
         // Fail closed if the receive timeout cannot be installed: a socket without SO_RCVTIMEO
         // would block a resolver worker indefinitely on a lost reply.
         // pinned: PacketTunnelDNSRuntimeSourceTests.testResolverSocketsRequireTimeoutSetup
@@ -272,7 +293,9 @@ public final class UDPResolverSocket {
         let sent = send(query, endpoint: endpoint, port: port, fileDescriptor: fileDescriptor)
 
         guard sent == query.count else {
-            return DNSUpstreamResponse(response: nil, outcome: .sendFailed)
+            let error = errno
+            return DNSUpstreamResponse(response: nil, outcome: .sendFailed,
+                destinationRouteUnavailable: sent < 0 && (error == ENETUNREACH || error == EHOSTUNREACH || error == EADDRNOTAVAIL))
         }
 
         let bufferCapacity = 4096
@@ -394,7 +417,8 @@ public enum TCPResolver {
         }
         let descriptor = socket(endpoint.family, SOCK_STREAM, IPPROTO_TCP)
         guard descriptor >= 0 else {
-            return DNSUpstreamResponse(response: nil, outcome: .socketUnavailable)
+            let failure = UDPResolverSocket.CreationFailure.classifyingSocketErrno(errno)
+            return DNSUpstreamResponse(response: nil, outcome: failure.attemptOutcome)
         }
 
         // ONE exit path for both the claim and the descriptor, and the registry owns their

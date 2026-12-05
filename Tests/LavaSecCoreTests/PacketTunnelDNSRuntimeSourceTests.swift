@@ -922,7 +922,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         XCTAssertTrue(replayBlock.contains("expectedLifecycleGeneration: expectedLifecycleGeneration"))
         // Deferral stays enabled: a wake replay never came out of the transient-bootstrap wait,
         // so an unavailable bootstrap after resume should park it like a fresh query.
-        XCTAssertTrue(replayBlock.contains("allowsTransientBootstrapDeferral: true"))
+        XCTAssertTrue(replayBlock.contains("allowsTransientBootstrapDeferral: !pending.hasReplayedPath"))
         // Unanswered forwarded queries are recorded at settlement, including after a wake replay.
         XCTAssertTrue(replayBlock.contains("isReplayOfARecordedDecision: pending.isReplayOfARecordedDecision"))
 
@@ -1240,9 +1240,9 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
             "recordUnansweredDNSQuery(reason: reason, query: entry.query, clientQueries: entry.count)"
         ]), "grouped by shape, emitted in a stable order, each carrying its share of the batch")
 
-        // All three, and only through the helper — the grouping must not drift between them.
-        XCTAssertEqual(sourceOccurrenceCount(of: "recordUnansweredDNSBatch(", in: source), 5,
-                       "the definition plus its four batch-drop call sites")
+        // Path replay also traces clients retired before intake, deferred dispatch, or final settlement.
+        XCTAssertEqual(sourceOccurrenceCount(of: "recordUnansweredDNSBatch(", in: source), 9,
+                       "the shared helper covers lifecycle, path replay and SERVFAIL batches")
 
         // 1. The SERVFAIL batch: the transient-bootstrap wait's timeout, overflow, cancel and
         //    stale-lifecycle exits, which never reach `completeForward`. The existing
@@ -1520,7 +1520,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
             "query, plan.deviceDNSFallbackAddresses, admittedAtEpoch,",
             "rung.admittedAtLatchEpoch, rung.egressInterface, .tierTwo)"
         ]))
-        XCTAssertTrue(orchestratorResolveBlock.contains("completion(primaryResult.withDeviceDNSFallback(fallbackResult))"))
+        XCTAssertTrue(orchestratorResolveBlock.contains("completion(primaryResult.withDeviceDNSFallback(fallbackResult, selectFallbackResponse: selectFallback))"))
         XCTAssertFalse(orchestratorResolveBlock.contains("resolverQueue.async"))
         // Canary: the negative pins above key on these identifiers - if a rename removes
         // one from the pinned source, those pins pass vacuously. Fail here instead, then
@@ -2821,7 +2821,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
                 "guard let pendingResolverIdentifier else",
                 "assertionFailure(",
                 "beforePendingResolverFailures?(",
-                "writeServerFailures(for: pendingResponses, reason: reason)"
+                "replayPendingAfterResolverChange(pendingResponses, reason: reason)"
             ])
         )
         let recaptureCase = try sourceBlock(
@@ -5246,19 +5246,21 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         let provider = try readPacketTunnelProviderSource()
         let forwarding = try sourceBlock(in: provider, startingAt: "func forward(",
             endingBefore: "func runResolverSmokeProbeWork(")
-        XCTAssertTrue(forwarding.contains("DNSResolutionLifetime(deadline: MonotonicDeadline(after: Self.resolverQueryLifetimeSeconds))"))
+        XCTAssertTrue(forwarding.containsInOrder(["pathReplayDeadline ?? MonotonicDeadline(after: Self.resolverQueryLifetimeSeconds)",
+            "DNSCacheKey(resolverIdentifier: resolverConfiguration.queryCacheIdentifier", "DNSResolutionLifetime(deadline: deadline)"]))
+        XCTAssertTrue(forwarding.contains("self.replayPendingAfterResolverChange(retired, reason:"))
         XCTAssertTrue(forwarding.contains("dnsStateQueue.sync(execute: admit)"))
         XCTAssertTrue(forwarding.contains("retainedBytes: 2 * dnsPayload.count"))
         XCTAssertTrue(forwarding.contains("deadline: lifetime.deadline"))
         XCTAssertTrue(forwarding.contains("ContinuousClock().sleep(until: next.instant)"))
         XCTAssertTrue(forwarding.contains("releaseResolverAdmissionSlot(lease.id)"))
         XCTAssertTrue(forwarding.contains("resolverConcurrencyAdmission.complete(id)"))
-        XCTAssertTrue(forwarding.contains("guard lifetime.runtimeIsCurrent else { return }"))
+        XCTAssertTrue(forwarding.contains("guard lifetime.runtimeIsCurrent else {"))
         let completion = try sourceBlock(in: provider, startingAt: "func completeForward(",
             endingBefore: "let upstreamResponse = result.response")
         XCTAssertTrue(completion.containsInOrder([
             "guard isActiveResolverRuntime(",
-            "guard lifetime.runtimeIsCurrent else { return }",
+            "guard lifetime.runtimeIsCurrent else {",
             "recordUpstreamResult(result, clientDeadlineExpired: clientDeadlineExpired)",
             "inFlightQueryCoalescer.drain(cacheKey, resolutionID: resolutionID)",
             "guard !pendingResponses.isEmpty else { return }",
@@ -5275,7 +5277,12 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
 
     func testEveryResolverResetPurgesPendingAdmissionWork() throws {
         let provider = sourceCodeOnly(try readPacketTunnelProviderSource())
-        XCTAssertEqual(sourceOccurrenceCount(of: "inFlightQueryCoalescer.drainAll()", in: provider), 1)
+        // A path observation fences clients while keeping valid resolver transports and
+        // independent repair work. The other drain belongs to full runtime teardown.
+        XCTAssertEqual(sourceOccurrenceCount(of: "inFlightQueryCoalescer.drainAll()", in: provider), 2)
+        XCTAssertTrue(provider.containsInOrder(["let displacedClients = self.inFlightQueryCoalescer.drainAll()",
+            "self.dnsFallbackPathEpoch += 1", "self.handleNetworkPathUpdate(update)",
+            "self.replayPendingAfterResolverChange(displacedClients, reason: "]))
         XCTAssertEqual(sourceOccurrenceCount(of: "drainPendingDNSResponses()", in: provider), 5)
         for marker in ["func resetDNSRuntimeForProtectionPolicyChange(",
                        "func resetResolverRuntimeForTunnelLifecycle(",
@@ -5879,10 +5886,14 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
             endingBefore: "func runBoundedResolverWork"
         )
 
-        // THE CLOCK STARTS ONCE, at dispatch, and is threaded through every retry rather than
+        // THE CLOCK STARTS ONCE, at intake, and is threaded through dispatch and every retry rather than
         // restarted by one — a reset would report the last attempt's latency as the client's, and
         // the client waited for all of them (PR #621).
-        XCTAssertTrue(dispatchBlock.contains("startedAt: Date(),"))
+        let forwardBlock = try sourceBlock(in: source, startingAt: "func forward(",
+                                           endingBefore: "private func dispatchForwardResolution(")
+        XCTAssertTrue(forwardBlock.contains("let diagnosticStartedAt = Date()"))
+        XCTAssertTrue(forwardBlock.contains("diagnosticStartedAt: diagnosticStartedAt"))
+        XCTAssertTrue(dispatchBlock.contains("startedAt: diagnosticStartedAt,"))
         XCTAssertTrue(dispatchBlock.contains("result.recordingDuration(since: startedAt)"))
         XCTAssertFalse(
             dispatchBlock.contains("startedAt: Date())"),
@@ -6730,7 +6741,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         XCTAssertEqual(sourceOccurrenceCount(of: "return", in: completion), 4,
             "Only the runtime, lifecycle, empty-owner and client-expiry gates may return before synthesis.")
         XCTAssertTrue(completion.containsInOrder([
-            "guard isActiveResolverRuntime(", "guard lifetime.runtimeIsCurrent else { return }",
+            "guard isActiveResolverRuntime(", "guard lifetime.runtimeIsCurrent else {",
             "guard !pendingResponses.isEmpty else { return }", "guard !clientDeadlineExpired else {",
             "writeServerFailures(for: pendingResponses, reason: \"resolver-work-expired\")",
             "if let rung = result.tierOneRung, rung.ladderServed {", "reportTierOneRungRescue("
@@ -6742,7 +6753,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         let completion = try sourceBlock(in: provider, startingAt: "func completeForward(",
             endingBefore: "let upstreamResponse = result.response")
         XCTAssertTrue(completion.containsInOrder([
-            "guard lifetime.runtimeIsCurrent else { return }",
+            "guard lifetime.runtimeIsCurrent else {",
             "let clientDeadlineExpired = !lifetime.isAdmitted",
             "recordUpstreamResult(result, clientDeadlineExpired: clientDeadlineExpired)",
             "inFlightQueryCoalescer.drain(cacheKey, resolutionID: resolutionID)",
@@ -6758,7 +6769,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         let expiry = try sourceBlock(in: provider, startingAt: "private func dispatchForwardResolution(",
             endingBefore: "private func attemptForwardResolution(")
         XCTAssertTrue(expiry.containsInOrder([
-            "discard:", "guard lifetime.runtimeIsCurrent else { return }",
+            "discard:", "guard lifetime.runtimeIsCurrent else {",
             "inFlightQueryCoalescer.drain(cacheKey, resolutionID: resolutionID)"
         ]))
         let evidence = try sourceBlock(in: provider, startingAt: "func recordUpstreamResult(",

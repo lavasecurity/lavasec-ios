@@ -46,6 +46,11 @@ public enum DNSResolverTierHealthPresentation {
             } ?? false
             let isActiveTierSample = isCurrentSample && isCurrentTierObservation
                 && (tier != .tierZero || health.isChainedUpstreamActive)
+            let isCurrentAdmission = isCurrentSample && (tier != .tierZero || health.isChainedUpstreamActive)
+                && (snapshot?.lastAdmissionObservedAt.map { observedAt in
+                    (0...90).contains(now.timeIntervalSince(observedAt))
+                        && observedAt >= health.startedAt && observedAt <= health.updatedAt
+                } ?? false)
             var rows: [Row] = []
             func add(_ id: String, _ title: String, _ value: String) {
                 rows.append(Row(id: id, title: title, value: value))
@@ -66,6 +71,9 @@ public enum DNSResolverTierHealthPresentation {
             guard let snapshot else {
                 return Section(id: "dns-health-\(tier.rawValue)", title: title, rows: rows)
             }
+            if let reason = snapshot.lastAdmissionReason {
+                add("admission", "Latest attempt", isCurrentAdmission ? admissionLabel(reason) : "Status unavailable")
+            }
             if let kind = snapshot.resolverKind {
                 add("source", "Resolver source", sourceLabel(kind))
             }
@@ -83,12 +91,26 @@ public enum DNSResolverTierHealthPresentation {
             add("failure-streak", "Failure streak", String(snapshot.consecutiveFailureCount))
             add("rejected-streak", "Rejected reply streak", String(snapshot.consecutiveRejectedResponseCount))
             add("recovery", "Recovery", isActiveTierSample
-                ? recoveryLabel(kind: snapshot.recoveryKind, status: snapshot.recoveryStatus)
+                ? (isCurrentAdmission && snapshot.recoveryStatus == .notNeeded
+                    ? "Not started" : recoveryLabel(kind: snapshot.recoveryKind, status: snapshot.recoveryStatus))
                 : "Status unavailable")
             if let reason = snapshot.lastFailureReason {
                 add("last-failure", "Last failure", reason)
             }
             return Section(id: "dns-health-\(tier.rawValue)", title: title, rows: rows)
+        }
+    }
+
+    private static func admissionLabel(_ reason: DNSResolverTierHealthSnapshot.AdmissionReason) -> String {
+        switch reason {
+        case .temporarilyUnavailable: return "Temporarily unavailable"
+        case .deviceDNSCaptureUnavailable: return "DNS capture unavailable"
+        case .noUsableEndpoint: return "No usable DNS endpoint"
+        case .backedOff: return "Waiting to retry"
+        case .notPermitted: return "Not permitted in this VPN mode"
+        case .capacityUnavailable: return "DNS capacity unavailable"
+        case .deadlineExpired: return "DNS request expired"
+        case .contextChanged: return "Connection changed"
         }
     }
 

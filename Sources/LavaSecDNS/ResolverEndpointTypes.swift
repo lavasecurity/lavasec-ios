@@ -34,6 +34,22 @@ public struct PendingDNSResponse: Sendable {
     /// second time when the snapshot lands.
     public let isReplayOfARecordedDecision: Bool
 
+    /// Original tunnel session and absolute deadline for a forwarded client.
+    public let lifecycle: UInt64?
+    /// A replay may use only the time left in this original client budget.
+    public let deadline: MonotonicDeadline?
+    /// True once this client has been reclassified after its resolver context changed.
+    public var hasReplayedPath: Bool { lastReplayPathEpoch >= 0 }
+    // Delivered path epochs start at zero. This single word keeps every retained client
+    // below the packet extension's 128-byte metadata limit (DNSWorkMemoryBudgetTests).
+    private let lastReplayPathEpoch: Int
+
+    /// Reclassification may cross another network scope within the original client's budget.
+    public func canReplay(on pathEpoch: Int, now: ContinuousClock.Instant = ContinuousClock().now) -> Bool {
+        guard let deadline, !deadline.hasExpired(now: now) else { return false }
+        return lastReplayPathEpoch != pathEpoch
+    }
+
     /// Explicit because the memberwise initializer is internal-at-most and the
     /// packet-tunnel provider constructs these cross-module (Phase E1).
     public init(
@@ -41,13 +57,17 @@ public struct PendingDNSResponse: Sendable {
         protocolNumber: Int,
         maximumAnswerTTL: UInt32?,
         temporaryPauseNormalizedDomain: String?,
-        isReplayOfARecordedDecision: Bool = false
+        isReplayOfARecordedDecision: Bool = false, lifecycle: UInt64? = nil,
+        deadline: MonotonicDeadline? = nil, replayedOnPathEpoch: Int? = nil
     ) {
         self.request = request
         self.protocolNumber = protocolNumber
         self.maximumAnswerTTL = maximumAnswerTTL
         self.temporaryPauseNormalizedDomain = temporaryPauseNormalizedDomain
         self.isReplayOfARecordedDecision = isReplayOfARecordedDecision
+        self.lifecycle = lifecycle
+        self.deadline = deadline
+        self.lastReplayPathEpoch = replayedOnPathEpoch ?? -1
     }
 }
 
@@ -129,6 +149,7 @@ extension ResolverBackoffPolicy.AttemptOutcome {
             // not ask — it only asks whether this attempt produced one (PR #577).
             self = .mismatchedResponse
         case .refusedByEgressPolicy, .refusedAfterLifecycleEnded, .refusedAfterLatchReplaced, .expiredBeforeSend,
+            .tierBudgetExpiredBeforeSend, .resolverCapacityUnavailable,
             .resolverPortUnavailable:
             // Mapped to `backedOff`, which is the policy's "suppressed without a wire attempt"
             // outcome — the same shape as this one. It must NOT map to a failure: nothing is
@@ -136,8 +157,9 @@ extension ResolverBackoffPolicy.AttemptOutcome {
             // health would back off a resolver that is working, so that when the tunnel later
             // leaves chained mode the user's own resolver is suppressed for a while.
             self = .backedOff
-        case .truncatedAnswer:
+        case .truncatedAnswer, .replyAfterDeadline:
             // The endpoint ANSWERED (S6, resolved decision 3: TC is resolver liveness).
+            // A withheld late reply likewise establishes peer liveness without client service.
             // Benching a resolver for answering that a response is too large would suppress
             // a working upstream over a property of one domain's answer, not the resolver.
             self = .success
@@ -156,8 +178,12 @@ public struct DNSUpstreamResponse: Sendable {
     /// Classification of the attempt (success/timeout/spoof-mismatch/…).
     public let outcome: ResolverAttemptOutcome
 
+    /// The kernel rejected the destination route before sending the UDP datagram.
+    public let destinationRouteUnavailable: Bool
+
     /// Explicit for the same cross-module construction reason as `PendingDNSResponse`.
-    public init(response: Data?, outcome: ResolverAttemptOutcome) {
+    public init(response: Data?, outcome: ResolverAttemptOutcome, destinationRouteUnavailable: Bool = false) {
+        self.destinationRouteUnavailable = destinationRouteUnavailable
         self.response = response
         self.outcome = outcome
     }

@@ -9,6 +9,23 @@ final class InFlightDNSQueryCoalescerTests: XCTestCase {
         return try XCTUnwrap(DNSCacheKey(resolverIdentifier: "test", dnsPayload: payload))
     }
 
+    func testReplayCanCrossSeveralNetworkScopesOnlyInsideTheOriginalBudget() {
+        struct Request: DNSDatagramRequest {
+            let dnsPayload = Data()
+            func response(dnsPayload: Data) -> Data? { dnsPayload }
+        }
+        let start = ContinuousClock().now
+        let deadline = MonotonicDeadline(after: 12, now: start)
+        for epoch in 1...5 {
+            let admitted = PendingDNSResponse(request: Request(), protocolNumber: 2, maximumAnswerTTL: nil,
+                temporaryPauseNormalizedDomain: nil, lifecycle: 1, deadline: deadline,
+                replayedOnPathEpoch: epoch)
+            XCTAssertFalse(admitted.canReplay(on: epoch, now: start))
+            XCTAssertTrue(admitted.canReplay(on: epoch + 1, now: start.advanced(by: .seconds(epoch))))
+            XCTAssertFalse(admitted.canReplay(on: epoch + 1, now: deadline.instant))
+        }
+    }
+
     func testDuplicatesJoinInOrderAndOnlyTheOwnerCanDrain() throws {
         let owner = InFlightDNSQueryCoalescer<Int>()
         let key = try key()

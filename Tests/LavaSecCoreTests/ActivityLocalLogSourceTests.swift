@@ -52,7 +52,7 @@ final class ActivityLocalLogSourceTests: XCTestCase {
             startingAt: "extension NetworkActivityEvent"
         )
 
-        XCTAssertTrue(themeBlock.contains("case .protectionConnected:"))
+        XCTAssertTrue(themeBlock.contains("case .protectionConnected, .protectionStatusChanged:"))
         XCTAssertTrue(themeBlock.contains("case .networkSettingsReapplyFailed:"))
     }
 }

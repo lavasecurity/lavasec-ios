@@ -643,6 +643,7 @@ final class AppViewModel: ObservableObject {
     @Published var providerStatusPresentation: ProtectionStatus?
     var providerStatusOwnsPresentation = false
     var providerStatusLifecycleID: String?
+    var providerStatusStartupObservedAt: Date?
     var providerStatusIdentityConnectedAt: Date?
     var providerStatusIdentityVerifiedAt: ProtectionStatusPublicationClock.Sample?
     var providerStatusConnectionProof: ProtectionStatusPublicationConnectionProof?
@@ -1375,7 +1376,7 @@ final class AppViewModel: ObservableObject {
         let status: ProtectionStatus
         if let status = canonicalProviderStatus {
             // The separately persisted fallback refusal still outranks a positive operational publication.
-            if chainedStartupFailureNotice != nil, status != .connected(.networkUnavailable) {
+            if chainedStartupFailureNotice != nil, status != .connected(.networkUnavailable), status != .internetUnverified, !status.isPendingNetworkSetup, status != .turningOn {
                 return .chainingFailed
             }
             return status
@@ -1389,6 +1390,9 @@ final class AppViewModel: ObservableObject {
                 || (chainedProjection.claim == .unconfirmed && !chainedProjection.hasRuntimeObservation),
             forwardingUnconfirmed: chainedForwardingUnconfirmed,
             chainedFailure: chainedStartupFailureNotice != nil,
+            internetUnverified: ConnectivityHealthSupervisor().assess(
+                for: .init(isConnected: vpnStatus == .connected, health: tunnelHealth),
+                authority: .init(chainedIsLatched: tunnelHealth.isChainedUpstreamActive)).verdict(for: .internetPath).level != .healthy,
             setupReady: chainedSetupReady && !guardPanelMessageIsError,
             runtimeCondition: chainedProjection.runtimeCondition,
             awaitingOnDemandReconnect: isAwaitingOnDemandReconnect,
@@ -1403,8 +1407,9 @@ final class AppViewModel: ObservableObject {
     }
 
     var guardStatusPresentation: GuardStatusPresentation {
-        GuardStatusPresentation(status: protectionStatus,
-            hasErrorNotice: guardPanelMessageIsError && !guardNetworkUnavailableOverridesNotice,
+        let status = protectionStatus
+        return GuardStatusPresentation(status: status,
+            hasErrorNotice: visibleGuardPanelNotice(for: status)?.isError ?? false,
             offersDeviceDNSRecapture: offersManualDeviceDNSTierRecapture)
     }
 
@@ -1431,32 +1436,39 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    private var guardNetworkUnavailableOverridesNotice: Bool {
-        guard case .connected(.networkUnavailable) = protectionStatus else { return false }
-        return guardPanelMessageSelection?.isChainedFailureMarker ?? true
+    private func visibleGuardPanelNotice(for status: ProtectionStatus) -> (message: String, isError: Bool)? {
+        guard let notice = guardPanelMessageSelection else { return nil }
+        // A current outage outranks an earlier chained-start marker. Keep other notices visible.
+        if notice.isChainedFailureMarker, status == .connected(.networkUnavailable) || status == .internetUnverified {
+            return nil
+        }
+        return (notice.message, notice.isError)
     }
 
     var protectionSubtitle: String {
-        let notice = guardPanelMessageSelection
-        // A current lost network outranks only an earlier chained-start marker. Keep a
-        // newer setup, settings, or VPN operation error visible during the outage.
-        if guardNetworkUnavailableOverridesNotice {
-            return ProtectionConnectivityPresentation.subtitle(for: .networkUnavailable)
-        }
-        if let notice { return notice.message }
-        switch protectionStatus {
+        let status = protectionStatus
+        if let notice = visibleGuardPanelNotice(for: status) { return notice.message }
+        switch status {
         case .paused:
             return "Lava will try to resume at %@.".lavaLocalizedFormat(formattedTemporaryProtectionResumeTime)
         case .establishing:
             return Self.chainedEstablishingMessage.lavaLocalized
         case .tunnelReady:
             return "Waiting for traffic to confirm VPN forwarding."
+        case .internetUnverified:
+            return "Local filtering is active. Internet access on this network has not been verified."
         case .vpnUnconfirmed:
             return Self.chainedForwardingUnconfirmedMessage
         case .chainingFailed:
             return Self.chainedStartupFailureMessage
         case .connected(let severity):
             return ProtectionConnectivityPresentation.subtitle(for: severity)
+        case .networkSetupPending:
+            return "Network setup is waiting. Lava will retry automatically."
+        case .networkSetupBlocked:
+            return "Network setup is blocked. Lava is checking for recovery automatically."
+        case .rechecking:
+            return "Lava is checking protection after waking."
         case .turningOn:
             return "Starting local filtering."
         case .turningOff:
@@ -1497,9 +1509,9 @@ final class AppViewModel: ObservableObject {
         switch protectionStatus {
         case .paused: return "pause.circle.fill"
         case .tunnelReady, .establishing, .turningOn: return "shield.righthalf.filled"
-        case .vpnUnconfirmed, .chainingFailed: return "exclamationmark.shield.fill"
+        case .vpnUnconfirmed, .internetUnverified, .chainingFailed: return "exclamationmark.shield.fill"
         case .unavailable: return "questionmark.shield"
-        case .reconnecting, .vpnRecovering: return "arrow.triangle.2.circlepath"
+        case .reconnecting, .vpnRecovering, .networkSetupPending, .networkSetupBlocked, .rechecking: return "arrow.triangle.2.circlepath"
         case .connected(let severity):
             switch severity {
             case .healthy: return "checkmark.shield.fill"

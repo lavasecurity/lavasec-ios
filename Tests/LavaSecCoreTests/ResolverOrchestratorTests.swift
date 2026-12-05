@@ -4,7 +4,7 @@ import LavaSecDNS
 @testable import LavaSecKit
 
 final class ResolverOrchestratorTests: XCTestCase {
-    private let query = Data([0x12, 0x34, 0x01, 0x00, 0x00, 0x01])
+    private let query = ResolverOrchestratorTests.queryPacket()
 
     func testTierEvidenceKeepsFailedSelectionSeparateFromItsDeviceRescue() throws {
         let orchestrator = Self.orchestrator(
@@ -22,6 +22,7 @@ final class ResolverOrchestratorTests: XCTestCase {
         XCTAssertEqual(result.tierEvidence.map(\.originatingLifecycle), [7, 7, 7])
         XCTAssertEqual(result.tierEvidence.map(\.originatingLatchEpoch), [3, 3, 3])
         XCTAssertEqual(result.recordingDuration(since: Date()).tierEvidence, result.tierEvidence)
+        XCTAssertEqual(result.recordingDuration(since: Date()).selectedResponseTier, .tierTwo)
     }
 
     func testDNSOnlyTierEvidenceUsesSelectedTierNumbers() throws {
@@ -48,6 +49,7 @@ final class ResolverOrchestratorTests: XCTestCase {
         let result = try XCTUnwrap(resolveUpstreamSync(orchestrator, plan: Self.plainPlan()))
         XCTAssertEqual(result.tierEvidence.map(\.tier), [.tierZero, .tierOne, .tierTwo])
         XCTAssertEqual(result.tierEvidence.map(\.resolverKind), [.upstream, .device, .fixed])
+        XCTAssertEqual(result.selectedResponseTier, .tierTwo)
         XCTAssertEqual(result.tierEvidence.map(\.outcome), [.failure, .failure, .served])
     }
 
@@ -58,6 +60,10 @@ final class ResolverOrchestratorTests: XCTestCase {
         let result = try XCTUnwrap(resolveUpstreamSync(Self.orchestrator(recorder: ExecutorRecorder()), plan: plan))
         XCTAssertEqual(result.tierEvidence.map(\.tier), [.tierTwo])
         XCTAssertEqual(result.tierEvidence.first?.resolverKind, .device)
+        XCTAssertEqual(plan.configuredPrimaryTier, .tierOne)
+        XCTAssertEqual(plan.effectivePrimaryTier, .tierTwo)
+        XCTAssertFalse(result.deviceDNSFallbackSucceeded)
+        XCTAssertEqual(result.selectedResponseTier, .tierTwo)
     }
 
     func testSoleEnabledSavedTierTwoKeepsItsNumberInDNSOnlyAndChainedSplitExecution() throws {
@@ -86,6 +92,7 @@ final class ResolverOrchestratorTests: XCTestCase {
                 XCTAssertEqual(effective.outcome, .served)
                 XCTAssertEqual(effective.egress, .physical)
                 XCTAssertNil(result.tierOneSelectionOutcome)
+                XCTAssertEqual(result.selectedResponseTier, .tierTwo)
                 if chained {
                     let physicalLadder = try XCTUnwrap(result.tierOneRung)
                     XCTAssertNil(physicalLadder.outcome, "Disabled T1 receives no selection credit")
@@ -113,6 +120,7 @@ final class ResolverOrchestratorTests: XCTestCase {
         let failed = try XCTUnwrap(resolveUpstreamSync(full, plan: Self.plainPlan()))
         XCTAssertEqual(failed.tierEvidence.map(\.tier), [.tierZero])
         XCTAssertEqual(failed.tierEvidence.first?.outcome, .failure)
+        XCTAssertNil(failed.selectedResponseTier)
     }
 
     func testDoHSuccessRecordsAttemptWithNegotiatedProtocol() {
@@ -120,7 +128,7 @@ final class ResolverOrchestratorTests: XCTestCase {
         let orchestrator = Self.orchestrator(
             recorder: recorder,
             dohResults: [DNSTransportResponse(
-                response: Data([0x01]),
+                response: Self.reply(rcode: 0, address: true),
                 outcome: .success,
                 negotiatedHTTPProtocolName: "h3"
             )]
@@ -128,7 +136,7 @@ final class ResolverOrchestratorTests: XCTestCase {
 
         let result = resolveUpstreamSync(orchestrator, plan: Self.dohPlan(endpointHosts: ["one.example"]))
 
-        XCTAssertEqual(result?.response, Data([0x01]))
+        XCTAssertEqual(result?.response, Self.reply(rcode: 0, address: true))
         XCTAssertEqual(result?.successfulResolverAddress, "doh:https://one.example/dns-query")
         XCTAssertEqual(result?.attempts.count, 1)
         XCTAssertEqual(result?.attempts.first?.outcome, .success)
@@ -146,7 +154,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             recorder: recorder,
             dohResults: [
                 DNSTransportResponse(response: nil, outcome: .timeout),
-                DNSTransportResponse(response: Data([0x02]), outcome: .success)
+                DNSTransportResponse(response: Self.reply(rcode: 0, address: true), outcome: .success)
             ]
         )
 
@@ -155,7 +163,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             plan: Self.dohPlan(endpointHosts: ["one.example", "two.example"])
         )
 
-        XCTAssertEqual(result?.response, Data([0x02]))
+        XCTAssertEqual(result?.response, Self.reply(rcode: 0, address: true))
         XCTAssertEqual(result?.successfulResolverAddress, "doh:https://two.example/dns-query")
         XCTAssertEqual(result?.attempts.map(\.outcome), [.timeout, .success])
         XCTAssertEqual(recorder.dohCallCount, 2)
@@ -187,7 +195,7 @@ final class ResolverOrchestratorTests: XCTestCase {
         recorder.backedOffAddresses = ["doh:https://one.example/dns-query"]
         let orchestrator = Self.orchestrator(
             recorder: recorder,
-            dohResults: [DNSTransportResponse(response: Data([0x03]), outcome: .success)]
+            dohResults: [DNSTransportResponse(response: Self.reply(rcode: 0, address: true), outcome: .success)]
         )
 
         let result = resolveUpstreamSync(
@@ -195,7 +203,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             plan: Self.dohPlan(endpointHosts: ["one.example", "two.example"])
         )
 
-        XCTAssertEqual(result?.response, Data([0x03]))
+        XCTAssertEqual(result?.response, Self.reply(rcode: 0, address: true))
         XCTAssertEqual(result?.attempts.map(\.outcome), [.backedOff, .success])
         XCTAssertEqual(
             recorder.dohCallCount,
@@ -205,16 +213,17 @@ final class ResolverOrchestratorTests: XCTestCase {
         XCTAssertEqual(result?.attempts.first?.address, "doh:https://one.example/dns-query")
     }
 
-    func testEmptyEncryptedEndpointsDegradeToPlainDNS() {
-        let recorder = ExecutorRecorder()
-        let orchestrator = Self.orchestrator(recorder: recorder)
-
-        let result = resolveUpstreamSync(orchestrator, plan: Self.dohPlan(endpointHosts: []))
-
-        XCTAssertEqual(recorder.plainCallCount, 1)
-        XCTAssertEqual(recorder.lastPlainAddresses, ["9.9.9.9"])
-        XCTAssertEqual(recorder.lastPlainTransport, .plainDNS)
-        XCTAssertEqual(result?.response, ExecutorRecorder.plainResponse)
+    func testEmptyEncryptedEndpointsSkipToExplicitFallbackWithoutTransportDowngrade() {
+        for allowsFallback in [false, true] {
+            let recorder = ExecutorRecorder()
+            let orchestrator = Self.orchestrator(recorder: recorder)
+            let result = resolveUpstreamSync(orchestrator,
+                plan: Self.dohPlan(endpointHosts: [], shouldFallbackToDeviceDNS: allowsFallback))
+            XCTAssertEqual(recorder.plainCallCount + recorder.dohCallCount, 0)
+            XCTAssertEqual(recorder.deviceCallCount, allowsFallback ? 1 : 0)
+            XCTAssertEqual(result?.attempts.first?.outcome, .unsupported)
+            XCTAssertEqual(result?.response, allowsFallback ? ExecutorRecorder.deviceResponse : nil)
+        }
     }
 
     func testDeviceFallbackRunsOnlyWhenPrimaryFailsAndPlanAllowsIt() {
@@ -419,40 +428,15 @@ final class ResolverOrchestratorTests: XCTestCase {
         XCTAssertEqual(result?.attempts.isEmpty, false)
     }
 
-    func testDegradingAnEncryptedPlanToPlainDNSStillObeysThePlainAllowance() {
-        // The guard above the transport switch tests `plan.transport` — what was PLANNED — but
-        // an encrypted plan with no endpoints of its own DEGRADES to plain DNS. So a DoH plan
-        // was admitted on the encrypted allowance and then egressed as plain DNS, which the
-        // allowance may separately forbid: the guard and the actual egress were about different
-        // transports.
-        //
-        // Needs a MIXED allowance to reach, which neither shipping constant is — `dnsOnlyMode`
-        // permits everything, `chainedMode` permits nothing, so the encrypted plan is refused
-        // before it can degrade. The S6 carry deliberately kept it that way: the tunnelled
-        // route rides the `.plainDNS` arm, not an allowance dimension, so the shipping
-        // allowances stay uniform and this guard stays the backstop for any future
-        // allowance whose dimensions differ. The chained-shaped instance of the same
-        // decision is `testADegradedEncryptedPlanIsRefusedNotTunnelled`.
+    func testMissingEncryptedEndpointsCannotUsePlainDNSDespiteEncryptedAllowance() {
         let recorder = ExecutorRecorder()
-        let orchestrator = Self.orchestrator(
-            recorder: recorder,
+        let orchestrator = Self.orchestrator(recorder: recorder,
             egressAllowance: ResolverOrchestrator.EgressAllowance(
-                permitsDeviceDNS: false,
-                permitsEncryptedTransports: true,
-                permitsPlainDNS: false,
-                permitsTierOneFallbackOnPhysicalInterface: false)
-        )
-
-        // No DoH endpoints, so the plan degrades to plain DNS.
-        let result = resolveUpstreamSync(
-            orchestrator,
-            plan: Self.dohPlan(endpointHosts: [])
-        )
-
-        XCTAssertEqual(
-            recorder.plainCallCount, 0,
-            "a degraded encrypted plan egressed as plain DNS while plain DNS was refused")
-        XCTAssertEqual(result?.attempts.last?.outcome, .refusedByEgressPolicy)
+                permitsDeviceDNS: false, permitsEncryptedTransports: true, permitsPlainDNS: false,
+                permitsTierOneFallbackOnPhysicalInterface: false))
+        let result = resolveUpstreamSync(orchestrator, plan: Self.dohPlan(endpointHosts: []))
+        XCTAssertEqual(recorder.plainCallCount, 0)
+        XCTAssertEqual(result?.attempts.last?.outcome, .unsupported)
     }
 
     func testDNSOnlyModeStillResolvesPlainDNS() {
@@ -635,7 +619,7 @@ final class ResolverOrchestratorTests: XCTestCase {
         let recorder = ExecutorRecorder()
         let orchestrator = Self.orchestrator(
             recorder: recorder,
-            dohResults: [DNSTransportResponse(response: Data([0x04]), outcome: .success)]
+            dohResults: [DNSTransportResponse(response: Self.reply(rcode: 0), outcome: .success)]
         )
 
         let result = resolveUpstreamSync(
@@ -644,13 +628,13 @@ final class ResolverOrchestratorTests: XCTestCase {
         )
 
         XCTAssertEqual(recorder.deviceCallCount, 0)
-        XCTAssertEqual(result?.response, Data([0x04]))
+        XCTAssertEqual(result?.response, Self.reply(rcode: 0))
     }
 
     func testIsolatedConnectionFlagReachesDoTAndDoQExecutors() {
         let recorder = ExecutorRecorder()
-        recorder.dotResults = [DNSTransportResponse(response: Data([0x05]), outcome: .success)]
-        recorder.doqResults = [DNSTransportResponse(response: Data([0x06]), outcome: .success)]
+        recorder.dotResults = [DNSTransportResponse(response: Self.reply(rcode: 0, address: true), outcome: .success)]
+        recorder.doqResults = [DNSTransportResponse(response: Self.reply(rcode: 0, address: true), outcome: .success)]
         let orchestrator = Self.orchestrator(recorder: recorder)
 
         _ = resolveUpstreamSync(
@@ -667,7 +651,7 @@ final class ResolverOrchestratorTests: XCTestCase {
         XCTAssertEqual(recorder.lastDoTIsolated, true)
         XCTAssertEqual(recorder.lastDoQIsolated, true)
 
-        recorder.dotResults = [DNSTransportResponse(response: Data([0x05]), outcome: .success)]
+        recorder.dotResults = [DNSTransportResponse(response: Self.reply(rcode: 0, address: true), outcome: .success)]
         _ = resolveUpstreamSync(orchestrator, plan: Self.dotPlan(hostnames: ["dot.example"]))
         XCTAssertEqual(recorder.lastDoTIsolated, false)
     }
@@ -776,7 +760,7 @@ final class ResolverOrchestratorTests: XCTestCase {
         XCTAssertEqual(recorder.plainCallCount, 0)
     }
 
-    func testWhileChainedEveryTransportRidesTierZeroIncludingADegradedEncryptedPlan() throws {
+    func testWhileChainedEveryTransportRidesTierZeroIncludingAnUnavailableEncryptedPlan() throws {
         // REPLACES `testADegradedEncryptedPlanIsRefusedNotTunnelled`, whose premise the T1
         // model retires. That test pinned "a degraded DoH plan must never ride the tunnel route",
         // on the reasoning that answering via the upstream's plain resolver would silently change
@@ -811,16 +795,38 @@ final class ResolverOrchestratorTests: XCTestCase {
     // MARK: - The chained T1 rung on the physical interface (S2)
 
     /// A well-formed reply with the complete response code, including OPT for extended errors.
-    private static func reply(rcode: UInt8) -> Data {
-        var bytes = [UInt8](repeating: 0, count: 12)
-        bytes[2] = 0x80              // QR = response
-        bytes[3] = rcode & 0x0F
-        if rcode > 15 {
+    private static func queryPacket(host: String = "example.com", type: UInt16 = 1) -> Data {
+        var bytes: [UInt8] = [0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+        for label in host.split(separator: ".") {
+            bytes.append(UInt8(label.utf8.count))
+            bytes.append(contentsOf: label.utf8)
+        }
+        bytes += [0, UInt8(type >> 8), UInt8(type & 255), 0, 1]
+        return Data(bytes)
+    }
+
+    fileprivate static func reply(rcode: UInt8, host: String = "example.com", type: UInt16 = 1,
+                              address: Bool = false, ede: UInt16? = nil) -> Data {
+        var bytes = [UInt8](queryPacket(host: host, type: type))
+        bytes[2] = 0x81
+        bytes[3] = 0x80 | (rcode & 0x0F)
+        if address {
+            bytes[7] = 1
+            let payload: [UInt8] = type == 28 ? [UInt8](repeating: 0, count: 15) + [1] : [192, 0, 2, 1]
+            bytes += [0xc0, 0x0c, UInt8(type >> 8), UInt8(type & 255), 0, 1, 0, 0, 0, 30, 0, UInt8(payload.count)]
+            bytes += payload
+        }
+        if rcode > 15 || ede != nil {
             bytes[11] = 1
-            bytes.append(contentsOf: [0, 0, 41, 4, 208, rcode >> 4, 0, 0, 0, 0, 0])
+            bytes += [0, 0, 41, 4, 208, rcode >> 4, 0, 0, 0, 0, ede == nil ? 0 : 6]
+            if let ede { bytes += [0, 15, 0, 2, UInt8(ede >> 8), UInt8(ede & 255)] }
         }
         return Data(bytes)
     }
+
+    /// Transport/egress tests use a credible operational error rather than a bare SERVFAIL.
+    /// Ambiguous errors have dedicated policy tests and no longer open the physical rung.
+    private static func operationalReply() -> Data { reply(rcode: 2, ede: 23) }
 
     private static func plannedResult(response: Data?, outcome: ResolverAttemptOutcome) -> DNSResolutionResult {
         DNSResolutionResult(
@@ -853,7 +859,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             recorder: recorder,
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
-            tunnelledResult: Self.plannedResult(response: Self.reply(rcode: 2), outcome: .success))
+            tunnelledResult: Self.plannedResult(response: Self.operationalReply(), outcome: .success))
 
         let result = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())
 
@@ -878,7 +884,7 @@ final class ResolverOrchestratorTests: XCTestCase {
     /// `chainedMode`.
     func testNoRungRunsWhenTheUserHasNotOptedIntoATierOneFallback() throws {
         let recorder = ExecutorRecorder()
-        let servfail = Self.reply(rcode: 2)
+        let servfail = Self.operationalReply()
         let orchestrator = Self.orchestrator(
             recorder: recorder,
             egressAllowance: .chainedSplitTunnelMode,
@@ -920,7 +926,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             recorder: recorder,
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
-            tunnelledResult: Self.plannedResult(response: Self.reply(rcode: 2), outcome: .success),
+            tunnelledResult: Self.plannedResult(response: Self.operationalReply(), outcome: .success),
             tierOneFallbackPlan: alternative)
 
         _ = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())
@@ -966,7 +972,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
             // T0 declines: SERVFAIL is a non-answer, which is what opens the rung.
-            tunnelledResult: Self.plannedResult(response: Self.reply(rcode: 2), outcome: .success),
+            tunnelledResult: Self.plannedResult(response: Self.operationalReply(), outcome: .success),
             // ...and the rung's own primary route then gets nothing back, which is what opens
             // the rung's device fallback. Before this change nothing opened.
             plainResult: DNSResolutionResult(
@@ -1026,7 +1032,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             recorder: recorder,
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
-            tunnelledResult: Self.plannedResult(response: Self.reply(rcode: 2), outcome: .success),
+            tunnelledResult: Self.plannedResult(response: Self.operationalReply(), outcome: .success),
             // THE DEVICE EXECUTOR, not the plain one. A `.deviceDNS` plan is routed to
             // `executors.resolveDevice`, so overriding `plainResult` here would leave the rung's
             // primary succeeding and the fallback correctly unreached — a test that passes for
@@ -1131,7 +1137,7 @@ final class ResolverOrchestratorTests: XCTestCase {
         }
         let cases: [(ResolverAttemptOutcome, Data?, ResolverOrchestrator.TierOneRungOutcome)] = [
             (.success, Self.reply(rcode: 0), .served),
-            (.success, Self.reply(rcode: 2), .answered),
+            (.success, Self.operationalReply(), .answered),
             (.truncatedAnswer, nil, .answered),
             (.timeout, nil, .attempted),
             (.receiveFailed, nil, .attempted)
@@ -1143,7 +1149,7 @@ final class ResolverOrchestratorTests: XCTestCase {
                 egressAllowance: .chainedSplitTunnelMode,
                 tunnelledRoute: try Self.chainedRoute(),
                 tunnelledResult: Self.plannedResult(
-                    response: Self.reply(rcode: 2), outcome: .success),
+                    response: Self.operationalReply(), outcome: .success),
                 plainResult: rungResult(outcome, response: response))
 
             let evidence = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())?.tierOneRung
@@ -1183,7 +1189,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRouteProvider: { routes.next() },
             tunnelledResult: Self.plannedResult(
-                response: Self.reply(rcode: 2), outcome: .success),
+                response: Self.operationalReply(), outcome: .success),
             plainResult: Self.wireResult(
                 address: "9.9.9.9", outcome: .timeout, transport: .plainDNS, response: nil),
             tierOneFallbackPlan: Self.rungPlanWithDeviceFallback())
@@ -1225,7 +1231,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(latchEpoch: 9),
             tunnelledResult: Self.plannedResult(
-                response: Self.reply(rcode: 2), outcome: .success),
+                response: Self.operationalReply(), outcome: .success),
             plainResult: Self.wireResult(
                 address: "9.9.9.9", outcome: .timeout, transport: .plainDNS, response: nil),
             tierOneFallbackPlan: Self.rungPlanWithDeviceFallback())
@@ -1258,7 +1264,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(latchEpoch: 11),
             tunnelledResult: Self.plannedResult(
-                response: Self.reply(rcode: 2), outcome: .success),
+                response: Self.operationalReply(), outcome: .success),
             tierOneFallbackPlan: Self.dohPlan(endpointHosts: ["one.example"]))
 
         _ = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())
@@ -1348,7 +1354,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRouteProvider: { routes.next() },
             tunnelledResult: Self.plannedResult(
-                response: Self.reply(rcode: 2), outcome: .success),
+                response: Self.operationalReply(), outcome: .success),
             tierOneFallbackPlan: Self.dohPlan(endpointHosts: ["one.example", "two.example"]))
 
         let result = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())
@@ -1374,7 +1380,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
             tunnelledResult: Self.plannedResult(
-                response: Self.reply(rcode: 2), outcome: .success),
+                response: Self.operationalReply(), outcome: .success),
             plainResult: Self.wireResult(
                 address: "9.9.9.9", outcome: .timeout, transport: .plainDNS, response: nil),
             tierOneFallbackPlan: Self.rungPlanWithDeviceFallback())
@@ -1429,7 +1435,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
             tunnelledResult: Self.plannedResult(
-                response: Self.reply(rcode: 2), outcome: .success),
+                response: Self.operationalReply(), outcome: .success),
             // The user's chosen alternative resolver: a datagram left, nothing came back.
             plainResult: Self.wireResult(
                 address: "9.9.9.9", outcome: .timeout, transport: .plainDNS, response: nil),
@@ -1515,7 +1521,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
             tunnelledResult: Self.plannedResult(
-                response: Self.reply(rcode: 2), outcome: .success),
+                response: Self.operationalReply(), outcome: .success),
             plainResult: suppressedSelection,
             // ...and the rung's own device leg answers the name.
             deviceResult: Self.wireResult(
@@ -1556,10 +1562,10 @@ final class ResolverOrchestratorTests: XCTestCase {
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
             tunnelledResult: Self.plannedResult(
-                response: Self.reply(rcode: 2), outcome: .success),
+                response: Self.operationalReply(), outcome: .success),
             plainResult: Self.wireResult(
                 address: "9.9.9.9", outcome: .success, transport: .plainDNS, response: damaged),
-            tierOneFallbackPlan: Self.rungPlanWithDeviceFallback())
+            tierOneFallbackPlan: Self.plainPlan())
 
         let result = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())
 
@@ -1567,10 +1573,28 @@ final class ResolverOrchestratorTests: XCTestCase {
         XCTAssertFalse(
             evidence.ladderServed,
             "a reply the client is handed SERVFAIL for must not disarm the outage cause")
-        XCTAssertEqual(result?.response, Self.reply(rcode: 2),
+        XCTAssertEqual(result?.response, Self.operationalReply(),
             "retain the well-formed T0 failure when the rung offers only malformed bytes")
         XCTAssertEqual(result?.tierOneRung?.outcome, .answered,
             "the selected resolver replied but did not serve the query")
+    }
+
+    func testMatchedMalformedPrimaryMayReachSelectedDeviceFallbackWithoutServiceCredit() throws {
+        var bytes = [UInt8](Self.reply(rcode: 0))
+        bytes[7] = 1
+        let recorder = ExecutorRecorder()
+        let orchestrator = Self.orchestrator(recorder: recorder,
+            egressAllowance: .chainedSplitTunnelMode, tunnelledRoute: try Self.chainedRoute(),
+            tunnelledResult: Self.plannedResult(response: Self.operationalReply(), outcome: .success),
+            plainResult: Self.wireResult(address: "9.9.9.9", outcome: .success,
+                                        transport: .plainDNS, response: Data(bytes)),
+            tierOneFallbackPlan: Self.rungPlanWithDeviceFallback())
+        let result = try XCTUnwrap(resolveUpstreamSync(orchestrator, plan: Self.plainPlan()))
+        XCTAssertEqual(recorder.deviceCallCount, 1)
+        XCTAssertEqual(result.response, ExecutorRecorder.deviceResponse)
+        XCTAssertEqual(result.tierOneSelectionOutcome, .answered)
+        XCTAssertEqual(result.tierEvidence.map(\.outcome), [.answered, .answered, .served])
+        XCTAssertTrue(result.tierOneRung?.ladderServed ?? false)
     }
 
     /// A well-formed error proves a reply arrived, but cannot earn serving credit.
@@ -1581,7 +1605,7 @@ final class ResolverOrchestratorTests: XCTestCase {
                 egressAllowance: .chainedSplitTunnelMode,
                 tunnelledRoute: try Self.chainedRoute(),
                 tunnelledResult: Self.plannedResult(
-                    response: Self.reply(rcode: 2), outcome: .success),
+                    response: Self.operationalReply(), outcome: .success),
                 plainResult: Self.wireResult(
                     address: "9.9.9.9", outcome: .success, transport: .plainDNS,
                     response: Self.reply(rcode: rcode)),
@@ -1607,7 +1631,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
             tunnelledResult: Self.plannedResult(
-                response: Self.reply(rcode: 2), outcome: .success),
+                response: Self.operationalReply(), outcome: .success),
             plainResult: Self.wireResult(
                 address: "9.9.9.9", outcome: .success, transport: .plainDNS,
                 response: Self.reply(rcode: 3)),
@@ -1631,7 +1655,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
             tunnelledResult: Self.plannedResult(
-                response: Self.reply(rcode: 2), outcome: .success),
+                response: Self.operationalReply(), outcome: .success),
             // Every leg of the ladder times out: the selection AND its device fallback.
             plainResult: Self.wireResult(
                 address: "9.9.9.9", outcome: .timeout, transport: .plainDNS, response: nil),
@@ -1668,7 +1692,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
             tunnelledResult: Self.plannedResult(
-                response: Self.reply(rcode: 2), outcome: .success),
+                response: Self.operationalReply(), outcome: .success),
             plainResult: Self.wireResult(
                 address: "9.9.9.9", outcome: .timeout, transport: .plainDNS, response: nil),
             deviceResult: Self.wireResult(
@@ -1698,12 +1722,12 @@ final class ResolverOrchestratorTests: XCTestCase {
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
             tunnelledResult: Self.plannedResult(
-                response: Self.reply(rcode: 2), outcome: .success),
+                response: Self.operationalReply(), outcome: .success),
             plainResult: Self.wireResult(
                 address: "9.9.9.9", outcome: .timeout, transport: .plainDNS, response: nil),
             deviceResult: Self.wireResult(
                 address: "192.168.1.1", outcome: .success, transport: .deviceDNS,
-                response: Self.reply(rcode: 2)),
+                response: Self.operationalReply()),
             tierOneFallbackPlan: Self.rungPlanWithDeviceFallback())
 
         let result = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())
@@ -1734,13 +1758,13 @@ final class ResolverOrchestratorTests: XCTestCase {
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
             tunnelledResult: Self.plannedResult(
-                response: Self.reply(rcode: 2), outcome: .success),
+                response: Self.operationalReply(), outcome: .success),
             plainResult: Self.wireResult(
                 address: "9.9.9.9", outcome: .timeout, transport: .plainDNS, response: nil),
             // A REPLY, not a rescue: the device leg answers SERVFAIL.
             deviceResult: Self.wireResult(
                 address: "192.168.1.1", outcome: .success, transport: .deviceDNS,
-                response: Self.reply(rcode: 2)),
+                response: Self.operationalReply()),
             tierOneFallbackPlan: Self.rungPlanWithDeviceFallback())
 
         let result = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())
@@ -1765,7 +1789,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
             tunnelledResult: Self.plannedResult(
-                response: Self.reply(rcode: 2), outcome: .success),
+                response: Self.operationalReply(), outcome: .success),
             plainResult: Self.wireResult(
                 address: "9.9.9.9", outcome: .success, transport: .plainDNS,
                 response: Self.reply(rcode: 0)),
@@ -1805,7 +1829,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             recorder: ExecutorRecorder(),
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
-            tunnelledResult: Self.plannedResult(response: Self.reply(rcode: 2), outcome: .success),
+            tunnelledResult: Self.plannedResult(response: Self.operationalReply(), outcome: .success),
             tierOneFallbackPlan: Self.deviceDNSPlan())
 
         let result = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())
@@ -1863,7 +1887,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             recorder: recorder,
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
-            tunnelledResult: Self.plannedResult(response: Self.reply(rcode: 2), outcome: .success),
+            tunnelledResult: Self.plannedResult(response: Self.operationalReply(), outcome: .success),
             // The rung reaches the wire and gets nothing back, so T0's SERVFAIL survives the
             // merge and becomes the response the outer branch judges.
             plainResult: DNSResolutionResult(
@@ -1905,7 +1929,7 @@ final class ResolverOrchestratorTests: XCTestCase {
         // never egresses while chained, gate or no gate.
         XCTAssertEqual(recorder.dohCallCount, 0)
         XCTAssertEqual(
-            result?.response, Self.reply(rcode: 2),
+            result?.response, Self.operationalReply(),
             "the chained ladder's own answer completes the resolution")
     }
 
@@ -1918,14 +1942,13 @@ final class ResolverOrchestratorTests: XCTestCase {
     /// `.tunnelInterfaceUnavailable` / `.physicalInterfaceUnavailable`, which fire on a local
     /// interface condition (the startup `virtualInterface` lag, or F2's missing physical pin).
     ///
-    /// Opening the rung on those put DNS on the PHYSICAL interface because of a LOCAL condition,
-    /// for the whole backoff window or the whole connect gap, while the upstream had never been
-    /// asked (adversarial review, PR #590). It is the same error PR #575 fixed one layer up, where
-    /// counting local refusals made the panel blame the peer for queries never sent.
-    func testALocalRefusalOfTierZeroDoesNotOpenThePhysicalRung() throws {
+    /// Explicit split fallback permission is independent of whether the first tier could send.
+    /// The raw T0 evidence stays neutral, so using the selected fallback never blames the peer.
+    func testLocalTierUnavailabilityCanUseAuthorizedFallbackWithoutPeerFailure() throws {
         for outcome: ResolverAttemptOutcome in [
             .backedOff, .socketUnavailable, .tunnelInterfaceUnavailable,
-            .physicalInterfaceUnavailable, .sendFailed,
+            .physicalInterfaceUnavailable, .sendFailed, .invalidAddress, .unsupported,
+            .deviceDNSUnavailable, .tierBudgetExpiredBeforeSend,
         ] {
             let recorder = ExecutorRecorder()
             let orchestrator = Self.orchestrator(
@@ -1933,16 +1956,79 @@ final class ResolverOrchestratorTests: XCTestCase {
                 egressAllowance: .chainedSplitTunnelMode,
                 tunnelledRoute: try Self.chainedRoute(),
                 tunnelledResult: Self.plannedResult(response: nil, outcome: outcome))
+            let result = try XCTUnwrap(resolveUpstreamSync(orchestrator, plan: Self.plainPlan()))
+            XCTAssertEqual(recorder.tunnelledCallCount, 1)
+            XCTAssertEqual(recorder.plainCallCount, 1, "\(outcome) skips to an authorized usable tier")
+            XCTAssertEqual(result.response, ExecutorRecorder.plainResponse)
+            XCTAssertEqual(result.tierEvidence.first?.attemptCount, 0)
+            XCTAssertEqual(result.tierEvidence.first?.outcome, .notAttempted)
+            XCTAssertNil(result.tierEvidence.first?.failureReason)
+        }
+    }
 
-            let result = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())
+    func testStoppedExpiredExhaustedOrUnmatchedTierCannotMultiplyFallbackWork() throws {
+        for outcome: ResolverAttemptOutcome in [
+            .refusedAfterLifecycleEnded, .refusedAfterLatchReplaced, .expiredBeforeSend,
+            .resolverPortUnavailable, .resolverCapacityUnavailable, .refusedByEgressPolicy,
+            .mismatchedResponse, .unexpectedSourceResponse,
+        ] {
+            let recorder = ExecutorRecorder()
+            let orchestrator = Self.orchestrator(
+                recorder: recorder, egressAllowance: .chainedSplitTunnelMode,
+                tunnelledRoute: try Self.chainedRoute(),
+                tunnelledResult: Self.plannedResult(response: nil, outcome: outcome))
+            _ = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())
+            XCTAssertEqual(recorder.plainCallCount, 0, "\(outcome)")
+        }
+    }
 
-            XCTAssertEqual(recorder.tunnelledCallCount, 1, "T0 is still consulted")
-            XCTAssertEqual(
-                recorder.plainCallCount, 0,
-                "\(outcome) never reached the wire — the upstream was not asked, so it is no "
-                    + "evidence the upstream declined")
-            XCTAssertNil(result?.response, "T0's own non-answer stands and fails closed")
-            XCTAssertNil(result?.tierOneRung, "and no rung evidence is fabricated")
+    func testLateTierZeroReplyCannotQueryAnotherAuthority() throws {
+        for context in [DNSFallbackQueryContext.disabled, Self.portalContext] {
+            let recorder = ExecutorRecorder()
+            let orchestrator = Self.orchestrator(
+                recorder: recorder, egressAllowance: .chainedSplitTunnelMode,
+                tunnelledRoute: try Self.chainedRoute(),
+                tunnelledResult: Self.plannedResult(response: nil, outcome: .replyAfterDeadline),
+                tierOneFallbackPlan: Self.rungPlanWithDeviceFallback())
+
+            let result = try XCTUnwrap(resolveUpstreamSync(orchestrator, plan: Self.plainPlan(),
+                query: Self.queryPacket(host: "deltawifi.com"), context: context))
+
+            XCTAssertEqual(recorder.begunTiers, [.tierZero])
+            XCTAssertEqual(recorder.tunnelledCallCount, 1)
+            XCTAssertEqual(recorder.plainCallCount + recorder.deviceCallCount + recorder.dohCallCount, 0,
+                "a withheld late reply may contain a terminal negative or policy block")
+            XCTAssertNil(result.response)
+            XCTAssertEqual(result.attempts.map(\.outcome), [.replyAfterDeadline])
+            XCTAssertEqual(result.tierEvidence.map(\.outcome), [.answered])
+            XCTAssertNil(result.tierOneRung)
+            XCTAssertFalse(result.isWorthRetryingBeforeTheWire)
+        }
+    }
+
+    func testLateTierOneReplyCannotQueryAnotherAuthority() throws {
+        for context in [DNSFallbackQueryContext.disabled, Self.portalContext] {
+            let recorder = ExecutorRecorder()
+            let plan = Self.dohPlan(endpointHosts: ["one.example", "two.example"],
+                shouldFallbackToDeviceDNS: true)
+            let orchestrator = Self.orchestrator(recorder: recorder, dohResults: [
+                .init(response: nil, outcome: .replyAfterDeadline),
+                .init(response: Self.reply(rcode: 0, host: "deltawifi.com", address: true), outcome: .success)
+            ])
+
+            let result = try XCTUnwrap(resolveUpstreamSync(orchestrator, plan: plan,
+                query: Self.queryPacket(host: "deltawifi.com"), context: context))
+
+            XCTAssertEqual(recorder.begunTiers, [.tierOne])
+            XCTAssertEqual(recorder.dohCallCount, 1,
+                "deadline settlement must stop endpoint failover as well as the configured T2")
+            XCTAssertEqual(recorder.deviceCallCount, 0)
+            XCTAssertNil(result.response)
+            XCTAssertEqual(result.attempts.map(\.outcome), [.replyAfterDeadline])
+            XCTAssertEqual(result.tierEvidence.map(\.tier), [.tierOne])
+            XCTAssertEqual(result.tierEvidence.map(\.outcome), [.answered])
+            XCTAssertFalse(result.deviceDNSFallbackAttempted)
+            XCTAssertFalse(result.isWorthRetryingBeforeTheWire)
         }
     }
 
@@ -1969,7 +2055,7 @@ final class ResolverOrchestratorTests: XCTestCase {
     /// The client receives the upstream's real failure, not a fallback answer.
     func testAFullTunnelNeverRunsTheRung() throws {
         let recorder = ExecutorRecorder()
-        let servfail = Self.reply(rcode: 2)
+        let servfail = Self.operationalReply()
         let orchestrator = Self.orchestrator(
             recorder: recorder,
             egressAllowance: .chainedMode,
@@ -2027,7 +2113,7 @@ final class ResolverOrchestratorTests: XCTestCase {
     /// than a synthesized one, and a failed rung does not erase it.
     func testTheRungKeepsTierZerosAttemptsAndItsAnswerWhenNothingServed() throws {
         let recorder = ExecutorRecorder()
-        let servfail = Self.reply(rcode: 2)
+        let servfail = Self.operationalReply()
         let orchestrator = Self.orchestrator(
             recorder: recorder,
             egressAllowance: .chainedSplitTunnelMode,
@@ -2128,7 +2214,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             recorder: recorder,
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
-            tunnelledResult: Self.plannedResult(response: Self.reply(rcode: 2), outcome: .success))
+            tunnelledResult: Self.plannedResult(response: Self.operationalReply(), outcome: .success))
 
         _ = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())
 
@@ -2154,7 +2240,7 @@ final class ResolverOrchestratorTests: XCTestCase {
     func testATierOneServerFailureDoesNotDisplaceTierZero() throws {
         for rcode: UInt8 in [2, 5] {
             let recorder = ExecutorRecorder()
-            let plannedFailure = Self.reply(rcode: 2)
+            let plannedFailure = Self.operationalReply()
             let orchestrator = Self.orchestrator(
                 recorder: recorder,
                 egressAllowance: .chainedSplitTunnelMode,
@@ -2275,7 +2361,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             recorder: recorder,
             egressAllowance: .chainedSplitTunnelMode,
             tunnelledRoute: try Self.chainedRoute(),
-            tunnelledResult: Self.plannedResult(response: Self.reply(rcode: 2), outcome: .success),
+            tunnelledResult: Self.plannedResult(response: Self.operationalReply(), outcome: .success),
             tierOneFallbackPlan: Self.deviceDNSPlan())
 
         let result = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())
@@ -2296,7 +2382,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             recorder: recorder,
             egressAllowance: .chainedMode,
             tunnelledRoute: try Self.chainedRoute(),
-            tunnelledResult: Self.plannedResult(response: Self.reply(rcode: 2), outcome: .success),
+            tunnelledResult: Self.plannedResult(response: Self.operationalReply(), outcome: .success),
             tierOneFallbackPlan: Self.deviceDNSPlan())
 
         _ = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())
@@ -2311,7 +2397,7 @@ final class ResolverOrchestratorTests: XCTestCase {
     }
 
     func testDeviceDNSPrimaryFallsBackToEncryptedWhenWedged() {
-        let dohResponse = Data([0xCC])
+        let dohResponse = Self.reply(rcode: 0)
         let box = ResultBox()
 
         let orchestrator = ResolverOrchestrator(executors: ResolverOrchestrator.Executors(
@@ -2374,7 +2460,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             encryptedFallbackEndpoints: [endpoint]
         )
 
-        orchestrator.resolveUpstream(Data([0x01, 0x02]), plan: plan) { box.store($0) }
+        orchestrator.resolveUpstream(query, plan: plan) { box.store($0) }
 
         // Device primary wedged → encrypted (Quad9 DoH) fallback carries the query.
         // The last recorded attempt is the Quad9 endpoint, proving DoH was hit.
@@ -2420,7 +2506,7 @@ final class ResolverOrchestratorTests: XCTestCase {
         // verdict (DNSSEC validation / policy). The device-DNS fallback contract is
         // "no response only" — retrying such a reply on the less-filtered Device DNS
         // would change/leak the answer, so it must pass straight through.
-        let refusedReply = Data([0x12, 0x34, 0x80, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        let refusedReply = Self.reply(rcode: 2)
         let recorder = ExecutorRecorder()
         let orchestrator = Self.orchestrator(
             recorder: recorder,
@@ -2475,8 +2561,8 @@ final class ResolverOrchestratorTests: XCTestCase {
                     tunnelledResult: Self.plannedResult(response: reply, outcome: .success))
                 _ = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())
                 XCTAssertEqual(recorder.tunnelledCallCount, 1)
-                XCTAssertEqual(recorder.plainCallCount, split && code != 0 && code != 3 ? 1 : 0,
-                               "RCODE \(code), split \(split)")
+                XCTAssertEqual(recorder.plainCallCount, 0,
+                               "Ambiguous RCODE \(code), split \(split) cannot authorize a second view")
             }
         }
     }
@@ -2495,13 +2581,13 @@ final class ResolverOrchestratorTests: XCTestCase {
     }
 
     func testStaleDeviceDNSRefusedReplyTriggersEncryptedFallback() {
-        let dohResponse = Data([0xDD])
+        let dohResponse = Self.reply(rcode: 0)
         let box = ResultBox()
 
         // A reachable-but-stale Device-DNS resolver answers with REFUSED (rcode 5):
         // a non-nil wire packet with a `.success` attempt outcome. The fallback guard
         // must treat this as a failure, not hand the useless reply back to the client.
-        let refusedReply = Data([0x12, 0x34, 0x80, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        let refusedReply = Self.reply(rcode: 5)
 
         let orchestrator = ResolverOrchestrator(executors: ResolverOrchestrator.Executors(
             isEndpointBackedOff: { _ in false },
@@ -2566,7 +2652,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             treatsResolverRejectionAsFallbackTrigger: true
         )
 
-        orchestrator.resolveUpstream(Data([0x12, 0x34, 0x01, 0x00]), plan: plan) { box.store($0) }
+        orchestrator.resolveUpstream(query, plan: plan) { box.store($0) }
 
         // The REFUSED reply is discarded in favor of the encrypted fallback answer.
         XCTAssertEqual(box.value?.response, dohResponse)
@@ -2580,7 +2666,7 @@ final class ResolverOrchestratorTests: XCTestCase {
         // authoritative per-domain verdict (a managed-network block / DNSSEC failure).
         // It must pass straight through — not be re-asked on the encrypted fallback,
         // which would bypass the verdict and leak the lookup to Quad9.
-        let refusedReply = Data([0x12, 0x34, 0x80, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        let refusedReply = Self.reply(rcode: 5)
         let box = ResultBox()
 
         let orchestrator = ResolverOrchestrator(executors: ResolverOrchestrator.Executors(
@@ -2645,7 +2731,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             treatsResolverRejectionAsFallbackTrigger: false
         )
 
-        orchestrator.resolveUpstream(Data([0x12, 0x34, 0x01, 0x00]), plan: plan) { box.store($0) }
+        orchestrator.resolveUpstream(query, plan: plan) { box.store($0) }
 
         XCTAssertEqual(box.value?.response, refusedReply)
         XCTAssertEqual(box.value?.transport, .deviceDNS)
@@ -2719,12 +2805,12 @@ final class ResolverOrchestratorTests: XCTestCase {
             encryptedFallbackEndpoints: [endpoint]
         )
 
-        orchestrator.resolveUpstream(Data([0x01, 0x02]), plan: plan) { box.store($0) }
+        orchestrator.resolveUpstream(query, plan: plan) { box.store($0) }
 
         XCTAssertEqual(box.value?.response, Self.reply(rcode: 0))
         XCTAssertTrue(box.value?.usedEncryptedFallback ?? false)
         XCTAssertEqual(recorder.recoveryLaunchCount, 1)
-        orchestrator.resolveUpstream(Data([0x01, 0x02]), plan: plan) { box.store($0) }
+        orchestrator.resolveUpstream(query, plan: plan) { box.store($0) }
         // Further queries in the same recovery interval retain the ordinary backoff.
         XCTAssertNil(box.value?.response)
         XCTAssertFalse(box.value?.usedEncryptedFallback ?? true)
@@ -2817,18 +2903,424 @@ final class ResolverOrchestratorTests: XCTestCase {
         XCTAssertEqual(recorder.dohCallCount, 0)
     }
 
+    func testPortalNegativeCanReachSelectedDeviceDNSInDNSOnlyAndSplitModes() throws {
+        for host in ["deltawifi.com", "wifi.delta.com"] {
+            for type: UInt16 in [1, 28] {
+                for code: UInt8 in [0, 3] {
+                    for chained in [false, true] {
+                        let query = Self.queryPacket(host: host, type: type)
+                        let negative = Self.reply(rcode: code, host: host, type: type)
+                        let answer = Self.reply(rcode: 0, host: host, type: type, address: true)
+                        let recorder = ExecutorRecorder()
+                        let plan = Self.dohPlan(endpointHosts: ["one.example"], shouldFallbackToDeviceDNS: true)
+                        let orchestrator = Self.orchestrator(
+                            recorder: recorder, dohResults: [.init(response: negative, outcome: .success)],
+                            egressAllowance: chained ? .chainedSplitTunnelMode : .dnsOnlyMode,
+                            tunnelledRoute: chained ? try Self.chainedRoute() : nil,
+                            tunnelledResult: Self.plannedResult(response: negative, outcome: .success),
+                            deviceResult: Self.wireResult(address: "192.168.1.1", outcome: .success,
+                                transport: .deviceDNS, response: answer), tierOneFallbackPlan: plan)
+                        let result = try XCTUnwrap(resolveUpstreamSync(orchestrator, plan: plan,
+                            query: query, context: Self.portalContext))
+                        XCTAssertEqual(result.response, answer)
+                        XCTAssertEqual(recorder.dohCallCount, 1)
+                        XCTAssertEqual(recorder.deviceCallCount, 1)
+                        XCTAssertEqual(recorder.tunnelledCallCount, chained ? 1 : 0)
+                        XCTAssertTrue(result.deviceDNSFallbackSucceeded)
+                        XCTAssertEqual(result.tierEvidence.map(\.tier), chained ? [.tierZero, .tierOne, .tierTwo] : [.tierOne, .tierTwo])
+                        XCTAssertTrue(result.tierEvidence.allSatisfy { $0.outcome == .served },
+                            "A legitimate negative is service evidence for its own resolver")
+                    }
+                }
+            }
+        }
+    }
+
+    func testPortalNegativeStopsAtAnIntermediateSelectedTierCompletingTheAddress() throws {
+        let host = "deltawifi.com"
+        let query = Self.queryPacket(host: host)
+        let answer = Self.reply(rcode: 0, host: host, address: true)
+        let recorder = ExecutorRecorder()
+        let plan = Self.dohPlan(endpointHosts: ["one.example"], shouldFallbackToDeviceDNS: true)
+        let orchestrator = Self.orchestrator(
+            recorder: recorder, dohResults: [.init(response: answer, outcome: .success)],
+            egressAllowance: .chainedSplitTunnelMode, tunnelledRoute: try Self.chainedRoute(),
+            tunnelledResult: Self.plannedResult(response: Self.reply(rcode: 0, host: host), outcome: .success),
+            tierOneFallbackPlan: plan)
+        let result = try XCTUnwrap(resolveUpstreamSync(orchestrator, plan: plan,
+            query: query, context: Self.portalContext))
+        XCTAssertEqual(result.response, answer)
+        XCTAssertEqual(result.transport, .dnsOverHTTPS)
+        XCTAssertEqual(recorder.dohCallCount, 1)
+        XCTAssertEqual(recorder.deviceCallCount, 0)
+        XCTAssertFalse(result.deviceDNSFallbackSucceeded)
+        XCTAssertEqual(result.tierEvidence.map(\.tier), [.tierZero, .tierOne])
+    }
+
+    func testFailedPortalRescuePreservesOriginalNegativeAndRawTierEvidence() throws {
+        let host = "wifi.delta.com"
+        let query = Self.queryPacket(host: host)
+        let original = Self.reply(rcode: 3, host: host)
+        for response in [nil, Self.reply(rcode: 0, host: host), Self.reply(rcode: 2, host: host)] {
+            let recorder = ExecutorRecorder()
+            let plan = Self.dohPlan(endpointHosts: ["one.example"], shouldFallbackToDeviceDNS: true)
+            let orchestrator = Self.orchestrator(
+                recorder: recorder,
+                dohResults: [.init(response: Self.reply(rcode: 0, host: host), outcome: .success)],
+                egressAllowance: .chainedSplitTunnelMode, tunnelledRoute: try Self.chainedRoute(),
+                tunnelledResult: Self.plannedResult(response: original, outcome: .success),
+                deviceResult: Self.wireResult(address: "192.168.1.1",
+                    outcome: response == nil ? .timeout : .success, transport: .deviceDNS, response: response),
+                tierOneFallbackPlan: plan)
+            let result = try XCTUnwrap(resolveUpstreamSync(orchestrator, plan: plan,
+                query: query, context: Self.portalContext))
+            XCTAssertEqual(result.response, original)
+            XCTAssertEqual(result.successfulResolverAddress, "10.64.0.1")
+            XCTAssertEqual(result.selectedResponseTier, .tierZero)
+            XCTAssertEqual(result.tierEvidence.first?.outcome, .served)
+            XCTAssertTrue(result.deviceDNSFallbackAttempted)
+            XCTAssertFalse(result.deviceDNSFallbackSucceeded)
+            XCTAssertEqual(recorder.deviceCallCount, 1)
+        }
+    }
+
+    func testOrdinaryAndPrivateNegativesStayTerminalWithPortalContext() throws {
+        for host in ["ordinary.example", "private.tailnet.example"] {
+            let recorder = ExecutorRecorder()
+            let negative = Self.reply(rcode: 3, host: host)
+            let orchestrator = Self.orchestrator(
+                recorder: recorder, egressAllowance: .chainedSplitTunnelMode,
+                tunnelledRoute: try Self.chainedRoute(),
+                tunnelledResult: Self.plannedResult(response: negative, outcome: .success),
+                tierOneFallbackPlan: Self.rungPlanWithDeviceFallback())
+            let result = resolveUpstreamSync(orchestrator, plan: Self.plainPlan(),
+                query: Self.queryPacket(host: host), context: Self.portalContext)
+            XCTAssertEqual(result?.response, negative)
+            XCTAssertEqual(recorder.plainCallCount + recorder.deviceCallCount, 0)
+        }
+    }
+
+    func testPortalRescueStillRequiresEnabledPhysicalLadderAndFreshContext() throws {
+        let host = "deltawifi.com"
+        let negative = Self.reply(rcode: 0, host: host)
+        for (allowance, context, ladder) in [
+            (ResolverOrchestrator.EgressAllowance.chainedMode, Self.portalContext, Self.rungPlanWithDeviceFallback()),
+            (.chainedSplitTunnelMode, DNSFallbackQueryContext.disabled, Self.rungPlanWithDeviceFallback()),
+            (.chainedSplitTunnelMode, Self.portalContext, Self.plainPlan()),
+        ] {
+            let recorder = ExecutorRecorder()
+            let orchestrator = Self.orchestrator(
+                recorder: recorder, egressAllowance: allowance, tunnelledRoute: try Self.chainedRoute(),
+                tunnelledResult: Self.plannedResult(response: negative, outcome: .success),
+                tierOneFallbackPlan: ladder)
+            let result = resolveUpstreamSync(orchestrator, plan: Self.plainPlan(),
+                query: Self.queryPacket(host: host), context: context)
+            XCTAssertEqual(result?.response, negative)
+            XCTAssertEqual(recorder.plainCallCount + recorder.deviceCallCount, 0)
+        }
+    }
+
+    func testOperationalErrorsRequireCredibleEvidenceAtBothTierTransitions() throws {
+        for ede: UInt16? in [nil, 6, 15, 23] {
+            let response = Self.reply(rcode: 2, ede: ede)
+            for chained in [false, true] {
+                let recorder = ExecutorRecorder()
+                let plan = Self.dohPlan(endpointHosts: ["one.example"], shouldFallbackToDeviceDNS: true)
+                let orchestrator = Self.orchestrator(
+                    recorder: recorder, dohResults: [.init(response: response, outcome: .success)],
+                    egressAllowance: chained ? .chainedSplitTunnelMode : .dnsOnlyMode,
+                    tunnelledRoute: chained ? try Self.chainedRoute() : nil,
+                    tunnelledResult: Self.plannedResult(response: response, outcome: .success),
+                    tierOneFallbackPlan: Self.plainPlan())
+                _ = resolveUpstreamSync(orchestrator, plan: plan)
+                XCTAssertEqual(chained ? recorder.plainCallCount : recorder.deviceCallCount,
+                    ede == 23 ? 1 : 0, "EDE \(String(describing: ede)), chained \(chained)")
+            }
+        }
+    }
+
+    func testWholeLookupExpiryOnPrimaryCannotEnterDeviceFallback() {
+        for outcome: ResolverAttemptOutcome in [.expiredBeforeSend, .refusedAfterLifecycleEnded,
+                                                .refusedAfterLatchReplaced, .resolverPortUnavailable, .resolverCapacityUnavailable] {
+            let recorder = ExecutorRecorder()
+            let orchestrator = Self.orchestrator(recorder: recorder,
+                dohResults: [.init(response: nil, outcome: .timeout)],
+                plainResult: Self.wireResult(address: "9.9.9.9", outcome: outcome,
+                                            transport: .plainDNS, response: nil))
+            _ = resolveUpstreamSync(orchestrator, plan: Self.rungPlanWithDeviceFallback())
+            XCTAssertEqual(recorder.deviceCallCount, 0, "\(outcome)")
+        }
+    }
+
+    func testMismatchedFallbackPacketCannotDisplaceEarlierUpstreamError() throws {
+        let original = Self.operationalReply()
+        let mismatched = Self.reply(rcode: 0, host: "other.example", address: true)
+        let recorder = ExecutorRecorder()
+        let orchestrator = Self.orchestrator(
+            recorder: recorder, egressAllowance: .chainedSplitTunnelMode,
+            tunnelledRoute: try Self.chainedRoute(),
+            tunnelledResult: Self.plannedResult(response: original, outcome: .success),
+            plainResult: Self.wireResult(address: "9.9.9.9", outcome: .success,
+                                        transport: .plainDNS, response: mismatched))
+        let result = resolveUpstreamSync(orchestrator, plan: Self.plainPlan())
+        XCTAssertEqual(recorder.plainCallCount, 1)
+        XCTAssertEqual(result?.response, original)
+        XCTAssertFalse(result?.tierOneRung?.ladderServed ?? true)
+    }
+
+    func testDeviceTierOutageCannotUnlockAmbiguousTierZeroErrors() throws {
+        for code: UInt8 in [2, 5] {
+            let recorder = ExecutorRecorder()
+            let original = Self.reply(rcode: code)
+            let plan = DNSResolverRuntimePlan(transport: .deviceDNS, plainAddresses: ["192.168.1.1"],
+                dohEndpoints: [], dotEndpoints: [], doqEndpoints: [], cacheIdentifier: "wedged-device",
+                deviceDNSFallbackAddresses: [], shouldFallbackToDeviceDNS: false,
+                usesDeviceDNSFallbackMode: false, shouldFallbackToEncrypted: true,
+                encryptedFallbackEndpoints: [DNSResolverRuntimePlan.defaultEncryptedFallbackEndpoint],
+                treatsResolverRejectionAsFallbackTrigger: true)
+            let orchestrator = Self.orchestrator(recorder: recorder,
+                egressAllowance: .chainedSplitTunnelMode, tunnelledRoute: try Self.chainedRoute(),
+                tunnelledResult: Self.plannedResult(response: original, outcome: .success),
+                tierOneFallbackPlan: plan)
+            let result = resolveUpstreamSync(orchestrator, plan: plan)
+            XCTAssertEqual(result?.response, original)
+            XCTAssertEqual(recorder.deviceCallCount + recorder.dohCallCount, 0)
+        }
+    }
+
+    func testTypedInvalidFallbackNeverBecomesClientAnswerOrServiceEvidence() throws {
+        var shortAddress = [UInt8](Self.reply(rcode: 0, address: true))
+        shortAddress[shortAddress.count - 5] = 3
+        shortAddress.removeLast()
+        for invalid in [Data(shortAddress), Self.reply(rcode: 3, address: true)] {
+            let recorder = ExecutorRecorder()
+            let original = Self.operationalReply()
+            let orchestrator = Self.orchestrator(recorder: recorder,
+                egressAllowance: .chainedSplitTunnelMode, tunnelledRoute: try Self.chainedRoute(),
+                tunnelledResult: Self.plannedResult(response: original, outcome: .success),
+                plainResult: Self.wireResult(address: "9.9.9.9", outcome: .success,
+                                            transport: .plainDNS, response: invalid))
+            let result = try XCTUnwrap(resolveUpstreamSync(orchestrator, plan: Self.plainPlan()))
+            XCTAssertEqual(result.response, original)
+            XCTAssertEqual(result.tierOneSelectionOutcome, .answered)
+            XCTAssertEqual(result.tierEvidence.last?.outcome, .answered)
+            XCTAssertFalse(result.tierOneRung?.ladderServed ?? true)
+            let primary = Self.orchestrator(recorder: ExecutorRecorder(), plainResult: Self.wireResult(
+                address: "9.9.9.9", outcome: .success, transport: .plainDNS, response: invalid))
+            XCTAssertNil(resolveUpstreamSync(primary, plan: Self.plainPlan())?.response)
+            let box = ResultBox()
+            primary.resolvePrimaryUpstream(query, plan: Self.plainPlan()) { box.store($0) }
+            XCTAssertNil(box.value?.response)
+        }
+    }
+
+    func testFailedTruncatedPortalFallbackDoesNotMarkRetainedNegativeAsTruncated() {
+        let host = "deltawifi.com"
+        let query = Self.queryPacket(host: host)
+        let negative = Self.reply(rcode: 0, host: host)
+        let fallback = DNSResolutionResult(response: nil, successfulResolverAddress: nil,
+            attempts: [.init(address: "192.168.1.1", outcome: .truncatedAnswer, transport: .deviceDNS)],
+            transport: .deviceDNS, udpTruncated: true,
+            tcpFallbackAttempted: true, tcpFallbackSucceeded: false)
+        let orchestrator = Self.orchestrator(recorder: ExecutorRecorder(),
+            dohResults: [.init(response: negative, outcome: .success)], deviceResult: fallback)
+        let result = resolveUpstreamSync(orchestrator,
+            plan: Self.dohPlan(endpointHosts: ["one.example"], shouldFallbackToDeviceDNS: true),
+            query: query, context: Self.portalContext)
+        XCTAssertEqual(result?.response, negative)
+        XCTAssertFalse(result?.udpTruncated ?? true)
+        XCTAssertTrue(result?.tcpFallbackAttempted ?? false)
+        XCTAssertFalse(result?.deviceDNSFallbackSucceeded ?? true)
+    }
+
+    func testSelectedPlainTierTwoCarriesItsTCPActivityAndSelectedResponseFlags() throws {
+        let answer = Self.reply(rcode: 0, address: true)
+        let fallback = DNSResolutionResult(response: answer, successfulResolverAddress: "9.9.9.9",
+            attempts: [.init(address: "9.9.9.9", outcome: .success, usedTCP: true)],
+            transport: .plainDNS, udpTruncated: true,
+            tcpFallbackAttempted: true, tcpFallbackSucceeded: true)
+        let plan = DNSResolverRuntimePlan(transport: .deviceDNS, plainAddresses: ["192.168.1.1"],
+            dohEndpoints: [], dotEndpoints: [], doqEndpoints: [], cacheIdentifier: "device-plain",
+            deviceDNSFallbackAddresses: [], shouldFallbackToDeviceDNS: false,
+            usesDeviceDNSFallbackMode: false, shouldFallbackToEncrypted: true,
+            encryptedFallback: DNSResolverFallbackPlan(Self.plainPlan()))
+        let orchestrator = Self.orchestrator(recorder: ExecutorRecorder(), plainResult: fallback,
+            deviceResult: Self.wireResult(address: "192.168.1.1", outcome: .timeout,
+                                         transport: .deviceDNS, response: nil))
+        let result = try XCTUnwrap(resolveUpstreamSync(orchestrator, plan: plan))
+        XCTAssertEqual(result.response, answer)
+        XCTAssertTrue(result.udpTruncated)
+        XCTAssertTrue(result.tcpFallbackAttempted)
+        XCTAssertTrue(result.tcpFallbackSucceeded)
+        XCTAssertEqual(result.transport, .plainDNS)
+    }
+
+    func testBeforeWireRetryCannotRepeatAnAlreadyAttemptedFallbackLadder() throws {
+        for chained in [false, true] {
+            let recorder = ExecutorRecorder()
+            let unavailable = Self.wireResult(address: "9.9.9.9", outcome: .sendFailed,
+                                              transport: .plainDNS, response: nil)
+            let orchestrator = Self.orchestrator(recorder: recorder,
+                dohResults: [.init(response: nil, outcome: .sendFailed)],
+                egressAllowance: chained ? .chainedSplitTunnelMode : .dnsOnlyMode,
+                tunnelledRoute: chained ? try Self.chainedRoute() : nil,
+                tunnelledResult: Self.plannedResult(response: nil, outcome: .sendFailed),
+                plainResult: unavailable,
+                deviceResult: Self.wireResult(address: "192.168.1.1", outcome: .sendFailed,
+                                             transport: .deviceDNS, response: nil),
+                tierOneFallbackPlan: Self.plainPlan())
+            let plan = chained ? Self.plainPlan()
+                : Self.dohPlan(endpointHosts: ["one.example"], shouldFallbackToDeviceDNS: true)
+            let result = try XCTUnwrap(resolveUpstreamSync(orchestrator, plan: plan))
+            XCTAssertTrue(result.wasRefusedBeforeTheWire)
+            XCTAssertEqual(result.tierEvidence.count, 2)
+            XCTAssertFalse(result.isWorthRetryingBeforeTheWire,
+                "The whole fallback ladder has already consumed its per-tier admission")
+        }
+    }
+
+    func testDNSOnlyOrdinaryDeviceQueriesContinueWhenCaptureFreshnessIsUnproven() throws {
+        let recorder = ExecutorRecorder()
+        let orchestrator = Self.orchestrator(recorder: recorder)
+        let result = try XCTUnwrap(resolveUpstreamSync(orchestrator,
+            plan: Self.deviceDNSPlan(), context: Self.portalContextWithoutCurrentCapture))
+        XCTAssertEqual(recorder.deviceCallCount, 1)
+        XCTAssertEqual(recorder.lastDeviceAddresses, ["192.168.1.1"])
+        XCTAssertEqual(result.response, ExecutorRecorder.deviceResponse)
+        XCTAssertEqual(result.tierEvidence.map(\.outcome), [.served])
+        XCTAssertFalse(result.deviceDNSFallbackAttempted)
+    }
+
+    func testStaleCaptureNeverAuthorizesASecondViewOfDeltaNegatives() throws {
+        for host in ["deltawifi.com", "wifi.delta.com"] {
+            for code: UInt8 in [0, 3] {
+                for chained in [false, true] {
+                    let recorder = ExecutorRecorder()
+                    let negative = Self.reply(rcode: code, host: host)
+                    let plan = Self.dohPlan(endpointHosts: ["one.example"], shouldFallbackToDeviceDNS: true)
+                    let orchestrator = Self.orchestrator(recorder: recorder,
+                        dohResults: [.init(response: negative, outcome: .success)],
+                        egressAllowance: chained ? .chainedSplitTunnelMode : .dnsOnlyMode,
+                        tunnelledRoute: chained ? try Self.chainedRoute() : nil,
+                        tunnelledResult: Self.plannedResult(response: negative, outcome: .success),
+                        tierOneFallbackPlan: Self.deviceDNSPlan())
+                    let result = try XCTUnwrap(resolveUpstreamSync(orchestrator, plan: plan,
+                        query: Self.queryPacket(host: host), context: Self.portalContextWithoutCurrentCapture))
+                    XCTAssertEqual(result.response, negative)
+                    XCTAssertEqual(recorder.deviceCallCount, 0)
+                    XCTAssertEqual(recorder.plainCallCount, 0)
+                    XCTAssertEqual(recorder.dohCallCount, chained ? 0 : 1)
+                    XCTAssertEqual(result.tierEvidence.count, 1)
+                    XCTAssertEqual(result.tierEvidence.first?.outcome, .served)
+                }
+            }
+        }
+    }
+
+    func testOperationalFailureRetainsExistingSelectedDeviceExecutionWithoutPortalFreshness() throws {
+        for chained in [false, true] {
+            let recorder = ExecutorRecorder()
+            let plan = Self.dohPlan(endpointHosts: ["one.example"], shouldFallbackToDeviceDNS: true)
+            let orchestrator = Self.orchestrator(recorder: recorder,
+                dohResults: [.init(response: nil, outcome: .timeout)],
+                egressAllowance: chained ? .chainedSplitTunnelMode : .dnsOnlyMode,
+                tunnelledRoute: chained ? try Self.chainedRoute() : nil,
+                tunnelledResult: Self.plannedResult(response: nil, outcome: .timeout),
+                tierOneFallbackPlan: Self.deviceDNSPlan())
+            let result = try XCTUnwrap(resolveUpstreamSync(orchestrator, plan: plan,
+                context: Self.portalContextWithoutCurrentCapture))
+            XCTAssertEqual(recorder.deviceCallCount, 1)
+            XCTAssertEqual(result.response, ExecutorRecorder.deviceResponse)
+            XCTAssertEqual(result.tierEvidence.map(\.outcome), [.failure, .served])
+        }
+    }
+
+    private static var portalContextWithoutCurrentCapture: DNSFallbackQueryContext {
+        DNSFallbackQueryContext(portalRescueEnabled: true, isSatisfiedWiFi: true,
+            hasEnabledDeviceDNSTier: true, hasCurrentDeviceDNSCapture: false,
+            permitsPhysicalDeviceDNS: true, permittedPortalHosts: DNSPortalTierFallback.registeredHosts)
+    }
+
+    /// A canonical T2 cannot acquire a second T2 execution leg, even if a malformed runtime
+    /// snapshot carries a lower-tier flag. Giving it a new budget would conceal the tier error.
+    func testAlreadySelectedTierTwoCannotExecuteADuplicateDeviceFallbackLeg() throws {
+        let recorder = ExecutorRecorder()
+        let plan = DNSResolverRuntimePlan(transport: .dnsOverHTTPS, plainAddresses: ["9.9.9.9"],
+            dohEndpoints: Self.dohPlan(endpointHosts: ["one.example"]).dohEndpoints,
+            dotEndpoints: [], doqEndpoints: [], cacheIdentifier: "malformed-terminal-tier-two",
+            deviceDNSFallbackAddresses: ["192.168.1.1"], shouldFallbackToDeviceDNS: true,
+            usesDeviceDNSFallbackMode: false, configuredPrimaryTier: .tierTwo)
+        let orchestrator = Self.orchestrator(recorder: recorder,
+            dohResults: [.init(response: nil, outcome: .timeout)])
+        let result = try XCTUnwrap(resolveUpstreamSync(orchestrator, plan: plan))
+        XCTAssertEqual(recorder.begunTiers, [.tierTwo])
+        XCTAssertEqual(recorder.dohCallCount, 1)
+        XCTAssertEqual(recorder.deviceCallCount, 0)
+        XCTAssertNil(result.response)
+        XCTAssertEqual(result.tierEvidence.map(\.tier), [.tierTwo])
+    }
+
+    func testPromotedDeviceTierTwoCannotExecuteADuplicateAlternativeFallbackLeg() throws {
+        let recorder = ExecutorRecorder()
+        let plan = DNSResolverRuntimePlan(transport: .deviceDNS, plainAddresses: ["192.168.1.1"],
+            dohEndpoints: [], dotEndpoints: [], doqEndpoints: [], cacheIdentifier: "malformed-promoted-tier-two",
+            deviceDNSFallbackAddresses: [], shouldFallbackToDeviceDNS: false,
+            usesDeviceDNSFallbackMode: true, shouldFallbackToEncrypted: true,
+            encryptedFallback: DNSResolverFallbackPlan(Self.dohPlan(endpointHosts: ["one.example"])))
+        let orchestrator = Self.orchestrator(recorder: recorder,
+            dohResults: [.init(response: Self.reply(rcode: 0, address: true), outcome: .success)],
+            deviceResult: Self.wireResult(address: "192.168.1.1", outcome: .timeout,
+                                         transport: .deviceDNS, response: nil))
+        let result = try XCTUnwrap(resolveUpstreamSync(orchestrator, plan: plan))
+        XCTAssertEqual(recorder.begunTiers, [.tierTwo])
+        XCTAssertEqual(recorder.deviceCallCount, 1)
+        XCTAssertEqual(recorder.dohCallCount, 0)
+        XCTAssertNil(result.response)
+        XCTAssertEqual(result.tierEvidence.map(\.tier), [.tierTwo])
+    }
+
+    func testNormalizedSoleOrPromotedTierTwoHasNoLowerConfiguredExecutionLeg() throws {
+        for selections: [DNSResolutionSelection] in [
+            [.init(id: DNSResolverPreset.quad9UnfilteredDoH.id, isEnabled: false), .init(id: DNSResolverPreset.device.id)],
+            [.init(id: DNSResolverPreset.device.id, isEnabled: false), .init(id: DNSResolverPreset.cloudflareDoH.id)],
+            [.init(id: DNSResolverPreset.quad9UnfilteredDoH.id), .init(id: DNSResolverPreset.device.id)]
+        ] {
+            var configuration = AppConfiguration()
+            try configuration.applyDNSResolutionSelections(selections, allowsCustom: false)
+            for fallbackModeActive in [false, true] {
+                let plan = DNSResolverRuntimePlan.make(configuration: configuration,
+                    deviceDNSAddresses: ["192.168.1.1"], networkKind: .wifi,
+                    deviceDNSFallbackModeActive: fallbackModeActive)
+                if plan.configuredPrimaryTier == .tierTwo || plan.usesDeviceDNSFallbackMode {
+                    XCTAssertFalse(plan.shouldFallbackToDeviceDNS)
+                    XCTAssertFalse(plan.shouldFallbackToEncrypted)
+                    XCTAssertNil(plan.encryptedFallback)
+                }
+            }
+        }
+    }
+
+    private static var portalContext: DNSFallbackQueryContext {
+        DNSFallbackQueryContext(portalRescueEnabled: true, isSatisfiedWiFi: true,
+            hasEnabledDeviceDNSTier: true, hasCurrentDeviceDNSCapture: true,
+            permitsPhysicalDeviceDNS: true, permittedPortalHosts: DNSPortalTierFallback.registeredHosts)
+    }
+
     // MARK: - Fixtures
 
     private func resolveUpstreamSync(
         _ orchestrator: ResolverOrchestrator,
         plan: DNSResolverRuntimePlan,
-        usesIsolatedEncryptedConnections: Bool = false
+        usesIsolatedEncryptedConnections: Bool = false,
+        query queryOverride: Data? = nil,
+        context: DNSFallbackQueryContext = .disabled
     ) -> DNSResolutionResult? {
         let box = ResultBox()
         orchestrator.resolveUpstream(
-            query,
+            queryOverride ?? query,
             plan: plan,
-            usesIsolatedEncryptedConnections: usesIsolatedEncryptedConnections
+            usesIsolatedEncryptedConnections: usesIsolatedEncryptedConnections,
+            context: context
         ) { result in
             box.store(result)
         }
@@ -2924,7 +3416,8 @@ final class ResolverOrchestratorTests: XCTestCase {
                     tcpFallbackAttempted: false,
                     tcpFallbackSucceeded: false
                 )
-            }
+            },
+            beginTier: { recorder.recordTierStart($0) }
         ), egressAllowance: { egressAllowance },
         tunnelledPlainDNSRoute: tunnelledRouteProvider ?? { tunnelledRoute },
         admissionEpoch: admissionEpoch, tierOneFallbackPlan: { tierOneFallbackPlan })
@@ -3139,7 +3632,7 @@ final class ResolverOrchestratorTests: XCTestCase {
         }
         // The transient ones ARE worth retrying; that is the whole rescue.
         for outcome: ResolverAttemptOutcome in [
-            .socketUnavailable, .sendFailed, .resolverPortUnavailable,
+            .socketUnavailable, .sendFailed,
         ] {
             XCTAssertTrue(
                 refusal([outcome]).isWorthRetryingBeforeTheWire,
@@ -3152,7 +3645,7 @@ final class ResolverOrchestratorTests: XCTestCase {
             refusal([.socketUnavailable, .refusedAfterLatchReplaced]).isWorthRetryingBeforeTheWire)
     }
 
-    /// ONLY the three transient local failures are retried — the allowlist, asserted exhaustively.
+    /// ONLY the two transient local failures are retried — the allowlist, asserted exhaustively.
     ///
     /// This test reverses two cases an earlier version of it asserted the other way, and the
     /// reversal is the finding: `.refusedByEgressPolicy` is derived from the latched egress
@@ -3164,12 +3657,16 @@ final class ResolverOrchestratorTests: XCTestCase {
     /// which is the property the allowlist exists to have.
     func testOnlyTransientLocalFailuresAreWorthRetrying() {
         let retryable: Set<ResolverAttemptOutcome> = [
-            .sendFailed, .socketUnavailable, .resolverPortUnavailable,
+            .sendFailed, .socketUnavailable,
         ]
         for outcome in ResolverAttemptOutcome.allCases {
             XCTAssertEqual(
                 outcome.isTransientLocalFailure, retryable.contains(outcome),
                 "\(outcome.rawValue) is classified against the allowlist, not by default")
+        }
+        for exhausted: ResolverAttemptOutcome in [.resolverPortUnavailable, .resolverCapacityUnavailable] {
+            XCTAssertFalse(refusal([exhausted]).isWorthRetryingBeforeTheWire)
+            XCTAssertTrue(exhausted.endsTheResolutionLadder)
         }
         // The two that motivated the fix, stated as behaviour rather than as classification.
         XCTAssertFalse(
@@ -3232,11 +3729,20 @@ private final class ResultBox: @unchecked Sendable {
 }
 
 private final class ExecutorRecorder: @unchecked Sendable {
-    static let plainResponse = Data([0xAA, 0x00, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0])
-    static let deviceResponse = Data([0xBB, 0x00, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0])
-    static let tunnelledResponse = Data([0xCD, 0x00, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0])
+    static let plainResponse = ResolverOrchestratorTests.reply(rcode: 0, address: true)
+    static let deviceResponse: Data = {
+        var bytes = [UInt8](ResolverOrchestratorTests.reply(rcode: 0, address: true))
+        bytes[bytes.count - 1] = 2
+        return Data(bytes)
+    }()
+    static let tunnelledResponse = ResolverOrchestratorTests.reply(rcode: 3)
 
     private let lock = NSLock()
+
+    private(set) var begunTiers: [DNSResolverTier] = []
+    func recordTierStart(_ tier: DNSResolverTier) {
+        lock.withLock { begunTiers.append(tier) }
+    }
 
     var backedOffAddresses: Set<String> = []
     private var recoveryPolicy: ResolverBackoffPolicy?

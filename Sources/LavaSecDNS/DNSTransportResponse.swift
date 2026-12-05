@@ -42,14 +42,19 @@ public enum DNSTransportOutcome: String, CaseIterable, Sendable {
     case refusedAfterLatchReplaced = "refused-after-latch-replaced"
     /// The lookup deadline elapsed before its DNS query was sent; the connection is not at fault.
     case expiredBeforeSend = "expired-before-send"
+    /// This tier's reserved budget elapsed before sending while the overall lookup is still live.
+    case tierBudgetExpiredBeforeSend = "tier-budget-expired-before-send"
+    /// A complete valid reply was processed after its absolute budget; client bytes are withheld.
+    /// It proves peer liveness without transport failure and cannot authorize another DNS authority.
+    case replyAfterDeadline = "reply-after-deadline"
 
     /// Whether a nil response is evidence that the connection failed.
-    /// Local admission refusals sent no DNS query and must not discard healthy pooled lanes.
-    /// pinned: DNSTransportOutcomeTests.testOnlyADeclinedSendIsNotTransportFailureEvidence
+    /// Local admission refusals and valid withheld replies must not discard healthy pooled lanes.
+    /// pinned: DNSTransportOutcomeTests.testOnlyRefusalsAndValidatedLateRepliesAvoidTransportFailureEvidence
     /// pinned: PacketTunnelDNSRuntimeSourceTests.testARefusedEncryptedQueryDoesNotDiscardThePool
     public var isTransportFailureEvidence: Bool {
         switch self {
-        case .refusedAfterLatchReplaced, .expiredBeforeSend:
+        case .refusedAfterLatchReplaced, .expiredBeforeSend, .tierBudgetExpiredBeforeSend, .replyAfterDeadline:
             return false
         case .success, .timeout, .httpStatusFailure, .sendFailed, .receiveFailed,
             .mismatchedResponse, .unexpectedSourceResponse:

@@ -1,0 +1,59 @@
+import Foundation
+
+// Exact public UDP/53 fixtures captured 2026-11-01; provenance and SHA256 values live in
+// lavasec-infra/docs/testing/fixtures/dns-fallback-2026-11-01.json (infra PR #340).
+// These are public replies outside the aircraft network, not the missing flight-time T0 packets.
+enum DNSFallbackPublicFixtures {
+    struct Entry: Sendable {
+        let label: String
+        let host: String
+        let type: UInt16
+        let query: Data
+        let response: Data
+    }
+
+    static let entries: [Entry] = [
+        Entry(label: "9.9.9.9 deltawifi.com A",
+              host: "deltawifi.com", type: 1,
+              query: bytes("1234010000010000000000000964656c74617769666903636f6d0000010001"),
+              response: bytes("1234818000010000000100000964656c74617769666903636f6d0000010001c00c0006000100000df4002e036e73310670726e63706dc0160a686f73746d6173746572c00c78c38e080001518000001c200036ee800002a300")),
+        Entry(label: "9.9.9.9 deltawifi.com AAAA",
+              host: "deltawifi.com", type: 28,
+              query: bytes("1234010000010000000000000964656c74617769666903636f6d00001c0001"),
+              response: bytes("1234818000010000000100000964656c74617769666903636f6d00001c0001c00c0006000100000e10002e036e73310670726e63706dc0160a686f73746d6173746572c00c78c38e080001518000001c200036ee800002a300")),
+        Entry(label: "9.9.9.9 wifi.delta.com A",
+              host: "wifi.delta.com", type: 1,
+              query: bytes("12340100000100000000000004776966690564656c746103636f6d0000010001"),
+              response: bytes("12348180000100010001000004776966690564656c746103636f6d0000010001c00c000500010000023c000c0964656c746177696669c017c02c0006000100000df4002e036e73310670726e63706dc0170a686f73746d6173746572c02c78c38e080001518000001c200036ee800002a300")),
+        Entry(label: "9.9.9.9 wifi.delta.com AAAA",
+              host: "wifi.delta.com", type: 28,
+              query: bytes("12340100000100000000000004776966690564656c746103636f6d00001c0001"),
+              response: bytes("12348180000100010001000004776966690564656c746103636f6d00001c0001c00c0005000100000258000c0964656c746177696669c017c02c0006000100000df4002e036e73310670726e63706dc0170a686f73746d6173746572c02c78c38e080001518000001c200036ee800002a300")),
+        Entry(label: "1.1.1.1 deltawifi.com A",
+              host: "deltawifi.com", type: 1,
+              query: bytes("1234010000010000000000000964656c74617769666903636f6d0000010001"),
+              response: bytes("1234818000010000000100000964656c74617769666903636f6d0000010001c00c0006000100000e10002e036e73310670726e63706dc0160a686f73746d6173746572c00c78c38e080001518000001c200036ee800002a300")),
+        Entry(label: "1.1.1.1 deltawifi.com AAAA",
+              host: "deltawifi.com", type: 28,
+              query: bytes("1234010000010000000000000964656c74617769666903636f6d00001c0001"),
+              response: bytes("1234818000010000000100000964656c74617769666903636f6d00001c0001c00c0006000100000e10002e036e73310670726e63706dc0160a686f73746d6173746572c00c78c38e080001518000001c200036ee800002a300")),
+        Entry(label: "1.1.1.1 wifi.delta.com A",
+              host: "wifi.delta.com", type: 1,
+              query: bytes("12340100000100000000000004776966690564656c746103636f6d0000010001"),
+              response: bytes("12348180000100010001000004776966690564656c746103636f6d0000010001c00c0005000100000258000c0964656c746177696669c017c02c0006000100000e10002e036e73310670726e63706dc0170a686f73746d6173746572c02c78c38e080001518000001c200036ee800002a300")),
+        Entry(label: "1.1.1.1 wifi.delta.com AAAA",
+              host: "wifi.delta.com", type: 28,
+              query: bytes("12340100000100000000000004776966690564656c746103636f6d00001c0001"),
+              response: bytes("12348180000100010001000004776966690564656c746103636f6d00001c0001c00c0005000100000043000c0964656c746177696669c017c02c0006000100000bfb002e036e73310670726e63706dc0170a686f73746d6173746572c02c78c38e080001518000001c200036ee800002a300")),
+    ]
+
+    private static func bytes(_ hex: String) -> Data {
+        let characters = Array(hex.utf8)
+        var data = Data()
+        for index in stride(from: 0, to: characters.count, by: 2) {
+            func digit(_ value: UInt8) -> UInt8 { value <= 57 ? value - 48 : value - 87 }
+            data.append((digit(characters[index]) << 4) | digit(characters[index + 1]))
+        }
+        return data
+    }
+}

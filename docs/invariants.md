@@ -172,12 +172,26 @@ the already-permitted Device rung and ends at its first reply, including a trunc
 mismatched reply; it never requires client-service completion or grants service credit.
 Generic chained physical probes remain suspended. Legacy Device recovery triggers share this
 rule, and cooldown expiry requests fresh confirmation rather than replaying a stale grant.
+In DNS-only mode a separate local observation can establish an unusable retained capture.
+A real path handoff must postdate the last usable capture, a reread must exhaust under
+the tunnel DNS mask, and sustained client failures must remain uncovered. Two sequential
+lookups must each get kernel route errors for every eligible retained address. The same
+confirmation owner, last-reply fence, budget and final admission apply. These local
+observations never increment peer failure or packet-sent counters.
 Full/strict routing, profile-covered destinations, mixed egress, unavailable filtering,
-stale work, no-wire refusals, masked reads alone and per-domain error replies cannot grant it.
+stale work, generic no-wire refusals, masked reads alone and per-domain error replies cannot grant it.
 The final teardown rechecks the grant, Guard intent, confirmed on-demand and live path. All
 process restarts share a durable budget; Device recapture credit requires deliverable Device
 service and never erases cooldown.
 The pane consumes this same typed state and publishes no queried names or endpoint identity.
+Local admission reasons and their timestamps are separate optional facts. A local skip
+updates that explanation without overwriting a prior peer verdict, renewing its timestamp,
+incrementing peer failure counters or changing a real deferred repair. Current local
+unavailability with no initiated repair shows "Not started" rather than "Not needed".
+A neutral observation without its own reason clears an older local explanation.
+`ResolverTierEvidenceTests.testLocalAdmissionReasonsStaySeparateFromPeerHealthAndRepair`
+and `testAbandonedWireAttemptClearsPriorAdmissionWithoutRewritingPeerHealth`, together
+with `DNSResolverTierHealthPresentationTests`, exercise this boundary.
 - Enforced: `ResolverTierEvidenceTests`, `ResolverOrchestratorTests`,
   `TunnelSelfReconnectPolicyTests`, `ResolverTierRecoverySourceTests` and
   `DNSResolverTierHealthPresentationTests`.
@@ -203,7 +217,22 @@ lavasec-infra plans/2026-07-11-ur-55-device-dns-fallback-under-tunnel-plan.md.
 - Enforced: `PacketTunnelDNSRuntimeSourceTests.testDeviceDNSCaptureExhaustionPreservesResolversAndVerifiesByProbe`
   (no address mutation after the exhaustion gate; probe wiring + observability), and
   `DeviceDNSFallbackPolicyTests` exhaustion-verification gating tests (probe-by-default and
-  the two equivalent-evidence skips with their boundaries).
+the two equivalent-evidence skips with their boundaries).
+
+Preserving addresses is distinct from authorizing their use on a new network.
+`DeviceDNSCaptureProvenance` retains the usable capture's epoch. A cold pre-monitor
+capture may bind once to the first satisfied path; later path changes and masked
+wake reads cannot make it current. That strict ownership gate applies to the portal
+negative-answer exception. Ordinary queries continue using preserved captures through
+UR-55's existing route, endpoint backoff and bounded health/recovery owners; stale
+provenance alone never empties their Device DNS plan. No wall-clock age can substitute
+for current path ownership. `DeviceDNSCaptureProvenanceTests`, especially
+`testLaterPathChangesAndMaskedWakeReadsCannotRebindStartupCapture` and
+`testWallTimeCannotInvalidateOrRefreshNetworkOwnership`, enforce that separation.
+Every delivered path callback advances the dedicated `dnsFallbackPathEpoch`, even when
+coarse path properties match. Device capture ownership and fallback cache/admission use
+that fence. The existing health/backoff path epoch remains separate, so conservative
+capture invalidation does not reset real peer health or endpoint backoff.
 
 ### INV-DNS-6 — Queued DNS work has a bounded lifetime and a unique completion owner
 Forwarded lookups and bootstrap-broker work share eight active resolver slots and a
@@ -213,7 +242,10 @@ The provider counts both query and key bytes plus waiter metadata; rejection ret
 nothing and promptly settles a current client through the shared failure responder.
 
 One 12-second continuous-clock deadline covers queue wait and the complete resolver
-ladder. Runtime/lifecycle invalidation prevents queued launch and subsequent sends;
+ladder. Each tier has at most two seconds inside that original deadline, shared by
+endpoint attempts, bootstrap and TCP retry; re-entry never renews it. An unsent
+tier-budget expiry is neutral health evidence and may advance to an authorized lower
+tier. Whole-query expiry remains terminal. Runtime/lifecycle invalidation prevents queued launch and subsequent sends;
 every reset and teardown share one queue purge and retain the immediate-SERVFAIL or retired-
 lifecycle drop rule. There is no handoff grace. Client expiry drains only its unique
 resolution identity. It never frees an active I/O slot: only that work's once-only
@@ -226,10 +258,16 @@ encrypted DNS send is neutral for endpoint health and keeps healthy pooled conne
 Actual completed attempts are recorded once even after client expiry; late responses
 cannot earn aggregate service or fallback credit. An invalidated runtime leaves its
 waiters for the reset/teardown owner.
+A validated DoH response processed after its attempt deadline supplies peer liveness without
+client bytes, backoff or pool reset. It ends the ladder because its withheld body may
+contain a negative or policy verdict; terminal execution alone is not abandoned peer
+evidence. `ResolverTierEvidenceTests.testReplyAfterDeadlineProvesPeerLivenessWithoutClaimingService`
+checks that it is an answered observation without service credit.
 
 - Home: `BoundedWorkAdmission`, `InFlightDNSQueryCoalescer`, `DNSResolutionLifetime`,
-  `SocketResolvers`, and the provider forwarding/transport seams.
+  `ResolverTierExecutionBudget`, `SocketResolvers`, and the provider forwarding/transport seams.
 - Enforced: `BoundedWorkAdmissionTests`, `InFlightDNSQueryCoalescerTests`,
+  `ResolverTierExecutionBudgetTests`,
   `DNSResolutionLifetimeTests`, `CompletionClaimTests`, `DNSWorkMemoryBudgetTests`, socket trickle/stalled-send
   tests, encrypted transport expiry tests, and
   `PacketTunnelDNSRuntimeSourceTests.testForwardedLifetimeReachesAdmissionTransportsAndDelivery`,
@@ -242,6 +280,11 @@ waiters for the reset/teardown owner.
   and `SocketResolverTests.testAnExpiredTCPConnectRestoresTheDescriptorsOriginalFlags`.
 
 ### INV-DNS-7 — The DNS capture set is the route set
+DNS-profile preparation may retry bounded discovery, but only successful current discovery
+authorizes its first route installation. The active recovery budget and attempt reservations
+survive automatic provider replacement. Exhaustion enters paced waiting rather than failing
+startup; working Internet evidence cannot admit capture routes or restart unfinished preparation.
+WireGuard construction waits for this prerequisite (issues #968, #970).
 Every mode captures the SYSTEM resolver: `NEDNSSettings` carries `matchDomains = [""]`, so the
 resolver iOS hands apps is the in-tunnel proxy whatever else is routed. What differs is the app
 that ignores it and dials a resolver address itself. That datagram is filterable only where the
@@ -344,6 +387,28 @@ callback ordering, cancellation and the queue-owned readiness boundary.
   (F1: the floor is merged into the chained split only; DNS-only passes `[]`) +
   `DNSCaptureScopeTests.testTheProviderLogsTheCaptureScopeBesideTheClaimedRoute` (the provider
   wiring, which no value-type test can observe).
+
+### INV-DNS-8 — Numeric fallback evidence is bounded, private and independently clearable
+DNS fallback decisions retain the last 24 hourly aggregate buckets and eight incident
+summaries under a combined 128 KiB cap in `DiagnosticsStore`, independently of verbose
+debug-ring eviction and domain/count logging preferences. Fields are finite enums or
+bounded numeric/boolean facts: tier, transport/egress, reason/result, query type, full
+RCODE, requested-address presence, attempted/sent/selected state, timing and capture
+provenance. Names, endpoints, network identifiers, raw profiles and keys have no field.
+Unknown persisted vocabulary is bounded or discarded before export. Existing local
+export provenance accompanies `dns-fallback-history-*.json` in the manifest.
+
+Clear all local logs writes a durable clear request and applied watermark. Duplicate
+poll/message/relaunch application cannot erase later observations; a callback whose
+original observation predates the watermark cannot resurrect cleared history. Turning
+domain history or filtering counts off neither suppresses numeric facts nor clears them.
+- Home: `DNSFallbackHistory`, `DiagnosticsStore`, `DiagnosticsControl`,
+  `LocalLogExportArchive`, `DiagnosticsController.clearAllLocalLogs`, and the provider's
+  unified `applyDiagnosticsControlIfNeeded`.
+- Enforced: `DNSFallbackHistoryTests`, including
+  `testTwentyFourHoursAndEightIncidentsSurviveDebugRingEviction`,
+  `testPrivacyConsentDoesNotSuppressNumericFactsAndDomainClearDoesNotEraseThem`, and
+  `testDurableClearFencesOldCallbacksWithoutRewipingNewIncidentsAfterRelaunch`.
 
 ## Memory (NE jetsam ceiling ~50 MB)
 
@@ -844,25 +909,38 @@ routed THROUGH the peer. rc9's capture (build 1787723354) measured three attempt
 three drops — `AllowedIPs` says where we send, and cannot make a peer forward. The
 dependency on the peer being an exit node is what this exception removes.
 
-Six conditions gate the exception, and all six are enforced in code rather than by
-convention:
+Six conditions gate the exception. The operational and exact-portal transitions follow
+[infra PR #340](https://github.com/lavasecurity/lavasec-infra/pull/340) and
+`docs/architecture/dns-tiers.md`:
 1. **Split tunnel only** — `ChainedResolverEgressPolicy.permitsTierOneFallbackOnPhysicalInterface`
    answers false for `.fullTunnel` and for DNS-only, and the allowance
    (`EgressAllowance.chainedSplitTunnelMode`) differs from `chainedMode` in that one field.
-2. **A resolver that can be a rung** — the user's ONE selection, which serves both modes.
-   The opt-in toggle and the second, plain-IPv4-only picker behind it are deleted (the
-   plan's S4): they existed because the rung rode the tunnel, which carries plain UDP :53
-   and nothing else, and the rung stopped riding it in PR #590. EVERY transport the picker
-   offers is eligible, device DNS included (PR #592): a split-tunnel chained user whose
-   selection is Device DNS is exactly a native Tailscale user with MagicDNS and no global
-   nameservers — the tailnet's own `DNS =` serves what it owns, and the rest falls through
-   to the resolver this network handed out. Refusing that rung left the chained user
-   strictly worse off than running the tunnel client directly, for an exposure they had
-   already chosen, and Lava's blocklist still runs before the upstream query either way.
-3. **T0 declined to serve** — no response after a wire attempt, a resolver error
-   (full RCODE other than NOERROR/NXDOMAIN), or a malformed response. Structurally
-   valid NXDOMAIN and NOERROR/NODATA stay T0's, so a split-DNS name never receives
-   a stranger's negative. Local refusals alone do not open the physical rung.
+2. **The user's enabled saved ladder** — the existing chained DNS fallback preference
+   must be enabled. T1 and optional T2 keep their saved providers, transports and tier
+   numbers. Every offered transport, including Device DNS, is eligible only through its
+   own plan and route gates. Lava filters before sending; ordinary private and unknown
+   negatives stay terminal. Profiles carry addresses/routes, not exclusive DNS suffixes.
+3. **An eligible result, separately from permission and health** — silence, transient
+   send/receive/socket/interface failure, no usable endpoints, backoff or tier-budget
+   expiry may open an independently usable authorized lower tier before a packet was
+   sent. A local failure does not count as peer failure. Global worker/port exhaustion,
+   lifecycle/latch replacement, whole-query expiry and prohibited egress stop work.
+   Matched malformed replies and exhausted supported truncation recovery may advance;
+   source/question/transaction mismatches do not themselves authorize immediate fallback.
+   Full-RCODE/EDE classification preserves explicit block and DNSSEC/validation failures;
+   operational hints or independent resolver-wide outage evidence are required for
+   otherwise ambiguous resolver errors.
+
+   Ordinary valid NXDOMAIN and NOERROR/NODATA remain terminal. The only address-negative
+   exception is registry revision 1's exact `deltawifi.com` and `wifi.delta.com` IN A/AAAA
+   lookups on a current satisfied Wi-Fi path, with an enabled selected Device DNS tier
+   and usable capture owned by that path epoch. Original and reachable alias names must
+   independently pass existing filtering and the exact registry. `AllowedIPs` cannot
+   infer DNS name ownership. A private override of these same two public hosts is not
+   represented by the current profile model; future exclusive-ownership metadata must
+   gate this exception rather than inherit a blanket public-DNS fallback.
+   A failed rescue keeps the original negative and cache lifetime. Only a requested-family
+   terminal address completes rescue; a positive DNS answer proves no HTTP connectivity.
 4. **The user's ALTERNATIVE selection, never their primary** — device DNS may be
    SELECTED as the rung (condition 2) but never IMPOSED on it: the device-DNS fallback
    MODE is ignored when building the rung's plan, so a fallback episode that arose from the
@@ -880,10 +958,17 @@ convention:
 5. **Only ADMITTED addresses, for a PLAIN selection** — `restrictingPlainAddresses(to:)`
    narrows the plan to the set `fallbackOutcomes` publishes as admitted, so an address that
    deduped into T0 or failed a usability gate never reaches the wire. Nothing admitted
-   means no rung. The gate is plain-only by construction: both its questions ("is this
+   means that tier cannot send; an independently usable selected T2 keeps the plan alive.
+   The gate is plain-only by construction: both its questions ("is this
    already the conf's own `DNS =`", "can this IPv4 literal ever answer") are unaskable of a
    DoH URL or a DoT hostname, and running them over one reports the user's working resolver
    as unusable. An encrypted selection is a rung without an address question.
+   Missing encrypted endpoint metadata never degrades to plain DNS or an unselected public
+   resolver. The portal negative-answer override additionally requires current Device
+   capture ownership; a masked or empty read cannot rebind an earlier network's capture.
+   Ordinary Device DNS execution retains UR-55 preserved-capture continuity and its bounded
+   health/recovery owner. Cache/coalescing identity includes current network/admission
+   context and policy/registry revisions.
 
    **A DEVICE-DNS selection is address-gated too** (PR #592), because its captured resolvers
    ARE plain IP literals. One consequence is worth naming rather than leaving to be
@@ -956,6 +1041,10 @@ socket → tunnel egress byte-for-byte (`ChainedTunnelDNSCaptureTests`).
   `testTheRungResolvesTheAlternativePlanRatherThanThePrimary`,
   `testTheRungResolvesADeviceDNSSelectionOnThePhysicalInterface`,
   `testAFullTunnelStillRefusesADeviceDNSRung`,
+  `testLocalTierUnavailabilityCanUseAuthorizedFallbackWithoutPeerFailure`,
+  `testStoppedExpiredExhaustedOrUnmatchedTierCannotMultiplyFallbackWork`,
+  `testOperationalErrorsRequireCredibleEvidenceAtBothTierTransitions`,
+  `testPortalRescueStillRequiresEnabledPhysicalLadderAndFreshContext`,
   `testTheTierOneRungPermitsEveryTransportAndNeverSpawnsARung`,
   `testTheChainedPrimaryAllowancesStillRefuseDeviceDNS`,
   `testAnAuthoritativeNegativeFromTierZeroIsNotSecondGuessed`,
@@ -1053,7 +1142,7 @@ rather than the orchestrator's.
 **Why.** `resolvePrimaryUpstream` runs "only the plan's primary route, including ordered
 endpoint failover but no cross-route fallback" — its own words. Dispatching the rung there
 gave a chained user a strictly shorter chain than a DNS-only user asking the identical
-question: one route, versus a route plus a device fallback plus an encrypted fallback. It
+question: one route, versus the selected route plus its one optional configured T2. It
 is also why forcing `fallbackToDeviceDNS` off in `chainedTierOneResolverConfiguration` was
 inert, and why setting it (PR #593) changed nothing and was reverted — the flag is read one
 level up, on a path the rung never entered. One dispatch bug, two symptoms.
@@ -1389,6 +1478,37 @@ would reintroduce the contested-pair crash and generation hazards this invariant
   retries, cancellation and serialized foreground read/publication), `ChainedConnectLifecyclePolicyTests` (foreground repair epochs),
   and `ProtectionOnDemandSourceTests` (inactive capture, readback and intent/fence wiring).
 
+### INV-PERSIST-4 — Stale pair writers cannot replace a newer filter switch
+Every configuration/library pair write compares its loaded configuration generation with
+the on-disk generation under the configuration-write lock, before writing either file.
+Omitting an explicit comparison basis uses the configuration's own generation; it never
+disables the check. A reviewed restore may supply the generation captured during review
+to replace an older payload, but a subsequent device write still supersedes that review.
+The generation bump alone is not ownership: stale automatic work must not re-bump an old
+selection over a successful headless switch, leaving configuration and artifact pointer
+describing different filters if iOS suspends the app before publication.
+
+Launch snapshot reconciliation captures its basis before its first suspension and keeps
+that basis through preparation/publication, even if another task updates the in-memory
+model. A superseded launch reloads the current pair before scheduling a bounded fresh-basis
+repair retry; a library-only generation bump does not prove that a replacement artifact was
+published. An active app can also reconcile the preserved switch marker.
+A reload that changes the active filter runs the existing committed-switch adoption tail,
+including merged-rule application and per-source cache rehydration. In-place edits are gated
+before the first warm-read suspension. If the new active filter's compiled token does not
+match the live pointer, the prior in-memory pair is restored synchronously and the marker
+is retained for a later attempt, so an unfinished publication cannot consume adoption.
+An explicit foreground filter switch that loses the pair-write fence follows the existing
+silent superseded-publication path: restore its local plan only, without a durable rollback,
+failure haptic, or failed-preparation screen for the newer committed selection.
+- Home: `Sources/LavaSecKit/SharedFilterStatePersistence.swift`;
+  `LavaSecApp/AppViewModel/AppViewModel+TunnelHealth.swift`.
+- Enforced: `HeadlessFocusFilterSwitchEngineTests.testStaleStartupWriteCannotOverwriteCommittedBackgroundSwitch`
+  (real warm switch followed by a stale default write, preserving both pair files and pointer),
+  `SharedFilterStatePersistenceTests` (review-basis override and in-lock generation checks),
+  `ProtectionOnDemandSourceTests.testStartupSnapshotPublicationKeepsItsOriginalGenerationFence`
+  (app-target capture and supersession handling).
+
 ## Release
 
 ### INV-REL-1 — RC tags match the declared version and never regress
@@ -1458,11 +1578,19 @@ contract and never run a DNS-only substitute. Keys and privacy logs retain Class
 
 The running provider retains setup and forwarding milestones and publishes one semantic
 status for Guard and read-only Shortcuts. A five-second heartbeat samples existing runtime
-and health evidence without network probes; only actual provider observations renew the
+and health evidence; DNS-only Internet checks use the same timer with their own bounded cadence.
+Only actual provider observations renew the
 ten-second lease. Foreground entry reads the atomic publication before rendering and
 refreshes silently. App visibility, missing IPC, and retries cannot extend that deadline.
 Expiry presents unavailable and never requests a reconnect. The headline, material, mascot,
-control and flow projection use the same admitted status.
+control and flow projection use the same admitted status. Suspension and post-wake revalidation
+publish neutral rechecking without stale healthy credit. Blocked route preparation is a negative
+startup claim under the same lease; independent Internet evidence cannot turn it healthy (#970).
+
+Pending startup has an explicit phase and cannot claim active filtering. Before connected
+identity is proven, only negative `networkSetupPending` or `networkSetupBlocked` publications may be displayed,
+fenced by the current boot, startup boundary and the same absolute lease. It cannot acquire
+connected ownership or authorize repair (`ProtectionStatusPublicationTests`, issue #968).
 
 Unlock/foreground entry stages one bounded live IPC reply while inactive, including its
 canonical publication. Activation admits that reply before evaluating the old file's expiry;

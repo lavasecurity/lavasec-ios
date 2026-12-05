@@ -25,6 +25,7 @@ extension PacketTunnelProvider {
     // stays policy-pure.
 
     func makeResolverExecutors(lifetime: DNSResolutionLifetime? = nil) -> ResolverOrchestrator.Executors {
+        let executionBudget = lifetime.map { ResolverTierExecutionBudget(lifetime: $0) }
         let dohResolver = dohResolver
         let dotResolver = dotResolver
         let doqResolver = doqResolver
@@ -58,6 +59,7 @@ extension PacketTunnelProvider {
                 }
             },
             resolveDoH: { [weak self] query, endpoint, admittedAtLatchEpoch, completion in
+                let lifetime = executionBudget?.currentLifetime ?? lifetime
                 // THE RUNG'S DATA PATH, asked again at the transport's own send seam. The
                 // orchestrator's per-endpoint check has already passed by the time the transport
                 // is handed the query, and the transports queue behind other queries and behind a
@@ -72,7 +74,13 @@ extension PacketTunnelProvider {
                 #endif
                 dohResolver.resolve(
                     query, endpoint: endpoint.url, isStillAdmitted: isStillAdmitted, deadline: lifetime?.deadline
-                ) { upstreamResponse in
+                ) { [weak self] upstreamResponse in
+                    let latchIsCurrent = self?.resolverLatchIsCurrent(admittedAtLatchEpoch) ?? false
+                    let upstreamResponse = lifetime.map { capped in
+                        executionBudget?.normalizing(upstreamResponse, tierLifetime: capped,
+                            latchIsCurrent: latchIsCurrent)
+                            ?? upstreamResponse
+                    } ?? upstreamResponse
                     // NOT EVERY EMPTY ANSWER IS A SICK CONNECTION. A latch refusal is the device
                     // declining to send, so tearing the session down for it would discard healthy
                     // lanes — including lanes for the resolver the user just switched TO — at
@@ -88,6 +96,7 @@ extension PacketTunnelProvider {
                 }
             },
             resolveDoT: { [weak self] query, endpoint, usesIsolatedConnection, admittedAtLatchEpoch, completion in
+                let lifetime = executionBudget?.currentLifetime ?? lifetime
                 // See `resolveDoH` above for why the predicate exists and why it is asked at the
                 // transport rather than here.
                 let isStillAdmitted: @Sendable () -> Bool = { [weak self] in
@@ -104,7 +113,13 @@ extension PacketTunnelProvider {
                 let attemptSpan = beginResolverSpan("resolver.endpointAttempt", ["transport": "DoT"])
                 #endif
 
-                let finish: @Sendable (DNSTransportResponse) -> Void = { upstreamResponse in
+                let finish: @Sendable (DNSTransportResponse) -> Void = { [weak self] upstreamResponse in
+                    let latchIsCurrent = self?.resolverLatchIsCurrent(admittedAtLatchEpoch) ?? false
+                    let upstreamResponse = lifetime.map { capped in
+                        executionBudget?.normalizing(upstreamResponse, tierLifetime: capped,
+                            latchIsCurrent: latchIsCurrent)
+                            ?? upstreamResponse
+                    } ?? upstreamResponse
                     // See the DoH executor above: a refusal is not transport-failure evidence.
                     if upstreamResponse.response == nil, !usesIsolatedConnection,
                         upstreamResponse.outcome.isTransportFailureEvidence {
@@ -146,6 +161,7 @@ extension PacketTunnelProvider {
                 }
             },
             resolveDoQ: { [weak self] query, endpoint, usesIsolatedConnection, admittedAtLatchEpoch, completion in
+                let lifetime = executionBudget?.currentLifetime ?? lifetime
                 // See `resolveDoH` above.
                 let isStillAdmitted: @Sendable () -> Bool = { [weak self] in
                     (lifetime?.isAdmitted ?? true) && (self?.resolverLatchIsCurrent(admittedAtLatchEpoch) ?? false)
@@ -159,7 +175,13 @@ extension PacketTunnelProvider {
                 let attemptSpan = beginResolverSpan("resolver.endpointAttempt", ["transport": "DoQ"])
                 #endif
 
-                let finish: @Sendable (DNSTransportResponse) -> Void = { upstreamResponse in
+                let finish: @Sendable (DNSTransportResponse) -> Void = { [weak self] upstreamResponse in
+                    let latchIsCurrent = self?.resolverLatchIsCurrent(admittedAtLatchEpoch) ?? false
+                    let upstreamResponse = lifetime.map { capped in
+                        executionBudget?.normalizing(upstreamResponse, tierLifetime: capped,
+                            latchIsCurrent: latchIsCurrent)
+                            ?? upstreamResponse
+                    } ?? upstreamResponse
                     // See the DoH executor above: a refusal is not transport-failure evidence.
                     if upstreamResponse.response == nil, !usesIsolatedConnection,
                         upstreamResponse.outcome.isTransportFailureEvidence {
@@ -199,6 +221,7 @@ extension PacketTunnelProvider {
                 }
             },
             resolvePlain: { [weak self] query, addresses, transport, admittedAtEpoch, admittedAtLatchEpoch, egressInterface in
+                let lifetime = executionBudget?.currentLifetime ?? lifetime
                 guard let self else {
                     return DNSResolutionResult(
                         response: nil,
@@ -228,9 +251,10 @@ extension PacketTunnelProvider {
                     "usedTCP": "\(result.tcpFallbackAttempted)"
                 ])
                 #endif
-                return result
+                return lifetime.map { executionBudget?.normalizing(result, tierLifetime: $0) ?? result } ?? result
             },
             resolveTunnelledPlain: { [weak self] query, route in
+                let lifetime = executionBudget?.currentLifetime ?? lifetime
                 // An absent provider means the tunnel is gone — which is what
                 // `.refusedAfterLifecycleEnded` says, and nothing about a socket. It read
                 // `.socketUnavailable` until the field capture of 2026-08-29T08:11Z showed what
@@ -253,9 +277,11 @@ extension PacketTunnelProvider {
                         tcpFallbackSucceeded: false
                     )
                 }
-                return self.resolveTunnelledPlainDNS(query, route: route, lifetime: lifetime)
+                let result = self.resolveTunnelledPlainDNS(query, route: route, lifetime: lifetime)
+                return lifetime.map { executionBudget?.normalizing(result, tierLifetime: $0) ?? result } ?? result
             },
             resolveDevice: { [weak self] query, addresses, admittedAtEpoch, admittedAtLatchEpoch, egressInterface, tier in
+                let lifetime = executionBudget?.currentLifetime ?? lifetime
                 guard let self else {
                     return DNSResolutionResult(
                         response: nil,
@@ -279,8 +305,9 @@ extension PacketTunnelProvider {
                 #if DEBUG || LAVA_QA_TOOLS
                 fallbackSpan.end(details: ["succeeded": "\(result.response != nil)"])
                 #endif
-                return result
+                return lifetime.map { executionBudget?.normalizing(result, tierLifetime: $0) ?? result } ?? result
             },
+            beginTier: { tier in executionBudget?.begin(tier) },
             observeTierReply: { [weak self] evidence in
                 self?.recordResolverTierReply(evidence, lifetime: lifetime) ?? evidence
             }
@@ -330,6 +357,7 @@ extension PacketTunnelProvider {
         let observeReply: @Sendable (DNSUpstreamResponse, ResolverAttempt) -> UInt64? = { [weak self] reply, attempt in
             guard let self,
                   reply.outcome == .success || reply.outcome == .truncatedAnswer || reply.outcome == .mismatchedResponse
+                    || reply.outcome == .replyAfterDeadline
             else { return nil }
             let partial = DNSResolutionResult(
                 response: reply.response, successfulResolverAddress: reply.response == nil ? nil : attempt.address,
@@ -402,7 +430,8 @@ extension PacketTunnelProvider {
                 egressInterface: egressInterface, lifetime: lifetime)
             let udpAttempt = ResolverAttempt(
                 address: address, outcome: udpResult.outcome, transport: transport,
-                pathEpoch: udpPathEpoch, actualEgress: actualEgress, sendSequence: udpSendSequence)
+                pathEpoch: udpPathEpoch, actualEgress: actualEgress, sendSequence: udpSendSequence,
+                destinationRouteUnavailable: udpResult.destinationRouteUnavailable)
             // A source-matched UDP reply is liveness now, even if TCP or another address
             // subsequently stalls. Carry its observation order through that same leg.
             // pinned: ResolverTierRecoverySourceTests.testDeviceRepliesAreObservedBeforeTCPRetry
@@ -544,6 +573,7 @@ extension PacketTunnelProvider {
         case .sendFailed:
             return false
         case .success,
+             .replyAfterDeadline,
              .httpStatusFailure,
              .backedOff,
              .receiveFailed,
@@ -552,7 +582,7 @@ extension PacketTunnelProvider {
              .socketUnavailable,
              // Our own port table was full: a TCP retry would ask it for another carve-out and be
              // refused the same way. Nothing was truncated, so there is nothing to retry.
-             .resolverPortUnavailable,
+             .resolverPortUnavailable, .resolverCapacityUnavailable,
              // Interface not ready yet: a physical TCP retry refuses on the same binding — no
              // truncation signal, nothing to retry (Codex, PR #570).
              .tunnelInterfaceUnavailable,
@@ -571,7 +601,7 @@ extension PacketTunnelProvider {
              // truncation signal and nothing to retry for.
              .refusedAfterLifecycleEnded,
              // A replaced path or spent deadline cannot authorize a TCP retry.
-             .refusedAfterLatchReplaced, .expiredBeforeSend,
+             .refusedAfterLatchReplaced, .expiredBeforeSend, .tierBudgetExpiredBeforeSend,
              // Produced only by the tunnelled executor (S6), which never reaches this
              // DNS-only fallback ladder — and if it ever did, a physical TCP retry of a
              // tunnel-carried truncation would be the leak. Resolved decision 3: the
@@ -622,7 +652,7 @@ extension PacketTunnelProvider {
                 reason: "device-dns-recaptured-on-settle",
                 force: true
             )
-            writeServerFailures(for: pendingResponses, reason: "device-dns-recaptured-on-settle")
+            replayPendingAfterResolverChange(pendingResponses, reason: "device-dns-recaptured-on-settle")
         }
 
         // This settle handler runs on dnsStateQueue and IS the acceptance boundary for

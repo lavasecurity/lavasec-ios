@@ -10,6 +10,7 @@ import LavaSecChainedUpstream
 import LavaSecDNS
 import LavaSecFilterPipeline
 import LavaSecKit
+import LavaSecNetworking
 
 // MARK: - Completion & helper types
 
@@ -389,6 +390,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     // Patch discovery is lifecycle-scoped; endpoint membership and route reads are
     // dnsStateQueue-confined. No translated address is persisted across a restart.
     var dnsPatchDiscovery: DNSPatchRouteDiscovery?
+    var dnsPatchStartupRecovery: DNSPatchStartupRecoveryPolicy?
+    var dnsPatchStartupRetryWork: DispatchWorkItem?
+    var dnsPatchStartupAttempt: UInt64 = 0
+    var dnsPatchStartupScheduleGeneration: UInt64 = 0
+    var protectionStartupPhase: ProtectionStartupPhase? = .starting
     var dnsPatchObservedEndpoints: [String] = []
     var dnsPatchStartupInstallPolicy: DNSPatchStartupInstallPolicy?
     // Retained only after settings success while initial discovery is pending.
@@ -430,6 +436,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     let protectionPauseStateRefreshInterval: TimeInterval = 1
     // dnsStateQueue-confined, like the dictionaries they replaced.
     let dnsResponseCache = DNSResponseCache()
+    // dnsStateQueue owns the bounded queue between retiring an old lookup and
+    // reclassification on the current route. Only one replay batch runs at a time.
+    var resolverReplayClients: [PendingDNSResponse] = []
+    var resolverReplayBytes = 0
+    var resolverReplayScheduled = false
     let inFlightQueryCoalescer = InFlightDNSQueryCoalescer<PendingDNSResponse>()
     // Transient-bootstrap wait STATE machine extracted to TransientBootstrapDNSWait
     // (Phase E2). The INV-DNS-2 bounds (64-deep / 4 s) and the generation/expired-
@@ -483,6 +494,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     var dnsEventLog: DNSEventLog?
     var appConfiguration = AppConfiguration()
     var deviceDNSResolverAddresses: [String] = []
+    // A masked read cannot transfer a resolver from the previous Wi-Fi network to this one.
+    // Queue-confined beside the capture; only a usable read establishes new ownership.
+    var deviceDNSCaptureProvenance = DeviceDNSCaptureProvenance()
+    // Every delivered path invalidates fallback ownership, even a same-interface Wi-Fi handoff.
+    // This is separate from the health/backoff epoch, whose recovery effects can advance later.
+    var internetPathHealthMonitor = InternetPathHealthMonitor()
+    var internetPathProbe: InternetPathProbe?
+    var internetPathProbeInterface: NWInterface?
+    // Only a real interface/status transition followed by a masked, exhausted reread
+    // can make an earlier capture eligible for repair based on local route errors.
+    var lastPhysicalDNSHandoffEpoch: Int?
+    var exhaustedMaskedDNSHandoffEpoch: Int?
+    var dnsFallbackPathEpoch = 0
     // dnsStateQueue-confined (INV-QUEUE-1). Stamped by sleep(), consumed-and-cleared by the
     // next wake() to compute the suspension length for the brief-wake resolver-preserve
     // decision (DeviceDNSFallbackPolicy.shouldPreserveResolverRuntimeAcrossWake). nil when no
@@ -1049,6 +1073,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// contract rule is the default and only a reason we have argued about relaxes it.
     /// pinned: ChainedSurrenderAutoRecoverySourceTests.testTheLatchRecoverabilityComesFromTheResolvedSnapshot
     var latchedSurrenderIsRecoverable = false
+    /// Identity of the shared status writer in every data-path mode. Rotated at lifecycle
+    /// start on dnsStateQueue; a chained latch persists this same nonce with its crash marker.
+    var protectionStatusLifecycleID = UUID().uuidString
     /// Per-provider-lifecycle nonce stored beside the crash-loop marker. Nil for DNS-only and
     /// construction-downgraded latches. dnsStateQueue-confined with the data-path latch.
     var latchedChainedLifecycleEvidenceID: String?

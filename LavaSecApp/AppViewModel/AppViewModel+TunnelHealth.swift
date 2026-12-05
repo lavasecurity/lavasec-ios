@@ -170,6 +170,10 @@ extension AppViewModel {
         #if targetEnvironment(simulator)
         return
         #else
+        // Startup may run in the background alongside an automation. Keep its loaded
+        // basis across every await, even if foreground reconciliation updates this model.
+        // pinned: ProtectionOnDemandSourceTests.testStartupSnapshotPublicationKeepsItsOriginalGenerationFence
+        let startupGeneration = configuration.configurationGeneration
         await refreshProtectionStatus(force: true)
         guard isProtectionEnabledStatus(vpnStatus) || isAwaitingOnDemandReconnect else {
             return
@@ -179,7 +183,8 @@ extension AppViewModel {
             let startup = try await preparedSnapshotForProtectionStartup()
             try await persistSharedState(
                 preparedSnapshot: startup.preparedSnapshot,
-                rewritesRuleArtifacts: !startup.reusedPersistedArtifacts
+                rewritesRuleArtifacts: !startup.reusedPersistedArtifacts,
+                expectedConfigurationGeneration: startupGeneration
             )
             await notifyTunnelSnapshotUpdated()
             clearFailClosedReconcileRetryLadder()
@@ -189,6 +194,15 @@ extension AppViewModel {
                 "compiledRuleCount": "\(compiledRuleCount)"
             ])
             #endif
+        } catch is SharedFilterStatePersistence.StaleBaseGenerationError {
+            // A generation bump may be a completed switch OR a library-only edit with
+            // no replacement artifact/marker. Reload before any retry so both cases keep
+            // the newer pair, and retain the bounded repair ladder for the latter case.
+            logVPNDebugEvent("launch-snapshot-reconcile-superseded")
+            if await reloadFilterStateForStartupRepair() {
+                await reconcilePendingFilterSwitch()
+            }
+            scheduleFailClosedReconcileRetryIfNeeded()
         } catch {
             // INV-TIER-1: a tier-limit throw here is the FIRST app-side signal for the
             // lapsed-Plus / grown-union cohort whose tunnel just cold-started fail-closed

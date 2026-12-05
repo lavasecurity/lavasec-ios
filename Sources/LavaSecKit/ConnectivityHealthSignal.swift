@@ -12,6 +12,8 @@ public enum ConnectivityHealthSignalID: String, Sendable, Equatable, CaseIterabl
     case linkPath
     /// Data-path health — the peer forwarding traffic (tx advancing, rx flat over a window) (Slice C).
     case dataPath
+    /// TLS-authenticated internet response on the current physical path.
+    case internetPath
 }
 
 /// The pre-sampled evidence a ``ConnectivityHealthSignal`` reads.

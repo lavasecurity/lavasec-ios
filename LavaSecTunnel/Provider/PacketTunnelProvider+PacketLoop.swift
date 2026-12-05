@@ -127,7 +127,8 @@ extension PacketTunnelProvider {
         protocolNumber: Int,
         allowsTransientBootstrapDeferral: Bool,
         expectedLifecycleGeneration: UInt64,
-        isReplayOfARecordedDecision: Bool = false
+        isReplayOfARecordedDecision: Bool = false,
+        pathReplayDeadline: MonotonicDeadline? = nil
     ) {
         // DROPPED, not answered, when the accepting session is gone. `writeDNSResponse`
         // has no lifecycle gate of its own, so a SERVFAIL built for a retired session
@@ -221,6 +222,7 @@ extension PacketTunnelProvider {
                 admittedAtEpoch: expectedLifecycleGeneration,
                 maximumAnswerTTL: maximumAnswerTTL,
                 temporaryPauseNormalizedDomain: question.normalizedDomain,
+                pathReplayDeadline: pathReplayDeadline,
                 isReplayOfARecordedDecision: isReplayOfARecordedDecision
             )
 
@@ -249,6 +251,7 @@ extension PacketTunnelProvider {
                     protocolNumber: protocolNumberObject,
                     resolverConfiguration: resolverConfiguration,
                     admittedAtEpoch: expectedLifecycleGeneration,
+                    pathReplayDeadline: pathReplayDeadline,
                     isReplayOfARecordedDecision: isReplayOfARecordedDecision
                 )
                 return

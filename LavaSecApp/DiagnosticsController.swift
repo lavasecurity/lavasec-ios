@@ -379,6 +379,7 @@ final class DiagnosticsController: ObservableObject {
         let clearedAt = Date()
         diagnostics.clearFilteringCounts(startedAt: clearedAt)
         diagnostics.clearDomainHistory(clearedAt: clearedAt)
+        diagnostics.clearDNSFallbackHistory(clearedAt: clearedAt)
         // The "All" clear must erase the SQLite depth store too, exactly like the
         // domain-history-only clear — otherwise Domain History repopulates from
         // dns-events.sqlite as soon as the list reloads (PR #327 review).
@@ -418,7 +419,8 @@ final class DiagnosticsController: ObservableObject {
         }
 
         do {
-            try writeDiagnosticsClearControl(clearDomainHistory: true, clearFilteringCounts: true, at: clearedAt)
+            try writeDiagnosticsClearControl(clearDomainHistory: true, clearFilteringCounts: true,
+                                             clearDNSFallbackHistory: true, at: clearedAt)
             try persistDiagnostics()
             diagnosticsReadGate.markRead(modifiedAt: modificationDate(for: diagnosticsURL))
             // Strong local: see clearDomainHistory.
@@ -1013,6 +1015,7 @@ final class DiagnosticsController: ObservableObject {
     private func writeDiagnosticsClearControl(
         clearDomainHistory: Bool = false,
         clearFilteringCounts: Bool = false,
+        clearDNSFallbackHistory: Bool = false,
         at now: Date = Date()
     ) throws {
         guard let diagnosticsControlURL else {
@@ -1025,7 +1028,8 @@ final class DiagnosticsController: ObservableObject {
         try DiagnosticsControlPersistence.save(
             DiagnosticsControl(
                 clearDomainHistoryRequestedAt: clearDomainHistory ? now : existingControl.clearDomainHistoryRequestedAt,
-                clearFilteringCountsRequestedAt: clearFilteringCounts ? now : existingControl.clearFilteringCountsRequestedAt
+                clearFilteringCountsRequestedAt: clearFilteringCounts ? now : existingControl.clearFilteringCountsRequestedAt,
+                clearDNSFallbackHistoryRequestedAt: clearDNSFallbackHistory ? now : existingControl.clearDNSFallbackHistoryRequestedAt
             ),
             to: diagnosticsControlURL
         )

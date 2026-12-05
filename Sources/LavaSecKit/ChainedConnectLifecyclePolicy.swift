@@ -2,7 +2,7 @@ import Foundation
 
 /// Current provider health, separate from the setup/forwarding milestones it has witnessed.
 public enum ChainedRuntimeCondition: String, Codable, Equatable, Sendable {
-    case normal, suspended, recovering, offline, retired
+    case normal, suspended, revalidating, recovering, offline, retired
 }
 
 /// The packet-tunnel runtime's authoritative description of the protection path that is live now.

@@ -93,7 +93,7 @@ final class ProtectionShortcutWiringSourceTests: XCTestCase {
         XCTAssertTrue(signals.contains("func handleTunnelHealthNudge() {\n        refreshProviderStatusPublication()"))
         XCTAssertTrue(diagnostics.contains("SharedStateFileProtection.atomicControlPlaneWritingOptions"))
         XCTAssertTrue(diagnostics.contains("ProtectionStatusPublication.heartbeatSeconds"))
-        XCTAssertTrue(diagnostics.contains("guard tunnelLifecycleIsActive, latchedChainedLifecycleEvidenceID != nil else"))
+        XCTAssertTrue(diagnostics.contains("guard tunnelLifecycleIsActive else"))
         XCTAssertTrue(diagnostics.contains("refreshProtectionPauseStateOnly(reason: \"status-heartbeat\")"))
         XCTAssertTrue(lifecycle.contains("self?.protectionStatusHeartbeat.assumeIsolated { $0.stop() }"))
         XCTAssertTrue(lifecycle.contains("self.tunnelLifecycleIsActive = false"))

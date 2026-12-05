@@ -17,11 +17,17 @@ public final class DNSPatchRouteDiscovery: @unchecked Sendable {
     private var connections: [Int: NWConnection] = [:]
     private var observations: [Int: String] = [:]
     private var initialPolicy = DNSPatchInitialDiscoveryPolicy()
+    private var pathGate = DNSPatchPathObservationGate<NWPath>()
+    private let diagnostic: @Sendable ([String: String]) -> Void
+    private var initialSettled = false
+    private var stages = ["awaiting-path", "awaiting-path"]
 
     /// Starts bounded path evaluation for the two physical transports used by Assist.
     public init(contract: DNSPatchContract,
+        diagnostic: @escaping @Sendable ([String: String]) -> Void = { _ in },
         initialCompletion: @escaping @Sendable (DNSPatchInitialDiscoveryPolicy.Completion) -> Void,
         update: @escaping @Sendable ([String]) -> Void) {
+        self.diagnostic = diagnostic
         self.contract = contract
         self.initialCompletion = initialCompletion
         self.update = update
@@ -58,8 +64,11 @@ public final class DNSPatchRouteDiscovery: @unchecked Sendable {
 
     private func evaluate(_ path: NWPath, key: Int, type: NWInterface.InterfaceType) {
         guard !stopped else { return }
+        guard let initialInterface = DNSPatchInitialDiscoveryPolicy.Interface(rawValue: key),
+              pathGate.observe(path, on: initialInterface) else { return }
+        // Repeated equivalent callbacks must not tear down the endpoint before it can settle.
         connections.removeValue(forKey: key)?.cancel()
-        guard let initialInterface = DNSPatchInitialDiscoveryPolicy.Interface(rawValue: key) else { return }
+        noteStage(path.status == .satisfied ? "evaluating-endpoint" : "inactive", key: key)
         let initialAction = initialPolicy.pathObserved(initialInterface, isSatisfied: path.status == .satisfied)
         publishInitialAction(initialAction)
         let initialToken: UInt64?
@@ -82,6 +91,7 @@ public final class DNSPatchRouteDiscovery: @unchecked Sendable {
             guard let self, let connection, !self.stopped, self.connections[key] === connection else { return }
             switch state {
             case .ready:
+                self.noteStage("ready", key: key)
                 var endpointIsAdmitted = false
                 if let path = connection.currentPath, path.usesInterfaceType(type),
                    case .hostPort(let host, _) = path.remoteEndpoint {
@@ -105,7 +115,17 @@ public final class DNSPatchRouteDiscovery: @unchecked Sendable {
                     self.publishInitialAction(self.initialPolicy.evaluationCompleted(
                         initialInterface, token: initialToken, endpointIsAdmitted: endpointIsAdmitted))
                 }
+            case .waiting(let error):
+                let code: String
+                switch error {
+                case .posix(let value): code = "posix-\(value.rawValue)"
+                case .dns(let value): code = "dns-\(value)"
+                case .tls(let value): code = "tls-\(value)"
+                default: code = "other-network-error"
+                }
+                self.noteStage("waiting-\(code)", key: key)
             case .failed, .cancelled:
+                self.noteStage("failed", key: key)
                 self.connections.removeValue(forKey: key)?.cancel()
                 if let initialToken {
                     self.publishInitialAction(self.initialPolicy.evaluationCompleted(
@@ -127,8 +147,19 @@ public final class DNSPatchRouteDiscovery: @unchecked Sendable {
 
     private func publishInitialAction(_ action: DNSPatchInitialDiscoveryPolicy.Action) {
         guard case .complete(let completion) = action else { return }
+        if !initialSettled {
+            diagnostic(["wifiStage": stages[0], "cellularStage": stages[1], "phase": "settled",
+                "reason": { if case .failed(let failure) = completion { return failure.rawValue }; return "succeeded" }()])
+        }
+        initialSettled = true
         if case .failed = completion { stopMonitoring() }
         initialCompletion(completion)
+    }
+
+    private func noteStage(_ stage: String, key: Int) {
+        guard !initialSettled, stages[key] != stage else { return }
+        stages[key] = stage
+        diagnostic(["wifiStage": stages[0], "cellularStage": stages[1], "phase": "evaluating"])
     }
 
     private func stopMonitoring() {

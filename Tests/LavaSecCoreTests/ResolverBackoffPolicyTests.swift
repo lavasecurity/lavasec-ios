@@ -256,7 +256,7 @@ final class ResolverBackoffPolicyTests: XCTestCase {
             "with nothing healthy to prefer, the ladder is handed back in its original order")
     }
 
-    /// Every refusal WE make leaves the endpoint available — asserted for all three, not two.
+    /// Lifecycle, source-port, and pre-send budget refusals leave the endpoint available.
     ///
     /// `.resolverPortUnavailable` was the third member of this family and the only one with no
     /// assertion behind its "MUST NOT BACK OFF" doc block: the behaviour held, through the
@@ -276,6 +276,7 @@ final class ResolverBackoffPolicyTests: XCTestCase {
     func testTokenRefusalsDoNotThrottleTheEndpoint() {
         for outcome: ResolverAttemptOutcome in [
             .refusedAfterLifecycleEnded, .refusedAfterLatchReplaced, .resolverPortUnavailable,
+            .expiredBeforeSend, .tierBudgetExpiredBeforeSend, .resolverCapacityUnavailable,
         ] {
             let clock = FakeResolverBackoffClock(now: Date(timeIntervalSince1970: 4_000))
             var policy = ResolverBackoffPolicy(interval: 30, clock: clock)

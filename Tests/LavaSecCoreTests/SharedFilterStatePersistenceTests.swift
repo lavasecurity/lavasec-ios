@@ -33,7 +33,31 @@ final class SharedFilterStatePersistenceTests: XCTestCase {
         return lib
     }
 
-    func testWritesBothFilesAndBumpsGenerationPastOnDisk() throws {
+    func testWarmCacheRepairWaitsForCommittedInputsAcrossImportAndRollback() {
+        let committed = config(generation: 3)
+        var active = library(generation: 3)
+        active.mutateFilter(id: active.activeFilterID) { $0.lastCompiledToken = "published" }
+        func matches(_ live: AppConfiguration, _ disk: AppConfiguration, _ stored: FilterLibrary, _ token: String) -> Bool {
+            SharedFilterStatePersistence.matchesPublishedCacheInputs(configuration: live, library: active,
+                persistedConfiguration: disk, persistedLibrary: stored, artifactToken: token)
+        }
+        var speculative = committed
+        speculative.enabledBlocklistIDs = ["imported"]
+        XCTAssertFalse(matches(speculative, committed, active, "published"))
+        var next = speculative
+        next.configurationGeneration += 1
+        XCTAssertFalse(matches(next, next, active, "published"))
+        var nextLibrary = active
+        nextLibrary.configurationGeneration = next.configurationGeneration
+        nextLibrary.mutateFilter(id: nextLibrary.activeFilterID) { $0.lastCompiledToken = "new" }
+        XCTAssertFalse(matches(next, next, nextLibrary, "published"))
+        XCTAssertTrue(matches(committed, committed, active, "published"), "rollback restores the durable cache basis")
+        active = nextLibrary
+        XCTAssertFalse(matches(next, next, nextLibrary, "published"))
+        XCTAssertTrue(matches(next, next, nextLibrary, "new"))
+    }
+
+    func testReviewedBasisAllowsAnOlderPayloadAndBumpsGenerationPastOnDisk() throws {
         let urls = makeURLs()
         defer { try? FileManager.default.removeItem(at: urls.config.deletingLastPathComponent()) }
 
@@ -45,7 +69,8 @@ final class SharedFilterStatePersistenceTests: XCTestCase {
             configuration: config(generation: 2), // in-memory LOWER than on-disk (e.g. post-restore reset)
             library: library(generation: 2),
             configurationURL: urls.config,
-            filterLibraryURL: urls.library
+            filterLibraryURL: urls.library,
+            rejectsAdvancedBeyond: 5
         )
 
         // Monotonic: one past max(in-memory 2, on-disk 5) = 6.
@@ -59,6 +84,37 @@ final class SharedFilterStatePersistenceTests: XCTestCase {
         XCTAssertEqual(onDiskConfig.configurationGeneration, 6)
         XCTAssertEqual(onDiskLibrary.configurationGeneration, 6)
         XCTAssertEqual(onDiskLibrary.activeFilterID, "f1")
+    }
+
+    func testReloadedStartupCanRepairAfterALibraryOnlyGenerationAdvance() throws {
+        let urls = makeURLs()
+        defer { try? FileManager.default.removeItem(at: urls.config.deletingLastPathComponent()) }
+        let startup = try SharedFilterStatePersistence.writeConfigurationAndLibrary(
+            configuration: config(generation: 0), library: library(generation: 0, activeFilterID: "f1"),
+            configurationURL: urls.config, filterLibraryURL: urls.library)
+        var promotedLibrary = startup.library
+        promotedLibrary.mutateFilter(id: "f2") { $0.lastCompiledToken = "promoted-token" }
+        let advanced = try SharedFilterStatePersistence.writeConfigurationAndLibrary(
+            configuration: startup.configuration, library: promotedLibrary,
+            configurationURL: urls.config, filterLibraryURL: urls.library)
+        // No replacement artifact or pending-switch marker accompanies a library-only write.
+        XCTAssertThrowsError(try SharedFilterStatePersistence.writeConfigurationAndLibrary(
+            configuration: startup.configuration, library: startup.library,
+            configurationURL: urls.config, filterLibraryURL: urls.library)) {
+            XCTAssertTrue($0 is SharedFilterStatePersistence.StaleBaseGenerationError)
+        }
+
+        let reloadedConfiguration = try JSONDecoder().decode(
+            AppConfiguration.self, from: Data(contentsOf: urls.config))
+        let reloadedLibrary = try JSONDecoder().decode(
+            FilterLibrary.self, from: Data(contentsOf: urls.library))
+        let repaired = try SharedFilterStatePersistence.writeConfigurationAndLibrary(
+            configuration: reloadedConfiguration, library: reloadedLibrary,
+            configurationURL: urls.config, filterLibraryURL: urls.library,
+            rejectsAdvancedBeyond: reloadedConfiguration.configurationGeneration)
+        XCTAssertEqual(repaired.configuration.configurationGeneration, advanced.configuration.configurationGeneration + 1)
+        XCTAssertEqual(repaired.library.activeFilterID, advanced.library.activeFilterID)
+        XCTAssertEqual(repaired.library.filter(id: "f2")?.lastCompiledToken, "promoted-token")
     }
 
     // MARK: In-lock active-filter precondition

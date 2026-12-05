@@ -12,17 +12,19 @@ import LavaSecKit
 /// had no executable coverage either. `return false` could be flipped to `return true` with the
 /// entire suite green (sweep, PR #623). This file is that missing coverage.
 final class DNSTransportOutcomeTests: XCTestCase {
-    /// A DECLINED SEND is not evidence the transport is unhealthy; everything else here is.
+    /// A declined send or valid late reply cannot establish that the transport is unhealthy.
     ///
     /// Driven off `allCases` rather than a written-out list, because the doc block's own
     /// justification for making this a category is that "a fourth refusal added later would have
     /// to find all of them" — a hand-maintained list is exactly what fails to deliver that.
-    func testOnlyADeclinedSendIsNotTransportFailureEvidence() {
-        let declined: Set<DNSTransportOutcome> = [.refusedAfterLatchReplaced, .expiredBeforeSend]
+    func testOnlyRefusalsAndValidatedLateRepliesAvoidTransportFailureEvidence() {
+        let neutral: Set<DNSTransportOutcome> = [
+            .refusedAfterLatchReplaced, .expiredBeforeSend, .tierBudgetExpiredBeforeSend, .replyAfterDeadline
+        ]
         for outcome in DNSTransportOutcome.allCases {
             XCTAssertEqual(
-                outcome.isTransportFailureEvidence, !declined.contains(outcome),
-                "\(outcome.rawValue) is classified against the declined-send set, not by default")
+                outcome.isTransportFailureEvidence, !neutral.contains(outcome),
+                "\(outcome.rawValue) is classified against explicit neutral evidence, not by default")
         }
     }
 
@@ -34,6 +36,36 @@ final class DNSTransportOutcomeTests: XCTestCase {
         XCTAssertFalse(outcome.isTransientLocalFailure)
         XCTAssertEqual(ResolverBackoffPolicy.AttemptOutcome(outcome), .backedOff)
         XCTAssertEqual(ResolverOrganicUpstreamEvidence.AttemptOutcome(outcome), .notAttempted)
+    }
+
+    func testTierBudgetExpiryIsNeutralAndLeavesTheNextTierAvailable() {
+        let outcome = ResolverAttemptOutcome(DNSTransportOutcome.tierBudgetExpiredBeforeSend)
+        XCTAssertTrue(outcome.isDeliberateRefusal)
+        XCTAssertFalse(outcome.endsTheResolutionLadder)
+        XCTAssertFalse(outcome.reachedTheWire)
+        XCTAssertFalse(outcome.isTransientLocalFailure)
+        XCTAssertEqual(ResolverBackoffPolicy.AttemptOutcome(outcome), .backedOff)
+        XCTAssertEqual(ResolverOrganicUpstreamEvidence.AttemptOutcome(outcome), .notAttempted)
+    }
+
+    func testGlobalResolverCapacityIsNeutralAndEndsTheLadder() {
+        let outcome = ResolverAttemptOutcome.resolverCapacityUnavailable
+        XCTAssertTrue(outcome.isDeliberateRefusal)
+        XCTAssertTrue(outcome.endsTheResolutionLadder)
+        XCTAssertFalse(outcome.reachedTheWire)
+        XCTAssertFalse(outcome.isTransientLocalFailure)
+        XCTAssertEqual(ResolverBackoffPolicy.AttemptOutcome(outcome), .backedOff)
+        XCTAssertEqual(ResolverOrganicUpstreamEvidence.AttemptOutcome(outcome), .notAttempted)
+    }
+
+    func testValidLateReplyIsLivenessWithoutAnotherAuthorityOrEndpointPenalty() {
+        let outcome = ResolverAttemptOutcome(DNSTransportOutcome.replyAfterDeadline)
+        XCTAssertFalse(outcome.isDeliberateRefusal)
+        XCTAssertTrue(outcome.endsTheResolutionLadder)
+        XCTAssertTrue(outcome.reachedTheWire)
+        XCTAssertFalse(outcome.isTransientLocalFailure)
+        XCTAssertEqual(ResolverBackoffPolicy.AttemptOutcome(outcome), .success)
+        XCTAssertEqual(ResolverOrganicUpstreamEvidence.AttemptOutcome(outcome), .success)
     }
 
     /// The discrimination, stated as the consequence rather than the classification.

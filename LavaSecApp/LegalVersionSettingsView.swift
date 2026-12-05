@@ -31,10 +31,18 @@ enum VersionDiagnostics {
     /// The RN screen uses this ordered inventory; IDs never derive from localized copy.
     static func healthSections(for m: AppViewModel, handshake: LavaSecAppGroup.ChainedHandshakeStatus?) -> [HealthSection] {
         let h = m.tunnelHealth
-        let network = [["Network", m.tunnelNetworkText], ["Network path", m.tunnelNetworkPathText],
+        var network = [["Network", m.tunnelNetworkText], ["Network path", m.tunnelNetworkPathText],
             ["Network changes", m.tunnelNetworkChangeText], ["Last network change", m.tunnelLastNetworkChangeText],
             ["Runtime resets", m.tunnelResolverRuntimeResetText], ["Last runtime reset", m.tunnelLastResolverRuntimeResetText],
             ["Data path", h.isChainedUpstreamActive ? "Chained (VPN)" : "DNS-only"]]
+        if !h.isChainedUpstreamActive {
+            let evidence = h.internetPath
+            let internet = evidence == nil ? "Not sampled"
+                : evidence?.isVerified(now: Date()) == true ? "Internet check passed"
+                : evidence?.state == .checking ? "Checking internet access" : "Internet unverified"
+            network += [["Internet access", internet],
+                ["Last internet check", evidence?.checkedAt.map { $0.formatted(date: .omitted, time: .standard) } ?? "None yet"]]
+        }
         var performance = [["Last resolver", h.lastResolverAddress ?? "None yet"], ["DoH protocol", m.tunnelDoHProtocolText]]
         var chaining: [[String]] = []
         if h.isChainedUpstreamActive {

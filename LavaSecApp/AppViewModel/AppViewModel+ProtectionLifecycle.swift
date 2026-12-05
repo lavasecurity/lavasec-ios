@@ -1254,7 +1254,6 @@ extension AppViewModel {
             // including late proof, and the connection/intent fence prevents stale feedback.
             awaitsProtectionOnHaptic = false
             beginChainedEstablishmentDiagnostics()
-            appendNetworkActivity(.protectionConnected)
         } else if previousStatus == .connected, currentStatus != .connected {
             // Invalidate delayed work before reducing the departure. A direct Restart may rotate
             // the shared generation in another process, while OFF/reconnect already advanced the

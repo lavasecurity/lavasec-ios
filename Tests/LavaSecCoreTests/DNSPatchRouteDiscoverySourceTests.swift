@@ -1,6 +1,57 @@
 import XCTest
 
 final class DNSPatchRouteDiscoverySourceTests: XCTestCase {
+    func testPreparationReservationsAndPathCallbacksCannotRaceOrBypassReadiness() throws {
+        let source = try readSource(.packetTunnelProviderLifecycle)
+        let scheduled = try sourceBlock(in: source, startingAt: "private func scheduleDNSPatchDiscoveryAttempt(",
+            endingBefore: "private func handleDNSPatchDiscoveryAttempt(")
+        XCTAssertTrue(sourceContainsInOrder(["self.dnsPatchStartupScheduleGeneration == scheduleGeneration",
+            "self.dnsPatchStartupRecovery?.reserveAttempt(now: now)", "self.persistDNSPatchStartupRecovery()",
+            "self.dnsPatchDiscovery = DNSPatchRouteDiscovery"], in: scheduled))
+        XCTAssertTrue(scheduled.contains(".blockedDNSRoutes"))
+        let discovery = try readSource(.dnsPatchRouteDiscovery)
+        XCTAssertTrue(sourceContainsInOrder(["pathGate.observe(path, on: initialInterface)",
+            "connections.removeValue(forKey: key)?.cancel()", "initialPolicy.pathObserved"], in: discovery))
+        let network = try readSource(.packetTunnelProviderNetworkPath)
+        let sample = try sourceBlock(in: network, startingAt: "func sampleInternetPathHealthIfDue()",
+            endingBefore: "func resumeChainedRecoveryAfterPreparation()")
+        XCTAssertFalse(sample.contains("guard tunnelLifecycleIsActive, tunnelStartupDidComplete"))
+        XCTAssertTrue(sample.contains("dnsHealthAuthority().physicalInterfaceHealthProbesMayRun"))
+        let completed = try sourceBlock(in: network, startingAt: "func resumeChainedRecoveryAfterPreparation()",
+            endingBefore: "func stopInternetPathHealth()")
+        XCTAssertFalse(completed.contains("hasNewVerification"),
+            "Preparation may outlive multiple healthy checks; readiness must revalidate current evidence once.")
+        XCTAssertTrue(completed.contains("attemptChainedSurrenderAutoRecoveryIfNeeded()"))
+        let recovery = try sourceBlock(in: network, startingAt: "private func chainedAutoRecoveryRemainsViable(",
+            endingBefore: "private func attemptChainedSurrenderAutoRecoveryIfNeeded(")
+        XCTAssertEqual(recovery.components(separatedBy: "&& tunnelStartupDidComplete").count - 1, 2)
+        let reconnect = try readSource(.packetTunnelProviderSelfReconnect)
+        let teardown = try sourceBlock(in: reconnect, startingAt: "private func performGuardedSelfReconnectTeardown(",
+            endingBefore: "private func selfReconnectProtectionIsWanted()")
+        XCTAssertTrue(sourceContainsInOrder(["guard self.tunnelStartupDidComplete else", "self.hasRequestedSelfReconnect = false",
+            "Self.saveSelfReconnectAttemptTimes", "self.cancelTunnelWithError(nil)"], in: teardown))
+    }
+
+    func testDiscoveryRetriesRetainThePreparationAndCannotSpendTheChainedOutageBudget() throws {
+        let source = try readSource(.packetTunnelProviderLifecycle)
+        let start = try sourceBlock(in: source, startingAt: "override func startTunnel(", endingBefore: "override func stopTunnel(")
+        XCTAssertTrue(sourceContainsInOrder([
+            "prepareDNSPatchInitialSettings(", "if let discoveryError", "return",
+            "buildChainedRuntimeIfLatched(", "setTunnelNetworkSettings(settingsBundle.settings)",
+        ], in: start))
+        let attempt = try sourceBlock(in: source, startingAt: "private func handleDNSPatchDiscoveryAttempt(",
+            endingBefore: "private func completeDNSPatchInitialDiscovery(")
+        XCTAssertTrue(attempt.contains("self.isCurrentTunnelLifecycle(lifecycleGeneration)"))
+        XCTAssertTrue(attempt.contains("self.dnsPatchStartupAttempt == attempt"))
+        XCTAssertTrue(sourceContainsInOrder(["case .failed(let failure):", "self.dnsPatchStartupRecovery?.failed(",
+            "self.persistDNSPatchStartupRecovery()", "self.scheduleDNSPatchDiscoveryAttempt("], in: attempt))
+        XCTAssertFalse(attempt.contains("cleanUpTunnelRuntimeAfterFailedStart"))
+        let invalidation = try sourceBlock(in: source, startingAt: "private func invalidateTunnelLifecycle(",
+            endingBefore: "/// Whether a tunnel session")
+        XCTAssertTrue(invalidation.contains("self.dnsPatchStartupRetryWork?.cancel()"))
+        XCTAssertTrue(invalidation.contains("self.cancelDNSPatchStartupInstallCompletion()"))
+    }
+
     func testInitialSettingsCallbackRejectsStaleErrorsBeforeRuntimeCleanup() throws {
         let source = try readSource(.packetTunnelProviderLifecycle)
         let initialCallback = try sourceBlock(in: source,
