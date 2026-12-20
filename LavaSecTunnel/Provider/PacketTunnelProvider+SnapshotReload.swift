@@ -208,6 +208,7 @@ extension PacketTunnelProvider {
                 #if DEBUG || LAVA_QA_TOOLS
                 LavaSecDeviceDebugLog.append(component: "tunnel", event: "loadSnapshot-reload-noop", details: [
                     "generation": "\(generation)",
+                    "configurationGeneration": "\(configuration.configurationGeneration)",
                     "reason": reason
                 ])
                 loadSpan.end(details: ["status": "noop"])
@@ -435,6 +436,7 @@ extension PacketTunnelProvider {
             let duration = Date().timeIntervalSince(startedAt)
             LavaSecDeviceDebugLog.append(component: "tunnel", event: "loadSnapshot-loaded", details: [
                 "generation": "\(generation)",
+                "configurationGeneration": "\(configuration.configurationGeneration)",
                 "reason": reason,
                 "durationMs": "\(Int((duration * 1_000).rounded()))",
                 "blockRuleCount": "\(runtimeSnapshot.blockRuleCount)",

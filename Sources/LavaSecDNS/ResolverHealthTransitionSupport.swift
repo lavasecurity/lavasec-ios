@@ -74,7 +74,7 @@ enum ResolverHealthTransitionSupport {
         )
 
         var scheduledWedgeRecovery = false
-        if assessment.primaryAction == .reconnect {
+        if assessment.needsResolverProbe {
             if state.reconnectEpisode == nil {
                 let reason = state.episode.lastFailureReason ?? "upstream-failed"
                 state.reconnectEpisode = ResolverReconnectEpisodeEvidence(

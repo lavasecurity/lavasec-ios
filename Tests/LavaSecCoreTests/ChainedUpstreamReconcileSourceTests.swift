@@ -16,7 +16,7 @@ final class ChainedUpstreamReconcileSourceTests: XCTestCase {
         let block = try sourceBlock(
             in: app,
             startingAt: "func persistPaidPlanFlag(_ isPaid: Bool) throws {",
-            endingBefore: "// MARK: - Account hub bridge"
+            endingBefore: "// MARK: - Diagnostics hub bridge"
         )
 
         let paidIdx = try XCTUnwrap(block.range(of: "configuration.isPaid = isPaid")?.lowerBound)
@@ -53,7 +53,7 @@ final class ChainedUpstreamReconcileSourceTests: XCTestCase {
         let persist = try sourceBlock(
             in: source,
             startingAt: "func persistPaidPlanFlag(_ isPaid: Bool) throws {",
-            endingBefore: "// MARK: - Account hub bridge")
+            endingBefore: "// MARK: - Diagnostics hub bridge")
         // Both flags captured before the mutation, and both restored on a throw — the
         // in-memory state must not describe a write that did not land.
         XCTAssertTrue(persist.contains("let previousIsPaid = configuration.isPaid"))

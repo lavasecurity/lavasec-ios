@@ -24,7 +24,7 @@ final class ConnectivityHealthSupervisorTests: XCTestCase {
         let health: TunnelHealthSnapshot
         let now: Date
         let policySeverity: ProtectionConnectivitySeverity
-        let policyAction: ProtectionConnectivityAction
+        let needsProbe: Bool
         /// The overall level while the data-path signal is healthy/absent (DNS+link alone).
         let baseOverallLevel: HealthVerdict.Level
     }
@@ -37,7 +37,7 @@ final class ConnectivityHealthSupervisorTests: XCTestCase {
                 health: TunnelHealthSnapshot(),
                 now: t,
                 policySeverity: .healthy,
-                policyAction: .turnOff,
+                needsProbe: false,
                 baseOverallLevel: .healthy),
             Fixture(
                 name: "needs-reconnect (post-network-change timeout streak)",
@@ -54,14 +54,14 @@ final class ConnectivityHealthSupervisorTests: XCTestCase {
                     lastUpstreamFailureAt: t.addingTimeInterval(8)),
                 now: t.addingTimeInterval(12),
                 policySeverity: .needsReconnect,
-                policyAction: .reconnect,
+                needsProbe: true,
                 baseOverallLevel: .down),
             Fixture(
                 name: "network-unavailable (path not satisfied)",
                 health: TunnelHealthSnapshot(networkPathIsSatisfied: false, lastNetworkChangeAt: t),
                 now: t.addingTimeInterval(12),
                 policySeverity: .networkUnavailable,
-                policyAction: .turnOff,
+                needsProbe: false,
                 baseOverallLevel: .down),
             Fixture(
                 name: "dns-slow (repeated slow successful answers)",
@@ -75,7 +75,7 @@ final class ConnectivityHealthSupervisorTests: XCTestCase {
                     lastSlowUpstreamResponseAt: t.addingTimeInterval(60)),
                 now: t.addingTimeInterval(61),
                 policySeverity: .dnsSlow,
-                policyAction: .reconnect,
+                needsProbe: true,
                 baseOverallLevel: .degraded),
             Fixture(
                 name: "device-dns-fallback (active mode after network change)",
@@ -88,7 +88,7 @@ final class ConnectivityHealthSupervisorTests: XCTestCase {
                     lastUpstreamSuccessAt: t.addingTimeInterval(4)),
                 now: t.addingTimeInterval(30),
                 policySeverity: .usingDeviceDNSFallback,
-                policyAction: .turnOff,
+                needsProbe: false,
                 baseOverallLevel: .degraded),
         ]
     }
@@ -116,7 +116,7 @@ final class ConnectivityHealthSupervisorTests: XCTestCase {
             let assessment = ProtectionConnectivityPolicy.assessment(
                 isConnected: true, health: f.health, now: f.now)
             XCTAssertEqual(assessment.severity, f.policySeverity, "\(f.name): severity drifted")
-            XCTAssertEqual(assessment.primaryAction, f.policyAction, "\(f.name): action drifted")
+            XCTAssertEqual(assessment.needsResolverProbe, f.needsProbe, "\(f.name): action drifted")
         }
     }
 
@@ -206,14 +206,11 @@ final class ConnectivityHealthSupervisorTests: XCTestCase {
         }
     }
 
-    /// A genuine DNS `.needsReconnect` surfaces a reconnect ONLY under physical-path ownership; while
-    /// the tunnel supervisor owns health it is clamped to `.turnOff` (a physical restart is the
-    /// INV-CHAIN-1 leak / #548 loop).
-    func testDNSReconnectIsGatedByOwnership() {
-        for f in Self.fixtures() where f.policyAction == .reconnect {
+    func testRawSignalDiagnosticsCannotAuthorizeAUserReconnect() {
+        for f in Self.fixtures() where f.needsProbe {
             let physical = ConnectivityHealthSupervisor().assess(
                 for: inputs(f, dataPath: nil), authority: Self.physicalAuthority, now: f.now)
-            XCTAssertEqual(physical.recommendedAction, .reconnect, "\(f.name): physical owner may reconnect")
+            XCTAssertEqual(physical.recommendedAction, .turnOff, "\(f.name): raw evidence grants no restart")
 
             let chained = ConnectivityHealthSupervisor().assess(
                 for: inputs(f, dataPath: nil), authority: Self.chainedAuthority, now: f.now)
@@ -221,14 +218,12 @@ final class ConnectivityHealthSupervisorTests: XCTestCase {
         }
     }
 
-    /// The data path does not SUPPRESS a legitimate reconnect either: a `.needsReconnect` DNS state
-    /// under physical ownership still recommends reconnect even when the data path is simultaneously
-    /// down. Together with the test above this proves the data path is orthogonal to the action.
-    func testDataPathDownDoesNotSuppressALegitimateReconnect() {
+    func testDataPathDownDoesNotSuppressAPublishedUserAction() {
         let reconnecting = Self.fixtures().first { $0.name.hasPrefix("needs-reconnect") }!
         let assessment = ConnectivityHealthSupervisor().assess(
             for: inputs(reconnecting, dataPath: Self.dataPathDown),
             authority: Self.physicalAuthority,
+            recovery: .init(scope: UUID(), step: .reconnect, service: .uncovered(device: .tierOne), severity: .needsReconnect, budget: nil),
             now: reconnecting.now)
         XCTAssertEqual(assessment.recommendedAction, .reconnect)
         XCTAssertEqual(assessment.overallLevel, .down)
@@ -267,6 +262,7 @@ final class ConnectivityHealthSupervisorTests: XCTestCase {
         let physical = supervisor.assess(
             for: inputs(reconnecting, dataPath: nil),
             authority: Self.physicalAuthority,
+            recovery: .init(scope: UUID(), step: .reconnect, service: .uncovered(device: .tierOne), severity: .needsReconnect, budget: nil),
             now: reconnecting.now)
         XCTAssertEqual(physical.verdict(for: .dnsResolution), .down("needs-reconnect"))
         XCTAssertEqual(physical.overallLevel, .down)

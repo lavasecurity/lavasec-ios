@@ -404,6 +404,7 @@ extension PacketTunnelProvider {
         }
         beginFreshProtectionVPNSession(reason: reason)
         Self.closeDanglingSelfReconnectGapIfNeeded()
+        Self.logProviderGapIfStamped()
         // RELOAD the diagnostics + depth stores from the now-readable files BEFORE anything
         // can persist: the boot loaded them as empty and serve-path markers dirtied that
         // emptiness (Codex P1 round 6 on #377). Ordering is airtight on the serialized

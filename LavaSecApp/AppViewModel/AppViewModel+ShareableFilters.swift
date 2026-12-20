@@ -204,7 +204,6 @@ extension AppViewModel {
             }
             applyCatalogSyncResult(prepared.catalogResult)
             appendAppNetworkActivity(.changeFilters)
-            backup.scheduleAutomaticBackupAfterConfigurationChange()
 
             await notifyTunnelSnapshotUpdated()
             guard configurationReplacementGate.isCurrent(importToken) else {
@@ -385,16 +384,17 @@ extension AppViewModel {
     /// launch hook and cannot be forgotten by a future reader — there is only one read path.
     /// pinned: ProtectionOnDemandSourceTests.testTheBugReportReadsFocusDiagnosticsUnderConsent
     var focusDiagnosticsUnderConsent:
-        (last: FocusSwitchDiagnosticRecord?, failure: FocusSwitchDiagnosticRecord?)
+        (last: FocusSwitchDiagnosticRecord?, failure: FocusSwitchDiagnosticRecord?, recent: [FocusSwitchDiagnosticRecord])
     {
         Self.withFocusDiagnosticsConsent { consented in
             guard consented else {
                 FocusSwitchDiagnostics.clear(in: LavaSecAppGroup.sharedDefaults)
-                return (nil, nil)
+                return (nil, nil, [])
             }
             return (
                 FocusSwitchDiagnostics.last(in: LavaSecAppGroup.sharedDefaults),
-                FocusSwitchDiagnostics.lastFailure(in: LavaSecAppGroup.sharedDefaults)
+                FocusSwitchDiagnostics.lastFailure(in: LavaSecAppGroup.sharedDefaults),
+                FocusSwitchDiagnostics.recent(in: LavaSecAppGroup.sharedDefaults)
             )
         }
     }

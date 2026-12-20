@@ -1138,15 +1138,17 @@ final class ProtectionOnDemandSourceTests: XCTestCase {
             gate.contains("FocusSwitchDiagnostics.clear(in: LavaSecAppGroup.sharedDefaults)"),
             "and PURGE the legacy record rather than merely hiding it — an upgrading user who "
                 + "never toggles the switch would otherwise keep it on disk forever")
-        XCTAssertTrue(gate.contains("return (nil, nil)"), "and surface nothing")
+        XCTAssertTrue(gate.contains("return (nil, nil, [])"), "and surface nothing")
 
         // THE ONLY READ PATH. If the bundle read the store directly it would bypass the gate, and
         // the purge would never run for the user it exists for.
         XCTAssertTrue(
-            source.contains("lastFocusSwitch: focusDiagnosticsUnderConsent.last"),
+            source.contains("let focusDiagnostics = focusDiagnosticsUnderConsent")
+                && source.contains("lastFocusSwitch: focusDiagnostics.last")
+                && source.contains("recentFilterSwitches: focusDiagnostics.recent"),
             "the bundle must read through the gate, not the store")
         XCTAssertTrue(
-            source.contains("lastFocusFailure: focusDiagnosticsUnderConsent.failure"),
+            source.contains("lastFocusFailure: focusDiagnostics.failure"),
             "both slots must read through the gate")
     }
 

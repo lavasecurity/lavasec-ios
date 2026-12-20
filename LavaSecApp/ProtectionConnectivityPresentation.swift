@@ -34,7 +34,7 @@ enum ProtectionConnectivityPresentation {
         case .usingEncryptedFallback:
             return "Filtering is on using encrypted backup DNS."
         case .dnsSlow:
-            return "Reconnect or change your DNS provider."
+            return "Filtering happens locally on this device."
         case .networkUnavailable:
             return "Lava will retry when the network returns."
         case .needsReconnect:

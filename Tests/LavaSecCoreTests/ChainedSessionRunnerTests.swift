@@ -2352,6 +2352,43 @@ final class ChainedSessionRunnerTests: XCTestCase {
                 + "pays for a catch-up pass on the data path")
     }
 
+    /// A forced handshake is stamped from the engine's cached time, so a stalled runner must ask
+    /// the timers the time before it starts one. Otherwise a wake after 90 s of sleep records the
+    /// handshake as begun before the sleep and the next pass expires the session.
+    ///
+    /// The ORDER is what is pinned, and it is read from the wire. The local session runs a
+    /// 1-second persistent keepalive, so after 1.5 s of engine time the catch-up pass emits a
+    /// 32-byte keepalive. That pass only emits it while no handshake is in progress
+    /// (`timers.rs:215`, `:279`), so a keepalive ahead of the 148-byte initiation means the pass
+    /// ran first. A pass run after the initiation would emit nothing. The expiry itself needs
+    /// 90 s of engine time, which no unit test can spend.
+    func testAForcedHandshakeAfterAStallAsksTheTimersFirst() throws {
+        let clock = SteppableEngineClock()
+        let harness = try ChainedSessionHarness(engineClock: clock.read, keepaliveSeconds: 1)
+        try harness.completeHandshake()
+
+        // Engine time for the keepalive to come due; steppable time for the staleness.
+        Thread.sleep(forTimeInterval: 1.5)
+        clock.advance(by: ChainedSessionRunner.engineTimerFreshnessBoundNanoseconds)
+        let sentBefore = harness.channel.sent.count
+        harness.runner.forceHandshake()
+        harness.settle()
+        XCTAssertEqual(
+            harness.runner.snapshotCounters().engineTimerCatchUpCount, 1,
+            "a stalled runner started a handshake without asking the timers the time")
+        XCTAssertEqual(
+            harness.channel.sent.dropFirst(sentBefore).map(\.count), [32, 148],
+            "the catch-up pass did not run ahead of the forced initiation")
+
+        // Fresh timers drive no pass. Without this the count above also passes against a guard
+        // that fires unconditionally.
+        harness.runner.forceHandshake()
+        harness.settle()
+        XCTAssertEqual(
+            harness.runner.snapshotCounters().engineTimerCatchUpCount, 1,
+            "a forced handshake on fresh timers drove a catch-up pass")
+    }
+
     /// The drain consults the same guard as `encapsulate` and `decapsulate`, and defers to
     /// timer output that consumed the last transport slot.
     ///

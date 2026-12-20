@@ -20,7 +20,7 @@ function setup(retainThroughInactivity=false,cacheable=false,initialCommand:AppC
   const requests:ReturnType<typeof deferred<string[]>>[]=[];
   const command=jest.fn(()=>{const request=deferred<string[]>();requests.push(request);return request.promise;});
   const app={command,subscribe:()=>()=>{},getInvalidation:()=>0} as unknown as AppStore;
-  const live=cacheable?{backgroundPrivacyCoverRequired:optOut?false:undefined,session:initialSession(),security:{unavailable:false,sourceRevision:'owner-and-clear-1'},account:{signedIn:false,status:'',detail:''}}:undefined;
+  const live=cacheable?{backgroundPrivacyCoverRequired:optOut?false:undefined,session:initialSession(),security:{unavailable:false,sourceRevision:'owner-and-clear-1'}}:undefined;
   const wrapper=({children}:PropsWithChildren)=><ReviewContext.Provider value={{app,live} as ReviewState}>{children}</ReviewContext.Provider>;
   const hook=renderHook(({command,scope}:{command:AppCommand|null;scope:string})=>useAppQuery<string[]>(command,scope,retainThroughInactivity),{wrapper,initialProps:{command:initialCommand as AppCommand|null,scope:'blocked'}});
   return {...hook,requests,command,app,wrapper,live,unmountScreen:hook.unmount,unmount:()=>{hook.unmount();clearAppReadCache(app);}};
@@ -258,14 +258,14 @@ test.each(retainedReads)('$type with unknown authorization still clears on inact
     unmount();
   } finally {events.restore();}
 });
-test.each(retainedReads.flatMap(query=>['account','logs','locked-storage','revoked-read','protected'].map(change=>({query,change}))))('$query.type cannot replay after $change changes during an interruption',async({query,change})=>{
+test.each(retainedReads.flatMap(query=>['owner','logs','locked-storage','revoked-read','protected'].map(change=>({query,change}))))('$query.type cannot replay after $change changes during an interruption',async({query,change})=>{
   const events=lifecycle();
   try {
     const {result,rerender,requests,live,app,unmount}=setup(false,true,query);
     await act(async()=>requests[0]!.resolve(['accepted']));
     events.emit('inactive');
     expect(result.current.value).toBeUndefined();
-    if(change==='account')live!.account.signedIn=true;
+    if(change==='owner')Object.assign(live!.security,{ownerRevision:'owner-2'});
     if(change==='logs')live!.session.logs['Network activity']=!live!.session.logs['Network activity'];
     if(change==='locked-storage')live!.security.unavailable=true;
     if(change==='revoked-read')app.getReadEpoch=()=>1;
@@ -536,14 +536,14 @@ test('an all-off mounted route retains its painted value through blur and deferr
   } finally {unmount();mockFocused=true;jest.useRealTimers();}
 });
 
-test.each(['source','account','logs','protected','passcode','command','retention-key'])('an all-off displayed query cannot survive or revive after its %s scope changes',async change=>{
+test.each(['source','owner','logs','protected','passcode','command','retention-key'])('an all-off displayed query cannot survive or revive after its %s scope changes',async change=>{
   const events=lifecycle();const {result,rerender,requests,live,unmount}=setup(false,true,stats,true);
   try {
     await act(async()=>requests[0]!.resolve(['3704']));events.emit('inactive');
     expect(result.current.value).toEqual(['3704']);
     const original=JSON.stringify(live);
     if(change==='source')live!.security.sourceRevision='owner-and-clear-2';
-    if(change==='account')live!.account.signedIn=true;
+    if(change==='owner')Object.assign(live!.security,{ownerRevision:'owner-2'});
     if(change==='logs')live!.session.logs['Network activity']=!live!.session.logs['Network activity'];
     if(change==='protected')live!.session.protectedActions['View Activities']=true;
     if(change==='passcode')live!.session.passcode=!live!.session.passcode;
@@ -587,12 +587,12 @@ test('a generic transient refresh error keeps the same all-off painted share sco
   } finally {unmount();}
 });
 
-test('explicit native display identity preserves painted values through benign source, grant, account status and credential churn',async()=>{
+test('explicit native display identity preserves painted values through benign source, grant and credential churn',async()=>{
   const events=lifecycle();const {result,rerender,requests,live,unmount}=setup(false,true,stats,true);
   Object.assign(live!.security,{ownerRevision:'owner-1',displayClearRevision:'clear-1'});rerender({command:stats,scope:'blocked'});
   try{
     await act(async()=>requests.at(-1)!.resolve(['3704']));events.emit('inactive');
-    live!.account.status='Refreshing';live!.account.detail='Checking connection';live!.session.passcode=!live!.session.passcode;
+    live!.session.passcode=!live!.session.passcode;
     Object.assign(live!.security,{sourceRevision:'source-2',readRevision:9});rerender({command:stats,scope:'blocked'});
     expect(result.current.value).toEqual(['3704']);events.emit('active');expect(result.current.value).toEqual(['3704']);
     await act(async()=>requests.at(-1)!.resolve(['3709']));expect(result.current.value).toEqual(['3709']);

@@ -195,7 +195,6 @@ extension AppViewModel {
             library = previousLibrary
             return false
         }
-        backup.scheduleAutomaticBackupAfterConfigurationChange()
         // (The "Switch Filter" App Shortcut parameter is refreshed by refreshFilterSwitchShortcutAfterPersist,
         // called from the shared persist funnels AFTER the library reaches disk — this path routed through
         // persistFilterLibrary → persistConfigurationOnly above — Codex #325.)

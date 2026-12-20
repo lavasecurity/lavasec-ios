@@ -10,7 +10,6 @@ import {colors,colorForScheme} from '../src/colors.ios';
 import * as primitives from '../review/primitives';
 import {foundation} from '../src/foundation';
 import {LavaAppearanceContext} from '../src/appearance';
-import {LavaActionButton} from '../src';
 import {Group,StableVariants} from '../review/scaffold';
 import {CountLegend} from '../review/detail-scaffold';
 import {configurePresentation,localized} from '../app/presentation';
@@ -349,11 +348,11 @@ test('the count scaffold defaults every category to neutral, including nonempty 
 
 
 test('Off Guard hero uses an outline and retains its shared action',async()=>{
-  render(<ProtectionHero title="Protection Off" description="Tap once to add local protection" mascot={<View/>} accessibilityActions={[]} onAccessibilityAction={()=>{}}><LavaActionButton title="Turn on" onPress={()=>{}}/></ProtectionHero>);
+  render(<ProtectionHero protection={undefined} look="original" mood="sleeping" accessibilityActions={[]} onAccessibilityAction={()=>{}} onCommand={jest.fn()}/>);
   const container=screen.getByTestId('guard.material');
   expect(StyleSheet.flatten(container.props.style)).toMatchObject({borderColor:colors.softGreen,borderWidth:1,borderRadius:foundation.radius.surface});
   expect(StyleSheet.flatten(container.props.style).backgroundColor).toBeUndefined();
-  expect(screen.getByRole('button',{name:'Turn on'})).toBeOnTheScreen();
+  expect(screen.getByRole('button',{name:'Turn On'})).toBeOnTheScreen();
   await act(async()=>{});
 });
 
@@ -364,13 +363,18 @@ test('Guard Explore consolidates the invitation into its heading',()=>{
 });
 
 test('Ready and Off share the actual Guard material, slots and accessible status',async()=>{
-  const props={title:'Protection Off',description:'Tap once to add local protection',mascot:<View testID="destination.mascot"/>,accessibilityActions:[],onAccessibilityAction:()=>{}};
-  const tree=render(<ProtectionHero {...props} ready action={<LavaActionButton title="Open Guard" onPress={()=>{}}/>}/>);
+  const props={protection:undefined,look:'original',mood:'sleeping',onCommand:jest.fn(),accessibilityActions:[],onAccessibilityAction:()=>{}};
+  const tree=render(<ProtectionHero {...props} ready/>);
+  const anchor=screen.getByTestId('guard.action');
+  fireEvent.press(screen.getByRole('button',{name:'Open Guard'}));
+  expect(props.onCommand).not.toHaveBeenCalled();
   const material=screen.getByTestId('guard.material');
   expect(screen.getByLabelText('Protection status').props.accessibilityValue.text).toBe('Ready. Your next step to a safer internet.');
-  tree.rerender(<ProtectionHero {...props} action={<LavaActionButton title="Turn on" onPress={()=>{}}/>}/>);
+  tree.rerender(<ProtectionHero {...props}/>);
+  expect(screen.getByTestId('guard.action')).toBe(anchor);
+  expect(screen.getAllByRole('button')).toEqual([screen.getByRole('button',{name:'Turn On'})]);
   expect(screen.getByTestId('guard.material')).toBe(material);
   expect(screen.getByLabelText('Protection status').props.accessibilityValue.text).toBe('Protection off. Tap once to turn on protection');
-  expect(screen.getByTestId('destination.mascot')).toBeOnTheScreen();
+  expect(screen.getByTestId('guard.mascot')).toBeOnTheScreen();
   await act(async()=>{});
 });

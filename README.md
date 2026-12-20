@@ -35,9 +35,9 @@ browsing domains are not routinely uploaded anywhere.
 - **Encrypted DNS** — DoH / DoT / DoQ, with the resolver you choose.
 - **Memory-bounded** — blocklists are mmap'd to stay within the Network
   Extension memory budget.
-- **Optional account** — encrypted, zero-knowledge backup via Supabase with your
-  recovery phrase, plus an optional Passkey for server-assisted restore. The core
-  filter works with no account.
+- **Encrypted files** — export or import settings in Files. Keep each file’s
+  eight-word recovery phrase separately. An optional PRF-capable passkey
+  unlocks the same file. No Lava login or automatic upload.
 
 ## Repository layout
 
@@ -71,15 +71,15 @@ team and a Network Extension provisioning profile.
 ```sh
 git clone https://github.com/lavasecurity/lavasec-ios
 cd lavasec-ios
-cp Config/Lava.local.xcconfig.example Config/Lava.local.xcconfig   # then fill in your team / Supabase
+cp Config/Lava.local.xcconfig.example Config/Lava.local.xcconfig   # then fill in your signing team
 bash ReactNative/scripts/prepare-full-app.sh /tmp/lava-rn-build /tmp/lava-rn-evidence
 open ReactNative/native-app/LavaSecRN.xcworkspace
 ```
 
 - Set `DEVELOPMENT_TEAM` and the profile names in
   `Config/Lava.local.xcconfig` to run on a device.
-- The optional **account / backup** features need your own Supabase project
-  (`LAVA_SUPABASE_URL` / `LAVA_SUPABASE_ANON_KEY`).
+- File recovery works without a server. Passkeys additionally require a matching
+  webcredentials association for the signing identity and a compatible provider.
 
 ### Schemes & tests
 

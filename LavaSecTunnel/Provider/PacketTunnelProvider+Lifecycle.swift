@@ -419,6 +419,7 @@ extension PacketTunnelProvider {
                     // The gap a committed self-reconnect opened closes HERE — every known
                     // startup route installed, packets flowing — never at startTunnel entry.
                     Self.closeDanglingSelfReconnectGapIfNeeded()
+                    Self.logProviderGapIfStamped()
                     LavaSecDeviceDebugLog.append(component: "tunnel", event: "startTunnel-ready")
                     #if DEBUG || LAVA_QA_TOOLS
                     LavaSecDeviceDebugLog.append(component: "tunnel", event: "dns-block-address-mode", details: [
@@ -483,6 +484,9 @@ extension PacketTunnelProvider {
             // only surrender into the suspension (the driver's own sleep doc). The hop
             // onto the engine queue is one-directional: nothing on the engine queue ever
             // waits on dnsStateQueue (INV-QUEUE-1), so this cannot deadlock.
+            #if LAVA_QA_TOOLS
+            self?.cellularComparison?.cancel()
+            #endif
             self?.chainedRuntime?.driver.sleep()
             self?.protectionStatusHeartbeat.assumeIsolated { $0.stop() }
             self?.publishProtectionStatus()
@@ -516,6 +520,7 @@ extension PacketTunnelProvider {
             // self-heal must not read a packet-flow callback as proof of a resume — doing so
             // cleared the suspension latch and re-armed the timers moments before iOS actually
             // suspended (Codex P1, PR #581).
+            self?.protectionStatusPublisher.suspendChecking()
             self?.chainedRuntime?.driver.confirmSuspensionBoundary()
             completion.complete()
         }
@@ -554,95 +559,116 @@ extension PacketTunnelProvider {
         // domain). #21 shipped this in Release; do not re-wrap in #if DEBUG.
         LavaSecDeviceDebugLog.append(component: "tunnel", event: "wake")
         dnsStateQueue.async { [weak self] in
-            guard let self else {
-                return
-            }
-
-            // AT THE BLOCK'S HEAD, deliberately: the brief-sleep preserve branch below
-            // returns early, and the driver's paired wake — budget refund, liveness
-            // reset, outage end — must run on EVERY wake, micro-sleep included (303
-            // wakes in 9.7 h in the rc9 field data; the preserve branch is the common
-            // case, not the exception).
-            self.chainedRuntime?.driver.wake()
-            self.publishProtectionStatus()
-            self.startProtectionStatusHeartbeat()
-
-            let sleepBeganAt = self.resolverSleepBeganAt
-            self.resolverSleepBeganAt = nil
-
-            // Invalidate any smoke probe already in flight (regular or
-            // fallback-recovery) so a result computed before sleep can't apply
-            // after resume and flip the fallback decision on stale, pre-sleep
-            // network conditions — without itself clearing fallback.
-            self.invalidateInFlightSmokeProbes()
-            let preWakeResolverIdentifier = self.currentResolverRuntimeConfiguration().cacheIdentifier
-            self.refreshDeviceDNSResolverAddressesOnDNSQueue(reason: "wake")
-            let resolverIdentifier = self.currentResolverRuntimeConfiguration().cacheIdentifier
-
-            // Preserve only when the wake capture kept the SAME effective resolver identity:
-            // a brief Wi-Fi/cellular handoff can adopt a different device-DNS set during the
-            // refresh above, and preserving then would leave in-flight completions from the
-            // old runtime valid against a runtime whose queries now use different resolvers
-            // (PR #330 review). An identity change takes the full reset below with the fresh
-            // identifier, exactly like a long sleep.
-            if resolverIdentifier == preWakeResolverIdentifier,
-               DeviceDNSFallbackPolicy.shouldPreserveResolverRuntimeAcrossWake(
-                   sleepBeganAt: sleepBeganAt,
-                   now: Date()
-               ) {
-                // Brief suspension: keep the live sessions and in-flight queries — anything
-                // the (possibly swapped) network actually killed fails fast and rides the
-                // existing failure-evidence → wedge-recovery reset within seconds, which is
-                // the probe-confirm this skip leans on (the settle probe below re-checks).
-                // The response CACHE is the one channel with no such self-heal: if the sleep
-                // spanned a SAME-IDENTITY network swap (Wi-Fi→Wi-Fi where both LANs hand out
-                // 192.168.1.1, invisible to the identity guard above AND to
-                // handleNetworkPathUpdate's kind/satisfied meaningful-change test), stale
-                // answers would keep serving silently. Drop it — a cache clear costs no
-                // radio, so the energy win (no TLS re-handshake) is untouched (PR #330 review).
-                self.dnsResponseCache.removeAll()
-                // Same reasoning for the bootstrap hostname→IP cache: prewarm suppresses
-                // refresh while an entry is cached, so a stale bootstrap IP after a
-                // same-identity swap would persist even through a later wedge reset — with
-                // no failure-driven self-heal of its own. Invalidation is metadata-only
-                // (live sessions untouched; the next re-dial just re-resolves the
-                // hostname), so the energy win is unaffected (PR #330 review).
-                self.resolverBootstrapService.invalidateAll()
-                if let sleepBeganAt {
-                    LavaSecDeviceDebugLog.append(component: "tunnel", event: "wake-resolver-reset-skipped", details: [
-                        "sleptSeconds": String(format: "%.1f", Date().timeIntervalSince(sleepBeganAt))
-                    ])
-                }
-                self.resolverProbeCoalescer.noteUnsettled()
-                self.scheduleDeviceDNSCaptureRetryIfNeeded(reason: "wake")
-                return
-            }
-
-            let pendingResponses = self.collectPendingResponsesAndResetResolverRuntime(
-                identifier: resolverIdentifier,
-                reason: "wake",
-                force: true
-            )
-            self.resolverBootstrapService.invalidateAll()
-            // The lifecycle is what decides whether a drained request is still serviceable,
-            // and an INACTIVE lifecycle shares the current generation number (invalidate bumps
-            // it, and nothing begins a new one until the next startTunnel), so a generation
-            // compare alone would wave a retired tunnel through. Capture nil instead and let
-            // the replay fail those closed.
-            // Annotated: a ternary whose other arm is a bare `nil` has no contextual type.
-            let replayLifecycleGeneration: UInt64? = self.tunnelLifecycleIsActive
-                ? self.tunnelLifecycleGeneration
-                : nil
-            self.replayPendingDNSRequestsAfterWake(
-                pendingResponses,
-                expectedLifecycleGeneration: replayLifecycleGeneration
-            )
-            self.resolverProbeCoalescer.noteUnsettled()
-            // The pre-sleep capture is likely stale (the device may have changed
-            // networks while suspended); retry the read so a device-DNS user adopts
-            // the current network's resolvers without waiting on a restart.
-            self.scheduleDeviceDNSCaptureRetryIfNeeded(reason: "wake")
+            guard let self, self.tunnelLifecycleIsActive else { return }
+            self.resumeResolverAfterSleep()
         }
+    }
+
+    // The Focus poll or the first DNS-only packet after the suspension boundary
+    // can be the only proof of resume. Consume the sleep once on the DNS state queue.
+    func resumeAfterMissedWakeIfNeeded() {
+        dispatchPrecondition(condition: .onQueue(dnsStateQueue))
+        guard tunnelLifecycleIsActive, resolverSleepBeganAt != nil else { return }
+        resumeResolverAfterSleep()
+    }
+
+    private func resumeResolverAfterSleep() {
+        // AT THE BLOCK'S HEAD, deliberately: the brief-sleep preserve branch below
+        // returns early, and the driver's paired wake — budget refund, liveness
+        // reset, outage end — must run on EVERY wake, micro-sleep included (303
+        // wakes in 9.7 h in the rc9 field data; the preserve branch is the common
+        // case, not the exception).
+        #if LAVA_QA_TOOLS
+        self.qaWakeTime = ProcessInfo.processInfo.systemUptime
+        #endif
+        self.chainedRuntime?.driver.wake()
+        // Sleep counts against the shared lease. Renew in this queue turn,
+        // after recapture or the brief-wake fast path, even for identical status.
+        defer {
+            if self.tunnelLifecycleIsActive {
+                self.publishProtectionStatus(renewLease: true)
+                self.startProtectionStatusHeartbeat()
+            }
+        }
+
+        let sleepBeganAt = self.resolverSleepBeganAt
+        // A late wake can follow the poll or a packet. Refresh the lease above,
+        // but do not tear down a resolver that has already resumed.
+        guard sleepBeganAt != nil else { return }
+        self.resolverSleepBeganAt = nil
+
+        // Invalidate any smoke probe already in flight (regular or
+        // fallback-recovery) so a result computed before sleep can't apply
+        // after resume and flip the fallback decision on stale, pre-sleep
+        // network conditions — without itself clearing fallback.
+        self.invalidateInFlightSmokeProbes()
+        let preWakeResolverIdentifier = self.currentResolverRuntimeConfiguration().cacheIdentifier
+        self.refreshDeviceDNSResolverAddressesOnDNSQueue(reason: "wake")
+        let resolverIdentifier = self.currentResolverRuntimeConfiguration().cacheIdentifier
+
+        // Preserve only when the wake capture kept the SAME effective resolver identity:
+        // a brief Wi-Fi/cellular handoff can adopt a different device-DNS set during the
+        // refresh above, and preserving then would leave in-flight completions from the
+        // old runtime valid against a runtime whose queries now use different resolvers
+        // (PR #330 review). An identity change takes the full reset below with the fresh
+        // identifier, exactly like a long sleep.
+        if resolverIdentifier == preWakeResolverIdentifier,
+           DeviceDNSFallbackPolicy.shouldPreserveResolverRuntimeAcrossWake(
+               sleepBeganAt: sleepBeganAt,
+               now: Date()
+           ) {
+            // Brief suspension: keep the live sessions and in-flight queries — anything
+            // the (possibly swapped) network actually killed fails fast and rides the
+            // existing failure-evidence → wedge-recovery reset within seconds, which is
+            // the probe-confirm this skip leans on (the settle probe below re-checks).
+            // The response CACHE is the one channel with no such self-heal: if the sleep
+            // spanned a SAME-IDENTITY network swap (Wi-Fi→Wi-Fi where both LANs hand out
+            // 192.168.1.1, invisible to the identity guard above AND to
+            // handleNetworkPathUpdate's kind/satisfied meaningful-change test), stale
+            // answers would keep serving silently. Drop it — a cache clear costs no
+            // radio, so the energy win (no TLS re-handshake) is untouched (PR #330 review).
+            self.dnsResponseCache.removeAll()
+            // Same reasoning for the bootstrap hostname→IP cache: prewarm suppresses
+            // refresh while an entry is cached, so a stale bootstrap IP after a
+            // same-identity swap would persist even through a later wedge reset — with
+            // no failure-driven self-heal of its own. Invalidation is metadata-only
+            // (live sessions untouched; the next re-dial just re-resolves the
+            // hostname), so the energy win is unaffected (PR #330 review).
+            self.resolverBootstrapService.invalidateAll()
+            if let sleepBeganAt {
+                LavaSecDeviceDebugLog.append(component: "tunnel", event: "wake-resolver-reset-skipped", details: [
+                    "sleptSeconds": String(format: "%.1f", Date().timeIntervalSince(sleepBeganAt))
+                ])
+            }
+            self.resolverProbeCoalescer.noteUnsettled()
+            self.scheduleDeviceDNSCaptureRetryIfNeeded(reason: "wake")
+            return
+        }
+
+        let pendingResponses = self.collectPendingResponsesAndResetResolverRuntime(
+            identifier: resolverIdentifier,
+            reason: "wake",
+            force: true
+        )
+        self.resolverBootstrapService.invalidateAll()
+        // The lifecycle is what decides whether a drained request is still serviceable,
+        // and an INACTIVE lifecycle shares the current generation number (invalidate bumps
+        // it, and nothing begins a new one until the next startTunnel), so a generation
+        // compare alone would wave a retired tunnel through. Capture nil instead and let
+        // the replay fail those closed.
+        // Annotated: a ternary whose other arm is a bare `nil` has no contextual type.
+        let replayLifecycleGeneration: UInt64? = self.tunnelLifecycleIsActive
+            ? self.tunnelLifecycleGeneration
+            : nil
+        self.replayPendingDNSRequestsAfterWake(
+            pendingResponses,
+            expectedLifecycleGeneration: replayLifecycleGeneration
+        )
+        self.resolverProbeCoalescer.noteUnsettled()
+        // The pre-sleep capture is likely stale (the device may have changed
+        // networks while suspended); retry the read so a device-DNS user adopts
+        // the current network's resolvers without waiting on a restart.
+        self.scheduleDeviceDNSCaptureRetryIfNeeded(reason: "wake")
     }
 
     #if DEBUG || LAVA_QA_TOOLS
@@ -688,6 +714,9 @@ extension PacketTunnelProvider {
             self.protectionStartupPhase = .starting
             self.cancelDNSPatchStartupInstallCompletion()
             self.tunnelLifecycleGeneration += 1
+            self.resolverSleepBeganAt = nil
+            self.hasRequestedSelfReconnect = false
+            self.pendingRecoveryTransition = nil
             self.tunnelLifecycleIsActive = true
             self.tunnelStartupDidComplete = false
             self.protectionStatusLifecycleID = UUID().uuidString
@@ -715,7 +744,18 @@ extension PacketTunnelProvider {
 
     private func invalidateTunnelLifecycle(reason: String) {
         let invalidate = {
+            #if DEBUG || LAVA_QA_TOOLS
+            // Close the gap since the last 60 s sample before any cancellation can
+            // manufacture DNS failures. Keep this read on the driver's owning DNS queue.
+            // pinned: DNSEventLogWiringSourceTests.testFinalChainedSamplePrecedesTeardownAndResolverCancellation
+            if self.tunnelLifecycleIsActive {
+                self.emitChainedSessionLivenessIfChained()
+            }
+            #endif
             self.tunnelLifecycleGeneration += 1
+            self.resolverSleepBeganAt = nil
+            self.hasRequestedSelfReconnect = false
+            self.pendingRecoveryTransition = nil
             self.tunnelLifecycleIsActive = false
             self.protectionStatusHeartbeat.assumeIsolated { $0.stop() }
             self.stopInternetPathHealth()
@@ -1163,7 +1203,17 @@ extension PacketTunnelProvider {
             self.protectionStartupPhase = self.dnsPatchStartupRecovery?.isWaitingForPath(now: now) == true
                 ? .blockedDNSRoutes : .discoveringDNSRoutes
             self.publishProtectionStatus()
-            self.dnsPatchDiscovery = DNSPatchRouteDiscovery(contract: contract, diagnostic: { details in
+            var timeoutObserver: (@Sendable (NWInterface, NWPath?) -> Void)?
+            #if LAVA_QA_TOOLS
+            timeoutObserver = { [weak self] interface, path in
+                self?.dnsStateQueue.async { [weak self] in
+                    guard let self, self.tunnelLifecycleIsActive, self.isCurrentTunnelLifecycle(lifecycleGeneration),
+                          self.dnsPatchStartupAttempt == attempt, !self.tunnelStartupDidComplete else { return }
+                    self.compareCellularRoutes(interface: interface, path: path, contract: contract, attempt: attempt)
+                }
+            }
+            #endif
+            self.dnsPatchDiscovery = DNSPatchRouteDiscovery(contract: contract, cellularTimeout: timeoutObserver, diagnostic: { details in
                 LavaSecDeviceDebugLog.append(component: "tunnel", event: "dns-patch-discovery-progress", details: [
                     "wifiStage": details["wifiStage"] ?? "unknown",
                     "cellularStage": details["cellularStage"] ?? "unknown",
@@ -1203,6 +1253,9 @@ extension PacketTunnelProvider {
                   self.dnsPatchStartupAttempt == attempt else { return }
             switch result {
             case .succeeded:
+                #if LAVA_QA_TOOLS
+                self.cellularComparison?.cancel()
+                #endif
                 self.protectionStartupPhase = .installingRoutes
                 self.publishProtectionStatus()
                 self.completeDNSPatchInitialDiscovery(result, lifecycleGeneration: lifecycleGeneration)

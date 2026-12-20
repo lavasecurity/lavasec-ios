@@ -52,11 +52,12 @@ struct LavaFilterEntityQuery: EntityQuery {
 
     /// Resolves a previously-chosen filter id back to an entity (the Focus stores the id).
     func entities(for identifiers: [String]) async throws -> [LavaFilterEntity] {
-        let wanted = Set(identifiers)
-        return try await suggestedEntities().filter { wanted.contains($0.id) }
+        LavaFilterEntityQuery.loadHostedFilters(identifiers: identifiers).map {
+            LavaFilterEntity(id: $0.id, name: $0.name, emoji: $0.emoji)
+        }
     }
 
-    static func loadHostedFilters() -> [Filter] {
+    static func loadHostedFilters(identifiers: [String]? = nil) -> [Filter] {
         // Fence-free read BY DESIGN (Kilo review, lavasec-ios#29): this only populates the DISPLAY list for
         // the Settings › Focus › Focus Filters picker. The writer persists filter-library.json with `.atomic`
         // (temp-then-rename), so this read never sees a torn/partial file — at worst it returns the previous
@@ -72,6 +73,7 @@ struct LavaFilterEntityQuery: EntityQuery {
         else {
             return []
         }
-        return library.normalized().filters
+        let normalized = library.normalized()
+        return identifiers.map { normalized.filters(for: $0) } ?? normalized.filters
     }
 }

@@ -93,7 +93,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
             suppressionRange.lowerBound, firstReset.lowerBound,
             "AAAA→NODATA must be decided before the resolver runtime is touched, or the AAAA still forwards"
         )
-        let returnAfterSuppression = try XCTUnwrap(forwardBlock.range(of: "responseForPendingForward(noData, pending: pending)"))
+        let returnAfterSuppression = try XCTUnwrap(forwardBlock.range(of: "responseForPendingForward(noData, pending: pending, origin: .suppressedAAAA)"))
         XCTAssertLessThan(returnAfterSuppression.lowerBound, firstReset.lowerBound)
 
         // The parsed question is a REQUIRED parameter of forward, so the compiler forces every call
@@ -760,8 +760,8 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         let tierRepair = try sourceBlock(
             in: source, startingAt: "func evaluateDeviceDNSTierRecapture(",
             endingBefore: "func deviceDNSTierRecaptureIsEligible(")
-        XCTAssertTrue(tierRepair.contains("requirement: .deviceDNSRecapture"))
-        XCTAssertTrue(tierRepair.contains("reason: .deviceDNSRecapture, attempts: attempts, now: now, tierGrant: grant"))
+        XCTAssertTrue(tierRepair.contains("decision.step == .restart(.deviceDNSRecapture)"))
+        XCTAssertTrue(tierRepair.contains("reason: .deviceDNSRecapture, now: now, tierGrant: grant"))
         // A throttled/declined recapture still arms the in-place wedge probe (always-eventually-retry).
         XCTAssertTrue(promptBlock.contains("scheduleResolverWedgeRecoveryProbeIfNeeded()"))
 
@@ -776,17 +776,12 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
             teardownBlock.range(of: "Self.saveLastSelfReconnectAt(revalidatedNow)"),
             "The teardown must persist the credit marker."
         )
-        let cancelRange = try XCTUnwrap(teardownBlock.range(of: "cancelTunnelWithError(nil)"))
-        XCTAssertTrue(
-            saveMarkerRange.lowerBound < cancelRange.lowerBound,
-            "The credit marker must be persisted before the cancel that kills the process."
-        )
+        let reservation = try XCTUnwrap(teardownBlock.range(of: "self.commitRecovery(.restart(reason)"))
+        XCTAssertLessThan(reservation.lowerBound, saveMarkerRange.lowerBound)
+        let commit = try sourceBlock(in: source, startingAt: "func commitRecovery(", endingBefore: "func commitModeTransition(")
+        XCTAssertTrue(commit.containsInOrder(["reserve()", "cancelTunnelWithError(nil)"]),
+                      "The credit marker must be persisted before the cancel that kills the process.")
 
-        // THE LOAD-BEARING CORRECTION: the productive-recovery credit reads the PERSISTED
-        // lastSelfReconnectAt (which survives the restart's process kill) and prunes the
-        // persisted attempt store — it does NOT rely on the in-memory wedge marker, which
-        // the cancel wipes (crediting through that would be a silent no-op for the cold
-        // restart this exists to credit).
         let creditBlock = try sourceBlock(
             in: source,
             startingAt: "func creditProductiveSelfReconnectIfPending",
@@ -839,7 +834,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         XCTAssertTrue(wedge.containsInOrder([
             "if hasConfiguredDeviceDNSTier {", "reconsiderDeviceDNSTierRecovery(now: now)", "return"
         ]))
-        XCTAssertTrue(wedge.contains("let restartReason: TunnelSelfReconnectPolicy.RestartReason = .wedge"))
+        XCTAssertTrue(wedge.contains("decision.step == .restart(.wedge)"))
         XCTAssertFalse(source.contains("var deviceDNSRecaptureRestartPending"))
     }
 
@@ -1241,7 +1236,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         ]), "grouped by shape, emitted in a stable order, each carrying its share of the batch")
 
         // Path replay also traces clients retired before intake, deferred dispatch, or final settlement.
-        XCTAssertEqual(sourceOccurrenceCount(of: "recordUnansweredDNSBatch(", in: source), 9,
+        XCTAssertEqual(sourceOccurrenceCount(of: "recordUnansweredDNSBatch(", in: source), 10,
                        "the shared helper covers lifecycle, path replay and SERVFAIL batches")
 
         // 1. The SERVFAIL batch: the transient-bootstrap wait's timeout, overflow, cancel and
@@ -1265,7 +1260,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         XCTAssertTrue(
             serverFailureWrites.containsInOrder([
                 "for pending in pendingResponses {",
-                "tracesDiscardedAnswer: answer.isAnsweredByBlock"
+                "tracesDiscardedAnswer: isBlock"
             ]),
             "the failure batch is recorded once; replacement blocks retain their own write-failure trace")
         XCTAssertTrue(serverFailureBlock.contains(
@@ -1675,9 +1670,13 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         let response = try sourceBlock(in: source, startingAt: "func responseForPendingForward(",
                                         endingBefore: "func writeParseFailureResponse(")
         XCTAssertTrue(response.containsInOrder([
-            "forwardedDecision(for: question, pending: pending,", "recordDiagnostic(",
-            "isReplayOfARecordedDecision: pending.isReplayOfARecordedDecision", "if outcome.decision.action == .block {",
-            "return (try? DNSMessage.blockedResponse(", "responseByApplyingMaximumAnswerTTL("
+            "forwardedDecision(for: question, pending: pending,", "let decisionTime = Date()",
+            "let isBlock = outcome.decision.action == .block", "if isBlock {",
+            "payload = try? DNSMessage.blockedResponse(", "} else {", "responseByApplyingMaximumAnswerTTL(",
+            "let result = payload.map { write($0, isBlock) } ?? .notBuilt",
+            "let finalReply = isBlock ? DNSClientReply.block : origin", "recordDiagnostic(",
+            "reply: finalReply.evidence(queryType: question.rawRecordType, write: result)",
+            "isReplayOfARecordedDecision: pending.isReplayOfARecordedDecision"
         ]))
         let decision = try sourceBlock(in: source, startingAt: "func forwardedDecision(",
                                         endingBefore: "func protectionPolicyDecision(")
@@ -1837,17 +1836,13 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         // AND a confirmed Connect-On-Demand signal (protectionEnabled alone can be
         // persisted even when arming on-demand failed, so a self-cancel without
         // on-demand would strand the user offline).
-        XCTAssertTrue(helperBlock.contains("TunnelSelfReconnectPolicy.decision("))
-        XCTAssertTrue(helperBlock.contains("let protectionIsWanted = selfReconnectProtectionIsWanted()"))
-        XCTAssertTrue(helperBlock.contains("protectionEnabled: protectionIsWanted"))
-        XCTAssertTrue(helperBlock.contains("onDemandEnabled: Self.isOnDemandConfirmedEnabled()"))
-        XCTAssertTrue(helperBlock.contains("guard decision == .reconnect else"))
-        // Latched so the cancel is issued once; attempts persisted for the
-        // cross-restart backoff (the cancel kills the process).
-        XCTAssertTrue(helperBlock.contains("guard !hasRequestedSelfReconnect else"))
+        XCTAssertTrue(source.contains("inputs.repairPermitted = tunnelStartupDidComplete && selfReconnectProtectionIsWanted()"))
+        XCTAssertTrue(source.contains("inputs.onDemand = Self.isOnDemandConfirmedEnabled()"))
+        XCTAssertTrue(helperBlock.contains("decision.step == .restart(.wedge)"))
+        XCTAssertTrue(helperBlock.contains("!hasRequestedSelfReconnect else"))
         XCTAssertTrue(helperBlock.contains("hasRequestedSelfReconnect = true"))
         XCTAssertTrue(helperBlock.contains("saveSelfReconnectAttemptTimes"))
-        XCTAssertTrue(helperBlock.contains("cancelTunnelWithError(nil)"))
+        XCTAssertTrue(helperBlock.contains("self.commitRecovery(.restart(reason)"))
     }
 
     func testSelfReconnectReValidatesNetworkPathBeforeCancel() throws {
@@ -1882,7 +1877,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
             "Expected a latestMonitoredPathIsSatisfied guard in selfReconnectIfPolicyAllows."
         )
         let cancelRange = try XCTUnwrap(
-            helperBlock.range(of: "cancelTunnelWithError(nil)"),
+            helperBlock.range(of: "self.commitRecovery(.restart(reason)"),
             "Expected a cancelTunnelWithError(nil) call in selfReconnectIfPolicyAllows."
         )
         XCTAssertTrue(
@@ -1936,49 +1931,16 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         // loose, because a wedge that cleared to .dnsSlow can still report .reconnect while
         // the policy is .noAction. Otherwise it tears down a now-healthy / covered
         // / merely-slow tunnel.
-        let legacyStart = try XCTUnwrap(helperBlock.range(of: "// The legacy aggregate path"))
-        let revalidateRange = try XCTUnwrap(
-            helperBlock.range(of: "let assessment = ProtectionConnectivityPolicy.assessment(", range: legacyStart.lowerBound..<helperBlock.endIndex),
-            "The deferred cancel turn must re-derive the connectivity assessment."
-        )
-        let decisionRange = try XCTUnwrap(
-            helperBlock.range(of: "revalidatedDecision = TunnelSelfReconnectPolicy.decision(", range: revalidateRange.upperBound..<helperBlock.endIndex),
-            "The deferred cancel turn must re-run the full self-reconnect policy, not just the assessment."
-        )
-        let wedgeGuardRange = try XCTUnwrap(
-            helperBlock.range(of: "guard revalidatedDecision == .reconnect else"),
-            "The deferred cancel must be gated on the FULL policy still returning .reconnect."
-        )
-        // The wedge re-check must precede both the committed attempt and the cancel.
-        let saveRange = try XCTUnwrap(
-            helperBlock.range(of: "saveSelfReconnectAttemptTimes(updatedAttempts)"),
-            "Expected the committed-attempt save in selfReconnectIfPolicyAllows."
-        )
-        let cancelRange = try XCTUnwrap(
-            helperBlock.range(of: "cancelTunnelWithError(nil)"),
-            "Expected a cancelTunnelWithError(nil) call in selfReconnectIfPolicyAllows."
-        )
-        XCTAssertTrue(revalidateRange.lowerBound < decisionRange.lowerBound)
-        XCTAssertTrue(decisionRange.lowerBound < wedgeGuardRange.lowerBound)
-        XCTAssertTrue(
-            wedgeGuardRange.lowerBound < saveRange.lowerBound,
-            "The wedge re-check must come before the persisted attempt."
-        )
-        XCTAssertTrue(
-            wedgeGuardRange.lowerBound < cancelRange.lowerBound,
-            "The wedge re-check must come before cancelTunnelWithError."
-        )
-        // On a cleared wedge, release the latch (so a later real wedge can retry) and bail.
-        let latchReleaseRange = try XCTUnwrap(
-            helperBlock.range(of: "self.hasRequestedSelfReconnect = false", range: wedgeGuardRange.upperBound..<helperBlock.endIndex),
-            "A bailed cancel must release the self-reconnect latch."
-        )
-        XCTAssertTrue(wedgeGuardRange.lowerBound < latchReleaseRange.upperBound)
-
-        // The teardown must be issued on the SAME dnsStateQueue turn the path was validated —
-        // no DispatchQueue.main.async hop, which would reopen a path-flip window AFTER the
-        // attempt was already burned. cancelTunnelWithError is async to iOS, and
-        // setTunnelNetworkSettings is already called off-main here, so an off-main cancel is safe.
+        let commit = try sourceBlock(in: source, startingAt: "func commitRecovery(", endingBefore: "func commitModeTransition(")
+        XCTAssertTrue(commit.containsInOrder([
+            "tunnelLifecycleIsActive", "committedRecoveryGeneration != generation",
+            "recoveryDecision(now: Date()).step == expected", "hasRequestedSelfReconnect = false",
+            "committedRecoveryGeneration = generation", "reserve()", "cancelTunnelWithError(nil)"
+        ]))
+        XCTAssertTrue(helperBlock.containsInOrder([
+            "self.commitRecovery(.restart(reason)", "saveSelfReconnectAttemptTimes(updatedAttempts)",
+            "selfReconnectCommitted", "synchronous: true"
+        ]))
         XCTAssertFalse(
             helperBlock.contains("DispatchQueue.main.async"),
             "The cancel must not hop to the main queue — it reopens a cancel-into-dead-network window after the path guard."
@@ -2137,7 +2099,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         // device DNS before re-probing so the device-DNS user gets fresh addresses.
         XCTAssertTrue(recoveryBlock.contains("refreshDeviceDNSResolverAddressesOnDNSQueue(reason: \"resolver-wedge-recovery\")"))
         XCTAssertTrue(recoveryBlock.contains("scheduleResolverSmokeProbeIfNeeded(reason: isCoveredWedge ? \"covered-primary-recapture\" : \"resolver-wedge-recovery\")"))
-        XCTAssertTrue(recoveryBlock.contains("assessment.primaryAction == .reconnect"))
+        XCTAssertTrue(recoveryBlock.contains("assessment.needsResolverProbe"))
         // The recovery loop re-arms on an escalating cadence (LAV-92 fast guide), not a flat
         // 30s interval, so a brief blip recovers in seconds while a sustained wedge backs off to
         // the legacy 30s ceiling. The flat constant must be gone.
@@ -2903,7 +2865,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         XCTAssertFalse(
             completeBlock.contains("resolverBackoffPathEpoch: Int"),
             "completeForward must not take a resolution-level epoch; fencing is per-attempt now")
-        XCTAssertTrue(completeBlock.contains("recordUpstreamResult(result, clientDeadlineExpired: clientDeadlineExpired)"))
+        XCTAssertTrue(completeBlock.contains("recordUpstreamResult(result, clientDeadlineExpired: clientDeadlineExpired, tunnelContext: tunnelContext)"))
 
         // 4. the surviving-carry executor advances the epoch so any in-flight old-path rung is stale,
         //    and retires the smoke-probe token.
@@ -3049,11 +3011,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         )
         XCTAssertTrue(
             reconnectCase.containsInOrder([
-                "ProtectionConnectivityPolicy.assessment(",
-                "isConnected: true",
-                "health: health",
-                "now: occurredAt",
-                "selfReconnectIfPolicyAllows(assessment: assessment, now: occurredAt)"
+                "selfReconnectIfPolicyAllows(now: occurredAt)"
             ])
         )
 
@@ -3405,6 +3363,25 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         // blocked response — the per-branch I/O is unchanged.
         XCTAssertTrue(handleBlock.contains("resetResolverRuntimeStateIfNeeded(identifier: resolverConfiguration.cacheIdentifier)"))
         XCTAssertTrue(handleBlock.contains("DNSMessage.blockedResponse("))
+    }
+
+    func testIdleCanaryReleasesItsClaimOnAllAbortedWork() throws {
+        let block = try sourceBlock(in: readPacketTunnelProviderSource(),
+            startingAt: "func requestChainedDNSCheckIfDue()", endingBefore: "func scheduleResolverSmokeProbeIfNeeded")
+        XCTAssertTrue(block.contains("driver.abandonTunnelDNSCheck(token)"))
+        XCTAssertTrue(block.contains("if let token { driver.abandonTunnelDNSCheck(token) }\n            return"))
+        XCTAssertTrue(block.contains("discard: abandon"))
+        XCTAssertTrue(block.contains("defer { finish(); abandon() }"))
+        XCTAssertTrue(block.contains("observation == .answered, usable else { return }"))
+        // An idle claim is settled once: answered by serial, unanswered only while current,
+        // otherwise released. A fenced-out check must not spend backoff.
+        XCTAssertTrue(block.contains("self.dnsStateQueue.async { self.tunnelVerification.release(serial) }"))
+        XCTAssertTrue(block.contains("self.tunnelVerification.answered(token == nil ? serial : nil)"))
+        XCTAssertTrue(block.contains("guard lifetime.runtimeIsCurrent else { return }\n"
+            + "                self.tunnelVerification.unanswered(serial)"))
+        let answered = try XCTUnwrap(block.range(of: "answered = true"))
+        let unanswered = try XCTUnwrap(block.range(of: "guard token == nil, !answered else { return }"))
+        XCTAssertLessThan(answered.lowerBound, unanswered.lowerBound)
     }
 
     func testSmokeProbesDoNotMutateLiveResolverBackoff() throws {
@@ -3795,7 +3772,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
             endingBefore: "static func isOnDemandConfirmedEnabled("
         )
         let guardRange = try XCTUnwrap(reconnectBlock.range(of: "guard !isResidentFailClosedDueToUnavailableSnapshot() else {"))
-        let decisionRange = try XCTUnwrap(reconnectBlock.range(of: "TunnelSelfReconnectPolicy.decision("))
+        let decisionRange = try XCTUnwrap(reconnectBlock.range(of: "recoveryDecision(now: now)"))
         XCTAssertTrue(
             guardRange.lowerBound < decisionRange.lowerBound,
             "Self-reconnect must be suppressed for a snapshot-unavailable fail-closed before the policy decision."
@@ -5261,7 +5238,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         XCTAssertTrue(completion.containsInOrder([
             "guard isActiveResolverRuntime(",
             "guard lifetime.runtimeIsCurrent else {",
-            "recordUpstreamResult(result, clientDeadlineExpired: clientDeadlineExpired)",
+            "recordUpstreamResult(result, clientDeadlineExpired: clientDeadlineExpired, tunnelContext: tunnelContext)",
             "inFlightQueryCoalescer.drain(cacheKey, resolutionID: resolutionID)",
             "guard !pendingResponses.isEmpty else { return }",
             "guard !clientDeadlineExpired else {",
@@ -5995,7 +5972,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         // Must be OR'd with the assessment (either signal fires the probe), not AND'd
         // (which would re-introduce the masked-healthy bail this guards against).
         XCTAssertTrue(
-            scheduleBlock.contains("assessment.primaryAction == .reconnect || self.currentDeviceResolverWedged()"),
+            scheduleBlock.contains("assessment.needsResolverProbe || self.currentDeviceResolverWedged()"),
             "The gate must fire on EITHER the assessment or the held wedge marker."
         )
     }
@@ -6287,15 +6264,12 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
             startingAt: "private func performGuardedSelfReconnectTeardown",
             endingBefore: "static func isOnDemandConfirmedEnabled"
         )
-        let commitRecordIndex = try XCTUnwrap(teardownBlock.range(of: ".selfReconnectCommitted")).lowerBound
-        let cancelIndex = try XCTUnwrap(teardownBlock.range(of: "self.cancelTunnelWithError(nil)")).lowerBound
-        XCTAssertLessThan(
-            commitRecordIndex,
-            cancelIndex,
-            "the ledger write must be durable before the cancel kills the process"
-        )
-
-        // Credit, wedge lifecycle, reducer-emitted incidents, and exhaustion sites.
+        XCTAssertTrue(teardownBlock.containsInOrder([
+            "self.commitRecovery(.restart(reason)", ".selfReconnectCommitted", "synchronous: true"
+        ]))
+        let commit = try sourceBlock(in: source, startingAt: "func commitRecovery(", endingBefore: "func commitModeTransition(")
+        XCTAssertTrue(commit.containsInOrder(["reserve()", "cancelTunnelWithError(nil)"]),
+                      "the ledger write must be durable before the cancel kills the process")
         XCTAssertTrue(source.contains(".selfReconnectCredited"))
         XCTAssertTrue(source.contains(".wedgeRecovered"))
         XCTAssertTrue(source.contains("case .recordIncident(let incident):"))
@@ -6744,7 +6718,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
             "guard isActiveResolverRuntime(", "guard lifetime.runtimeIsCurrent else {",
             "guard !pendingResponses.isEmpty else { return }", "guard !clientDeadlineExpired else {",
             "writeServerFailures(for: pendingResponses, reason: \"resolver-work-expired\")",
-            "if let rung = result.tierOneRung, rung.ladderServed {", "reportTierOneRungRescue("
+            "if let tunnelContext, let rung = result.tierOneRung, rung.ladderServed {", "reportTierOneRungRescue("
         ]))
     }
 
@@ -6755,7 +6729,7 @@ final class PacketTunnelDNSRuntimeSourceTests: XCTestCase {
         XCTAssertTrue(completion.containsInOrder([
             "guard lifetime.runtimeIsCurrent else {",
             "let clientDeadlineExpired = !lifetime.isAdmitted",
-            "recordUpstreamResult(result, clientDeadlineExpired: clientDeadlineExpired)",
+            "recordUpstreamResult(result, clientDeadlineExpired: clientDeadlineExpired, tunnelContext: tunnelContext)",
             "inFlightQueryCoalescer.drain(cacheKey, resolutionID: resolutionID)",
             "guard !pendingResponses.isEmpty else { return }", "guard !clientDeadlineExpired else {"
         ]))

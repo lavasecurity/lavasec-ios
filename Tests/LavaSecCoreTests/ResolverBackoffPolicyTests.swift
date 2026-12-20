@@ -35,10 +35,37 @@ final class ResolverBackoffPolicyTests: XCTestCase {
         policy.record([.init(address: "doh:one", outcome: .timeout)])
         XCTAssertEqual(policy.claimEncryptedRecovery(from: ["doh:one"]), "doh:one")
         clock.advance(seconds: -3_600)
+        // The step also lifts the endpoint penalty, so there is nothing to recover until it fails again.
+        XCTAssertNil(policy.claimEncryptedRecovery(from: ["doh:one"]))
+        policy.record([.init(address: "doh:one", outcome: .timeout)])
         XCTAssertEqual(policy.claimEncryptedRecovery(from: ["doh:one"]), "doh:one")
         XCTAssertNil(policy.claimEncryptedRecovery(from: ["doh:one"]))
         clock.advance(seconds: 1)
         XCTAssertEqual(policy.claimEncryptedRecovery(from: ["doh:one"]), "doh:one")
+    }
+
+    func testBackwardClockJumpDoesNotExtendAnEndpointPenalty() {
+        let clock = FakeResolverBackoffClock(now: Date(timeIntervalSince1970: 10_000))
+        var policy = ResolverBackoffPolicy(interval: 30, clock: clock)
+        policy.record([.init(address: "one", outcome: .timeout), .init(address: "two", outcome: .success)])
+        XCTAssertTrue(policy.isBackedOff("one"))
+        XCTAssertEqual(policy.availableAddresses(from: ["one", "two"]), ["two"])
+
+        // An hour back: the penalty would otherwise run for an hour and thirty seconds.
+        clock.advance(seconds: -3_600)
+        XCTAssertFalse(policy.isBackedOff("one"))
+        XCTAssertEqual(policy.availableAddresses(from: ["one", "two"]), ["one", "two"])
+
+        // A new failure on the stepped clock is an ordinary thirty-second penalty.
+        policy.record([.init(address: "one", outcome: .timeout)])
+        XCTAssertTrue(policy.isBackedOff("one"))
+        clock.advance(seconds: 30)
+        XCTAssertFalse(policy.isBackedOff("one"))
+
+        // A forward step only ends a penalty early.
+        policy.record([.init(address: "one", outcome: .timeout)])
+        clock.advance(seconds: 3_600)
+        XCTAssertFalse(policy.isBackedOff("one"))
     }
 
     func testFailureBacksOffAddressUntilIntervalExpires() {

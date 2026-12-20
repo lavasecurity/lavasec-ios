@@ -158,15 +158,11 @@ final class ReviewLifecycleTests: XCTestCase {
     func testSettingsScaffoldRoutesAndSignedOutGates() {
         let app = launchReview()
         app.tabBars.buttons["Settings"].tap()
-        app.buttons["row.Account & Backup"].tap()
-        XCTAssertTrue(app.buttons["Sign in with Apple"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["Sign in with Google"].exists)
-        XCTAssertFalse(app.buttons["Set up encrypted backup"].isEnabled)
-        let automaticBackup = app.switches["Automatic backup"]
-        let backupValue = automaticBackup.value as? String
-        automaticBackup.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-        XCTAssertEqual(automaticBackup.value as? String, backupValue)
-        attach(app, name: "Account signed out light")
+        app.buttons["row.Encrypted Backup"].tap()
+        XCTAssertTrue(app.buttons["Export Backup"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Import Backup"].exists)
+        XCTAssertFalse(app.buttons["Sign in with Apple"].exists)
+        attach(app, name: "Encrypted files")
         app.navigationBars.buttons.element(boundBy: 0).tap()
         app.buttons["row.Security"].tap()
         XCTAssertTrue(app.switches["Passcode"].waitForExistence(timeout: 5))

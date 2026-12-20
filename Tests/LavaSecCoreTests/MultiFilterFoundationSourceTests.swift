@@ -1048,70 +1048,6 @@ final class MultiFilterFoundationSourceTests: XCTestCase {
                       "The shared writer must stamp the library with the paired (bumped) config generation.")
     }
 
-    func testBackupReSealsOnChangeAndRestoreIsLibraryAuthoritative() throws {
-        let core = try readSource(.zeroKnowledgeBackupEnvelope)
-        XCTAssertTrue(core.contains("public func resealingPayload("),
-                      "The envelope must re-seal a new payload while keeping every key slot.")
-
-        let app = try readAppViewModelSource()
-        // The backup cluster lives in BackupController since the Phase D1 peel; the hub
-        // keeps the restore-application half (applyRestoredBackupPayload) pinned below.
-        let controller = try readSource(.backupController)
-        XCTAssertTrue(controller.contains("private func refreshLocalEncryptedBackupEnvelope()"))
-        XCTAssertTrue(controller.contains("envelope.resealingPayload(payload, deviceSecret: deviceSecret)"),
-                      "Changes must re-seal the local envelope with the current config + library.")
-
-        // Re-seal runs even when automatic upload is off, so the local envelope stays current.
-        let scheduleBlock = try sourceBlock(
-            in: controller,
-            startingAt: "func scheduleAutomaticBackupAfterConfigurationChange() {",
-            endingBefore: "private func runScheduledAutomaticBackup("
-        )
-        let resealIdx = try XCTUnwrap(scheduleBlock.range(of: "refreshLocalEncryptedBackupEnvelope()")?.lowerBound)
-        // Re-seal must run BEFORE the cached-state gate, not after: a stale .off encryptedBackupState
-        // right after a restore would otherwise short-circuit the re-seal and drop post-restore edits.
-        let configuredGateIdx = try XCTUnwrap(scheduleBlock.range(of: "encryptedBackupState.isConfigured")?.lowerBound)
-        XCTAssertLessThan(resealIdx, configuredGateIdx,
-                          "Re-seal must be decoupled from the cached backup state (run before the isConfigured gate).")
-
-        // Library migration and active-field projection execute in BackupRestorePlanTests.
-        // These pins cover only the app-only staging, persistence and notification boundaries.
-        let prepare = try sourceBlock(in: controller, startingAt: "func prepareEncryptedBackupRestore(",
-                                      endingBefore: "func discardPreparedBackupRestore(")
-        let confirm = try sourceBlock(in: controller, startingAt: "func confirmPreparedBackupRestore(",
-                                      endingBefore: "func clearEncryptedBackup() async {")
-        let apply = try sourceBlock(in: app, startingAt: "func applyReviewedBackup(",
-                                    endingBefore: "// MARK: - LavaSecurity+ hub bridge")
-        XCTAssertTrue(prepare.contains("let replacementToken = hub.beginConfigurationReplacement()"))
-        XCTAssertTrue(prepare.contains("hub.isConfigurationReplacementCurrent(replacementToken) else"))
-        XCTAssertTrue(prepare.contains("try Task.checkCancellation()"))
-        XCTAssertTrue(prepare.contains("try hub.prepareBackupRestorePlan(payload)"))
-        XCTAssertFalse(prepare.contains("saveDeviceSecret("))
-        XCTAssertFalse(prepare.contains("saveLocalEncryptedBackupEnvelope("))
-        XCTAssertFalse(prepare.contains("applyReviewedBackup("))
-        XCTAssertTrue(prepare.contains("guard let rekeyed = envelope.rekeyingDeviceSlotWithNormalizedRecoveryPhrase("))
-        XCTAssertTrue(prepare.contains("guard let rekeyed = try? envelope.rekeyingDeviceSlot("))
-        XCTAssertTrue(confirm.contains("pending.review.id == id"))
-        let check = try XCTUnwrap(confirm.range(of: "try hub.validateBackupRestorePlan(")?.lowerBound)
-        let consume = try XCTUnwrap(confirm.range(of: "pendingRestore = nil")?.lowerBound)
-        let key = try XCTUnwrap(confirm.range(of: "try backupKeychainStore.saveDeviceSecret(")?.lowerBound)
-        let save = try XCTUnwrap(confirm.range(of: "try backupEnvelopeStore.saveEnvelope(acceptedEnvelope)")?.lowerBound)
-        let applyIndex = try XCTUnwrap(confirm.range(of: "try await hub.applyReviewedBackup(")?.lowerBound)
-        XCTAssertLessThan(check, consume)
-        XCTAssertLessThan(consume, key)
-        XCTAssertLessThan(applyIndex, key)
-        XCTAssertLessThan(key, save)
-        XCTAssertFalse(confirm.contains("try? backupKeychainStore.saveDeviceSecret"))
-        XCTAssertTrue(confirm.contains("loadEncryptedBackupState()"))
-        XCTAssertTrue(apply.contains("try validateBackupRestorePlan(plan, resolverChangeConfirmed: resolverChangeConfirmed)"))
-        XCTAssertTrue(apply.contains("configuration = plan.configuration"))
-        XCTAssertTrue(apply.contains("library = plan.library"))
-        XCTAssertTrue(apply.contains("filterDrafts.resetSessions()"))
-        XCTAssertTrue(apply.contains("prioritizesConfigurationDurability: true"))
-        XCTAssertTrue(apply.contains("expectedConfigurationGeneration: plan.previousConfiguration.configurationGeneration"))
-        XCTAssertTrue(app.contains("rejectsAdvancedBeyond: expectedConfigurationGeneration"))
-    }
-
     func testRestoreToDefaultClearsEditDraftAndClaimsTheReplacementGate() throws {
         // Restore-to-default is a wholesale config+library replacement, so it must (a) claim the
         // replacement gate like the other replacers and (b) drop any in-flight My filter edit
@@ -1313,28 +1249,7 @@ final class MultiFilterFoundationSourceTests: XCTestCase {
         XCTAssertTrue(switchBlock.contains("filterPreparationOrigin = .filters"),
                       "A switch is a Filters-tab action and must claim the Filters origin.")
 
-        // Re-seal clears the upload marker so currentState() doesn't report a stale .synced after a
-        // local change (Settings would otherwise claim the latest backup is already uploaded).
-        // (Backup cluster: BackupController since the Phase D1 peel.)
         let controller = try readSource(.backupController)
-        let resealBlock = try sourceBlock(
-            in: controller,
-            startingAt: "private func refreshLocalEncryptedBackupEnvelope()",
-            endingBefore: "private func loadLocalEncryptedBackupEnvelope()"
-        )
-        XCTAssertTrue(resealBlock.contains("currentPayload.hasSameBackupContent(as: payload)"),
-                      "Re-seal must be skipped when backup CONTENT is unchanged (ignoring the protection " +
-                      "hint + stripped cache tokens), so a non-user persist / protection toggle doesn't " +
-                      "churn the marker / schedule a redundant upload.")
-        XCTAssertTrue(resealBlock.contains("backupEnvelopeStore.clearUploadMarker()"),
-                      "A local re-seal must clear the stale upload marker.")
-        XCTAssertTrue(resealBlock.contains("loadEncryptedBackupState()"),
-                      "And refresh the cached state so Settings reflects 'not yet uploaded'.")
-        // PST-5 (Codex #218): the refresh path must NOT downgrade a future-schema local envelope. When
-        // decrypt throws unsupportedSchemaVersion it must skip the reseal (return), not swallow it and
-        // overwrite the newer envelope with a schema-1 payload.
-        XCTAssertTrue(resealBlock.contains("catch BackupConfigurationPayloadError.unsupportedSchemaVersion"),
-                      "Re-seal must distinguish an unsupported (newer) schema and skip, not downgrade it.")
         // PST-5 (Codex #218 round 2): a RESTORE that hits a newer-schema payload (correct unlock secret
         // but undecodable schema) must surface a DISTINCT actionable error, not be mislabeled as a wrong
         // device key / phrase / passkey. A dedicated case + the restore decrypt paths mapping to it.
@@ -1343,15 +1258,6 @@ final class MultiFilterFoundationSourceTests: XCTestCase {
         XCTAssertTrue(controller.contains("throw EncryptedBackupError.unsupportedBackupSchema"),
                       "The restore decrypt paths must map unsupportedSchemaVersion to that distinct error, " +
                       "before the generic invalid-unlock catch.")
-
-        // An in-flight upload must version-check the local envelope before recording .synced, so a
-        // re-seal during the upload can't leave a stale "uploaded" marker for the older envelope.
-        // The version check itself (was AppViewModel.recordEncryptedBackupUploadIfStillCurrent) is
-        // BackupEnvelopeStore.recordUploadIfCurrent since the Phase D1 peel, executable in
-        // BackupEnvelopeStoreTests.testRecordUploadIfCurrentRefusesWhenEnvelopeWasResealedMidUpload;
-        // here, pin only that the upload path routes through it.
-        XCTAssertTrue(controller.contains("backupEnvelopeStore.recordUploadIfCurrent(envelope, at: uploadedAt)"),
-                      "Upload must only record the marker if the uploaded envelope is still current.")
 
         // Domain History applies through the shared review flow with its own origin, and its cover
         // gates on that origin so the always-mounted Filters cover can't steal the presentation.

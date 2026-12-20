@@ -32,14 +32,16 @@ test('only the XCTest bundle disables unused supplementary const-value output', 
   }
 });
 test('the hosted test explicitly links the existing package module imported by its app host', () => {
-  assert.deepEqual(hosted(projects).products, ['GoogleSignIn', 'LavaSecKit']);
+  assert.deepEqual(hosted(projects).products, ['LavaSecKit']);
   assert.deepEqual(hosted(projects).frameworks.filter(entry => entry.product),
-    [{product: 'LavaSecKit'}, {product: 'GoogleSignIn'}]);
+    [{product: 'LavaSecKit'}]);
 });
 for (const [name, mutate] of [
   ['missing tunnel', p => { p[1].targets = p[1].targets.filter(t => t.name !== 'LavaSecTunnel'); }],
   ['missing native service source', p => { app(p).sources.shift(); }],
   ['fixture entry point', p => { app(p).sources.push('ios/LavaSecUIReview/AppDelegate.swift'); }],
+  ['QA task plist in Release', p => { app(p).settings.Release.INFOPLIST_FILE = app(p).settings.QA.INFOPLIST_FILE; }],
+  ['missing QA task plist', p => { app(p).settings.QA.INFOPLIST_FILE = app(p).settings.Debug.INFOPLIST_FILE; }],
   ['changed QA identity', p => { app(p).settings.QA.PRODUCT_BUNDLE_IDENTIFIER = 'com.lavasec.app'; }],
   ['removed entitlements', p => { app(p).entitlements = []; }],
   ['missing embedded extension', p => { app(p).copies = []; }],
@@ -61,8 +63,8 @@ for (const [name, mutate] of [
   ['empty hosted test product name', p => { hosted(p).settings.Debug.PRODUCT_NAME = ''; }],
   ['missing hosted test product name', p => { delete hosted(p).settings.QA.PRODUCT_NAME; }],
   ['colliding hosted test product name', p => { hosted(p).settings.Release.PRODUCT_NAME = 'LavaSec'; }],
-  ['missing hosted GoogleSignIn product', p => { hosted(p).products = hosted(p).products.filter(product => product !== 'GoogleSignIn'); }],
-  ['missing hosted GoogleSignIn module link', p => { hosted(p).frameworks = hosted(p).frameworks.filter(entry => entry.product !== 'GoogleSignIn'); }],
+  ['missing hosted LavaSecKit product', p => { hosted(p).products = hosted(p).products.filter(product => product !== 'LavaSecKit'); }],
+  ['missing hosted LavaSecKit module link', p => { hosted(p).frameworks = hosted(p).frameworks.filter(entry => entry.product !== 'LavaSecKit'); }],
   ['unreviewed hosted package module', p => { hosted(p).frameworks.push({product: 'GoogleSignInSwift'}); }],
   ['fixture source in hosted tests', p => { hosted(p).sources.push('ios/LavaSecUIReview/AppDelegate.swift'); }],
   ['hosted-test entitlement', p => { hosted(p).entitlements.push('unexpected.entitlements'); }],

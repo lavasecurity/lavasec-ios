@@ -301,6 +301,17 @@ path, and attempted addresses that still belong to the captured network resolver
 outside profile coverage. Full/strict tunnels, mixed/tunnel egress, masked capture alone,
 missing/forbidden addresses and resolver-declared errors cannot grant cold recapture.
 
+A granted recapture restarts only when the addresses in use came from an earlier route. The
+capture records the route epoch it was read on (`DeviceDNSCaptureProvenance.captureRouteEpoch`;
+the route epoch advances when the route changes, not on every path callback). Read on the
+current route with no route change since, a restart would read on the same route again, so
+the tree keeps checking instead (`ConnectivityRecoveryInputs.deviceCaptureOnCurrentRoute`).
+The internet check is not consulted, so a captive network behaves as before. What this gives
+up: a network that changes its resolver addresses without a route change, and a Wi-Fi swap
+the path cannot distinguish, are no longer repaired by an automatic restart. The in-place
+read cannot see either, because it is masked while the tunnel owns DNS (`INV-DNS-5`). They
+recover at the next route change, tunnel restart or manual reconnect.
+
 One owned confirmation uses the existing Device executor and captured resolver addresses.
 It is scoped to the failed tier and rechecks its physical allowance, destination coverage,
 runtime, lifecycle, latch and path before sending or observing a reply. Context replacement
@@ -494,6 +505,16 @@ connection and token. Initial capture still requires both interface evaluations 
 No timeout, working DNS probe, or independent Internet check approves an unknown NAT64
 capture destination (`INV-DNS-7`).
 
+One cellular case can settle on the profile's native IPv6 literal. After a continuous
+one-second IPv4 `ENETDOWN` wait, a second unsent UDP socket evaluates that literal on
+the same required interface. Both the monitor and the ready socket must show a satisfied
+IPv6-only cellular path, the original socket must still be waiting with no IPv4 support,
+and the effective IPv6 destination must match the profile exactly. The normal capture
+set retains both configured literals. The IPv4 socket keeps observing for delayed NAT64
+and an admitted translation follows the normal serialized route update. A changed path,
+stop or failed discovery retires the observations in flight. Neither readiness signal
+proves a DNS reply, Internet reachability or a usable VPN peer.
+
 The first 45 seconds of an incident use bounded active retry pacing. After four failed
 evaluations or expiry of that window, preparation enters **Waiting for network setup**,
 with a five-second evaluation after each 30-second quiet interval. Budget expiry does not
@@ -513,8 +534,23 @@ the original verification edge while waiting. Ordinary healthy polling remains e
 Physical self-reconnect stands down during preparation. WireGuard construction follows successful discovery so
 its outage budget is not consumed by a separate prerequisite.
 
-The shared publication admits both pending and blocked preparation as fresh negative
-startup states. Suspended and post-wake revalidation use **Checking protection**, without
+The [shared recovery decision](connectivity-recovery.md) distinguishes pending automatic
+work from blocked setup. A blocked setup or a confirmed user-owned repair offers Reconnect
+and a separate Turn off. Active configuration disables input. Authorization rechecks the
+current recovery grant and explicit intent. Pending setup, forwarding verification,
+automatic recovery, slow service and functioning fallbacks cannot offer a competing restart.
+
+The QA tunnel samples at most one cellular mismatch per provider lifecycle. The original
+IPv4 discovery socket must still be waiting with ENETDOWN at the deadline, and a verified
+HTTPS result must be at most 15 seconds old on the same cellular interface and current
+path epoch. The four-second comparison uses the configured profile endpoints. It records
+address families, path capabilities, waiting reasons, timing and binding equality in the
+device log. UDP readiness measures local path evaluation only. The TCP control may open
+a connection but sends no application data. A system-synthesized candidate is evaluated
+only on the original interface and never enters the capture set. A missing candidate
+does not prove the carrier lacks NAT64. No comparison result feeds health or recovery.
+
+Suspended and post-wake revalidation use **Checking protection**, without
 borrowing old healthy evidence or reporting an outage solely from suspension. Explicit
 network loss and failure retain precedence; missing/expired publications remain unavailable.
 

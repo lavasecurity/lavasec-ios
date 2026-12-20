@@ -384,6 +384,30 @@ enum LavaProtectionCommandService {
         }
     }
 
+    // A connecting NE session has no connectedDate. Require a renewal from the
+    // same blocked provider after observing startup, before claiming any mutation.
+    private static func liveRestartGrant() async throws -> ProtectionStatusPublication? {
+        guard let grant = LavaSecAppGroup.readProtectionStatusPublication(),
+              grant.displaysReconnect(clock: ProtectionStatusPublicationClock.capture()) else { return nil }
+        guard grant.status == .networkSetupBlocked else { return grant }
+        let status = await currentTunnelStatus()
+        guard status == .connecting || status == .reasserting else { return nil }
+        let start = ProtectionStatusPublicationClock.capture()
+        // One forced renewal plus timer leeway and time for the shared write.
+        let polls = Int((ProtectionStatusPublication.heartbeatSeconds + 2) * 4)
+        for _ in 0..<polls {
+            try await Task.sleep(nanoseconds: 250_000_000)
+            guard let current = LavaSecAppGroup.readProtectionStatusPublication(),
+                  current.continuesReconnect(grant) else { return nil }
+            let clock = ProtectionStatusPublicationClock.capture()
+            if current.continuousNanoseconds >= start.continuousNanoseconds,
+               current.pendingStartupStatus(clock: clock, notBefore: start.date) == .networkSetupBlocked {
+                return current
+            }
+        }
+        return nil
+    }
+
     private static func performReconnectWithExecutionTime() async throws {
         // Claim the in-flight slot. This rejects a second concurrent / re-delivered
         // Restart, and (load-bearing) lets the app's status reconcile report
@@ -391,7 +415,8 @@ enum LavaProtectionCommandService {
         // NEVPNStatusDidChange, and without this the in-process reconcile would
         // recompute `.on`/end and clobber the transient. Stored as a deadline so a
         // killed background window auto-clears it.
-        guard let claimedRestart = try await claimRestartInFlight(window: Self.restartingStaleWindow) else {
+        guard let grant = try await liveRestartGrant() else { return }
+        guard let claimedRestart = try await claimRestartInFlight(window: Self.restartingStaleWindow, grant: grant) else {
             log("reconnect-already-in-flight")
             return
         }
@@ -410,7 +435,7 @@ enum LavaProtectionCommandService {
 
         do {
             try Task.checkCancellation()
-            try await runTunnelRestart(lifecycleLease: claimedRestart.lifecycleLease)
+            try await runTunnelRestart(lifecycleLease: claimedRestart.lifecycleLease, grant: grant)
         } catch {
             leaseRenewal.cancel()
             let didOwnRestart = await finishRestartInFlight(claimedRestart)
@@ -493,7 +518,7 @@ enum LavaProtectionCommandService {
     }
 
     private static func claimRestartInFlight(
-        window: TimeInterval,
+        window: TimeInterval, grant: ProtectionStatusPublication,
         now: Date? = nil
     ) async throws -> RestartInFlightClaim? {
         guard let mutationFence = try acquireProtectionLifecycleMutationFence(wait: false) else {
@@ -520,6 +545,21 @@ enum LavaProtectionCommandService {
                 guard existing <= transactionNow.timeIntervalSinceReferenceDate else {
                     return nil
                 }
+                guard let containerURL = LavaSecAppGroup.containerURL else {
+                    throw ProtectionLifecycleStateTransactionError.missingContainer
+                }
+                // Check the original direction before writing ON. A stale widget
+                // action cannot supersede a newer OFF, even with an unexpired grant.
+                let intent = ProtectionRestoreIntentStore.read(containerURL: containerURL)
+                let legacyEnabled: Bool
+                if intent == .absent, case let .loaded(configuration) = SharedStateFileReader.read(
+                    AppConfiguration.self, from: containerURL.appendingPathComponent(LavaSecAppGroup.configurationFilename)) {
+                    legacyEnabled = configuration.protectionEnabled
+                } else { legacyEnabled = false }
+                guard intent.resolvedIntent(fallingBackTo: legacyEnabled),
+                      let current = LavaSecAppGroup.readProtectionStatusPublication(),
+                      current.continuesReconnect(grant),
+                      current.displaysReconnect(clock: ProtectionStatusPublicationClock.capture()) else { return nil }
                 guard let lifecycleLease = try store.claimExplicitRestart(
                     leaseDuration: protectionLifecycleLeaseDuration
                 ) else {
@@ -529,9 +569,6 @@ enum LavaProtectionCommandService {
                 // while this mutation fence and state transaction are still ours, before exposing a
                 // deadline that another lifecycle action could observe. This sidecar intentionally
                 // does not touch the Focus-owned configuration/library generation pair.
-                guard let containerURL = LavaSecAppGroup.containerURL else {
-                    throw ProtectionLifecycleStateTransactionError.missingContainer
-                }
                 try ProtectionRestoreIntentStore.persist(
                     isEnabled: true,
                     containerURL: containerURL
@@ -591,7 +628,7 @@ enum LavaProtectionCommandService {
     }
 
     private static func runTunnelRestart(
-        lifecycleLease: ProtectionLifecycleLease
+        lifecycleLease: ProtectionLifecycleLease, grant: ProtectionStatusPublication
     ) async throws {
         try Task.checkCancellation()
         try await renewProtectionLifecycleLeaseWithRetry(lifecycleLease)
@@ -600,13 +637,26 @@ enum LavaProtectionCommandService {
         // surrendered provider's automatic-start gate cannot reject this restart. The marker
         // uses its own lock domain because a timed-out Keychain worker may still hold the
         // lifecycle-evidence lock while this background intent is trying to recover.
-        guard let markerURL = LavaSecAppGroup.chainedStartupFailureMarkerURL else {
-            throw RestartError.markerUnavailable
-        }
-        _ = try ChainedStartupFailureMarker.beginExplicitRetry(
-            storageURL: markerURL,
-            lockURL: LavaSecAppGroup.chainedStartupFailureMarkerLockURL)
         let didStop = try await withTunnelConnection { connection in
+            guard let current = LavaSecAppGroup.readProtectionStatusPublication(),
+                  current.continuesReconnect(grant), let container = LavaSecAppGroup.containerURL,
+                  ProtectionRestoreIntentStore.read(containerURL: container).resolvedIntent(fallingBackTo: false)
+            else { throw CancellationError() }
+            let clock = ProtectionStatusPublicationClock.capture()
+            if connection.status == .connecting || connection.status == .reasserting {
+                guard current.pendingStartupStatus(clock: clock, notBefore: grant.observedAt) == .networkSetupBlocked
+                else { throw CancellationError() }
+            } else {
+                guard connection.status == .connected, !current.status.isPendingNetworkSetup,
+                      current.permitsReconnect(clock: clock, providerLifecycleID: grant.providerLifecycleID,
+                                               connectedAt: connection.connectedDate) else { throw CancellationError() }
+            }
+            guard let markerURL = LavaSecAppGroup.chainedStartupFailureMarkerURL else {
+                throw RestartError.markerUnavailable
+            }
+            _ = try ChainedStartupFailureMarker.beginExplicitRetry(
+                storageURL: markerURL,
+                lockURL: LavaSecAppGroup.chainedStartupFailureMarkerLockURL)
             connection.stopVPNTunnel()
         }
         guard didStop else {

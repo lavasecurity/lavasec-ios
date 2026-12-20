@@ -148,7 +148,7 @@ final class TierBudgetEnforcementSourceTests: XCTestCase {
         let block = try sourceBlock(
             in: source,
             startingAt: "func persistPaidPlanFlag(",
-            endingBefore: "// MARK: - Account hub bridge"
+            endingBefore: "// MARK: - Diagnostics hub bridge"
         )
         XCTAssertTrue(block.contains("reconcileTierBudgetStatusAfterPlanOrRestoreChange()"))
     }
@@ -163,7 +163,7 @@ final class TierBudgetEnforcementSourceTests: XCTestCase {
         // The count refresh must precede the reconcile: without it the check reads the
         // PRE-restore compiled count and can show a false tier error for a fitting
         // restored selection.
-        let refreshRange = try XCTUnwrap(block.range(of: "refreshCompiledBlocklistRuleCount()"))
+        let refreshRange = try XCTUnwrap(block.range(of: "rebuildEnabledBlockRules()"))
         let reconcileRange = try XCTUnwrap(block.range(of: "reconcileTierBudgetStatusAfterPlanOrRestoreChange()"))
         XCTAssertTrue(refreshRange.lowerBound < reconcileRange.lowerBound)
     }

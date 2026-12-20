@@ -1458,17 +1458,14 @@ final class RNFullAppUITests: XCTestCase {
             nativeTab(app, "Guard").tap()
         }
         nativeTab(app, "Settings").tap()
-        let account = app.buttons["row.Account & Backup"]
+        let account = app.buttons["row.Encrypted Backup"]
         scrollFullyIntoView(app, account)
         account.tap()
-        XCTAssertTrue(app.navigationBars["Account & backup"].waitForExistence(timeout: 5))
-        let backup = app.switches["Enable backup"]
-        if app.staticTexts["Not signed in"].exists {
-            XCTAssertTrue(backup.waitForExistence(timeout: 5))
-            XCTAssertEqual(backup.value as? String, "0")
-            XCTAssertFalse(backup.isEnabled)
-        }
-        capture(app, "Round 9 signed-out backup")
+        XCTAssertTrue(app.navigationBars["Encrypted backup"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Export Backup"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Import Backup"].isEnabled)
+        XCTAssertFalse(app.switches["Enable backup"].exists)
+        capture(app, "Account-free backup")
         app.navigationBars.buttons.firstMatch.tap()
         let plus = app.buttons["row.Get Lava Plus today"].exists ? app.buttons["row.Get Lava Plus today"] : app.buttons["row.Thank you for using Lava Plus"]
         scrollFullyIntoView(app, plus)
@@ -2522,7 +2519,7 @@ final class RNFullAppUITests: XCTestCase {
             else { XCTAssertEqual(filter.label, "Filter") }
             assertConnectionSettingsRows(settingsContent, expanded: expanded)
             let upgradeID = settingsContent.buttons["row.Get Lava Plus today"].exists ? "row.Get Lava Plus today" : "row.Thank you for using Lava Plus"
-            for rowID in ["row.Account & Backup", "row.Customization", upgradeID] {
+            for rowID in ["row.Encrypted Backup", "row.Customization", upgradeID] {
                 let row = settingsContent.buttons[rowID]
                 guard row.isHittable else { continue }
                 let accessory = settingsContent.descendants(matching: .any).matching(identifier: "\(rowID).accessory").element
@@ -2553,7 +2550,7 @@ final class RNFullAppUITests: XCTestCase {
             // every controller, and verify the source cannot receive input.
             let exploreContent = scrollView(app, containingButton: "explore.play")
             waitForSettledFrame(exploreContent, requiresHittable: false)
-            let sourceSettings = app.scrollViews.containing(.button, identifier: "row.Account & Backup")
+            let sourceSettings = app.scrollViews.containing(.button, identifier: "row.Encrypted Backup")
             if sourceSettings.count > 0 {
                 XCTAssertEqual(sourceSettings.count, 1)
                 XCTAssertFalse(sourceSettings.element.buttons["connection.filter"].isHittable)
@@ -2730,8 +2727,8 @@ final class RNFullAppUITests: XCTestCase {
         waitForSettledFrame(left)
         let window = assertPhysicalHeader("Settings")
         XCTAssertLessThanOrEqual(left.frame.maxX, right.frame.minX)
-        let content = app.scrollViews.containing(.button, identifier: "row.Account & Backup").element
-        XCTAssertEqual(app.scrollViews.containing(.button, identifier: "row.Account & Backup").count, 1)
+        let content = app.scrollViews.containing(.button, identifier: "row.Encrypted Backup").element
+        XCTAssertEqual(app.scrollViews.containing(.button, identifier: "row.Encrypted Backup").count, 1)
         XCTAssertGreaterThanOrEqual(content.frame.minX, window.minX)
         XCTAssertLessThanOrEqual(content.frame.maxX, window.maxX)
         XCTAssertGreaterThan(left.frame.minX, content.frame.minX)
@@ -2742,9 +2739,9 @@ final class RNFullAppUITests: XCTestCase {
         XCTAssertLessThan(left.frame.minY, beforeLeft.minY)
         XCTAssertEqual(left.frame.minY - beforeLeft.minY, right.frame.minY - beforeRight.minY, accuracy: 2)
         capture(app, "Landscape Settings scrolls as one page below its native root header")
-        for _ in 0..<4 where !app.buttons["row.Account & Backup"].isHittable { content.swipeDown() }
-        app.buttons["row.Account & Backup"].tap()
-        _ = assertPhysicalHeader("Account & backup")
+        for _ in 0..<4 where !app.buttons["row.Encrypted Backup"].isHittable { content.swipeDown() }
+        app.buttons["row.Encrypted Backup"].tap()
+        _ = assertPhysicalHeader("Encrypted backup")
         capture(app, "Landscape subpages retain their native title")
         nativeBack(app).tap()
         nativeTab(app, "Guard").tap()
@@ -3176,7 +3173,7 @@ final class RNFullAppUITests: XCTestCase {
         print("LAVA_MOTION_REVIEW reduce=\(UIAccessibility.isReduceMotionEnabled) crossFade=\(UIAccessibility.prefersCrossFadeTransitions)")
         let app = launch()
         nativeTab(app, "Settings").tap()
-        XCTAssertTrue(app.buttons["row.Account & Backup"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["row.Encrypted Backup"].waitForExistence(timeout: 10))
         nativeTab(app, "Guard").tap()
         app.buttons["guard.today"].tap()
         XCTAssertTrue(app.segmentedControls["activity.period"].waitForExistence(timeout: 10))
@@ -4624,20 +4621,13 @@ final class RNFullAppUITests: XCTestCase {
 
         nativeTab(app, "Settings").tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
-        let account = app.buttons["row.Account & Backup"]
+        let account = app.buttons["row.Encrypted Backup"]
         scrollFullyIntoView(app, account)
         account.tap()
-        XCTAssertTrue(app.navigationBars["Account & backup"].waitForExistence(timeout: 10))
-        let automatic = app.switches["Automatic backup"]
-        XCTAssertFalse(app.buttons["row.Backup maintenance"].exists)
-        if automatic.exists {
-            let helper = app.staticTexts["Lava waits 5 minutes after your last settings change before it tries an automatic upload."].firstMatch
-            scrollFullyIntoView(app, helper)
-            XCTAssertGreaterThan(helper.frame.minY, automatic.frame.maxY)
-            capture(app, "Round 8 automatic backup explanation outside its control")
-        } else {
-            capture(app, "Round 8 automatic backup tools gated by existing account and backup state")
-        }
+        XCTAssertTrue(app.navigationBars["Encrypted backup"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.switches["Automatic backup"].exists)
+        XCTAssertTrue(app.buttons["Export Backup"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Import Backup"].isEnabled)
         // No protection, backup, Live Activity, or external-system action was
         // activated. Authentication and feature availability remain authoritative.
     }
@@ -7069,7 +7059,7 @@ final class RNFullAppUITests: XCTestCase {
         // tab buttons; compare their actual geometry across the selection.
         let guardTabBarFrame = nativeTab(app, "Guard").frame.union(nativeTab(app, "Settings").frame)
         nativeTab(app, "Settings").tap()
-        let account = app.buttons["row.Account & Backup"]
+        let account = app.buttons["row.Encrypted Backup"]
         XCTAssertTrue(account.waitForExistence(timeout: 10), app.debugDescription)
         waitForSettledFrame(account)
         let settingsTabBarFrame = nativeTab(app, "Guard").frame.union(nativeTab(app, "Settings").frame)

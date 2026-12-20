@@ -12,8 +12,8 @@ final class ResolverTierRecoverySourceTests: XCTestCase {
             "ProtectionRestoreIntentStore.read(containerURL: container)",
             ".resolvedIntent(fallingBackTo: currentAppConfiguration().protectionEnabled)"
         ]))
-        XCTAssertEqual(reconnect.components(separatedBy: "protectionEnabled: protectionIsWanted").count - 1, 4,
-                       "Every initial and final typed/legacy policy admission must use resolved intent")
+        XCTAssertTrue(reconnect.contains("inputs.repairPermitted = tunnelStartupDidComplete && selfReconnectProtectionIsWanted()"))
+        XCTAssertTrue(reconnect.contains("recoveryDecision(now: Date()).step == expected"))
         XCTAssertFalse(reconnect.contains("protectionEnabled: currentAppConfiguration().protectionEnabled"))
         XCTAssertFalse(reconnect.contains("protectionEnabled: self.currentAppConfiguration().protectionEnabled"))
         XCTAssertTrue(reconnect.contains("\"protectionEnabled\": \"\\(protectionIsWanted)\""),
@@ -32,7 +32,7 @@ final class ResolverTierRecoverySourceTests: XCTestCase {
                                      endingBefore: "// MARK: - Canonical tier evidence")
         XCTAssertTrue(record.containsTierPinsInOrder([
             "updateResolverBackoff(from: result.attempts)",
-            "recordResolverTierEvidence(tierEvidence, at: now)",
+            "recordResolverTierEvidence(tierEvidence, at: now, selected: result.selectedResponseTier, tunnelContext: tunnelContext)",
             "ResolverHealthOrganicUpstreamCompletion(",
             "applyResolverHealthEvent(.organicUpstreamCompleted(completion))"
         ]))
@@ -43,7 +43,7 @@ final class ResolverTierRecoverySourceTests: XCTestCase {
         for action in ["case .upstreamSession:", "case .retryFixedEndpoint:", "case .recaptureDeviceDNS:"] {
             XCTAssertTrue(dispatch.contains(action), action)
         }
-        XCTAssertTrue(dispatch.contains("guard resolverTierEvidenceIsCurrent(evidence)"))
+        XCTAssertTrue(dispatch.contains("observations.filter(resolverTierEvidenceIsCurrent)"))
         XCTAssertTrue(dispatch.contains("resolverTierHealth.apply(evidence, at: now, observationSequence: observationSequence,"))
         XCTAssertTrue(dispatch.containsTierPinsInOrder([
             "case .recaptureDeviceDNS:", "evaluateDeviceDNSTierRecapture(",
@@ -64,7 +64,7 @@ final class ResolverTierRecoverySourceTests: XCTestCase {
                                         endingBefore: "func scheduleResolverTierRecaptureRetry(")
         for pin in ["ResolverTierEvidence.DeviceDNSRecaptureContext(",
                     "tunnelLifecycleIsActive ? tunnelLifecycleGeneration : 0",
-                    "!upstream.containsFullTunnel", "!protocolConfiguration.includeAllNetworks",
+                    "physicalRungPermitted = hasPhysicalTierOne(upstream)", "!protocolConfiguration.includeAllNetworks",
                     "latestMonitoredPathIsSatisfied", "currentResolverHealthSchedulingView().networkPathIsSatisfied",
                     "!isResidentFailClosedDueToUnavailableSnapshot()", "deviceDNSResolverAddresses",
                     "latchedChainedAllowedIPsCover($0)", "evidence.permitsDeviceDNSRecapture(in: context)"] {
@@ -75,12 +75,12 @@ final class ResolverTierRecoverySourceTests: XCTestCase {
         XCTAssertTrue(entry.containsTierPinsInOrder([
             "let sendSequence = evidence.sendSequence", "resolverTierHealth.deviceDNSRecaptureIsConfirmed(",
             "observationSequence: observationSequence)", "deviceDNSTierRecaptureIsEligible(evidence)",
-            "requirement: .deviceDNSRecapture"
+            "decision.step == .restart(.deviceDNSRecapture)"
         ]))
-        XCTAssertTrue(entry.contains("requirement: .deviceDNSRecapture"))
+        XCTAssertTrue(entry.contains("decision.step == .restart(.deviceDNSRecapture)"))
         XCTAssertFalse(entry.contains("ProtectionConnectivityPolicy.assessment"))
-        XCTAssertTrue(entry.contains("Self.isOnDemandConfirmedEnabled()"))
-        XCTAssertTrue(entry.contains("Self.loadLastCommittedSelfReconnectAt(now: now)"))
+        XCTAssertTrue(source.contains("inputs.onDemand = Self.isOnDemandConfirmedEnabled()"))
+        XCTAssertTrue(source.contains("inputs.lastCommitted = Self.loadLastCommittedSelfReconnectAt(now: now)"))
         XCTAssertTrue(entry.contains("tierGrant: grant"))
     }
 
@@ -108,9 +108,9 @@ final class ResolverTierRecoverySourceTests: XCTestCase {
             XCTAssertTrue(confirmation.contains(pin), pin)
         }
         XCTAssertTrue(confirmation.containsTierPinsInOrder([
-            "self.recordResolverTierReply(", "rawObservation, contextIdentity: context, runtimeGeneration: generation)",
+            "self.recordResolverTierReply(", "rawObservation, lifetime: lifetime, contextIdentity: context, runtimeGeneration: generation)",
             "self.dnsStateQueue.async",
-            "self.resolverTierEvidenceIsCurrent(observation)", "self.recordResolverTierEvidence([observation], at: Date())"
+            "self.resolverTierEvidenceIsCurrent(observation)", "self.recordResolverTierEvidence([observation], at: Date(), confirmationOnly: true)"
         ]))
         XCTAssertTrue(confirmation.contains("decision: \"checking\", sequence: sequence"))
         XCTAssertTrue(confirmation.contains("decision: \"completed\", sequence: sequence"),
@@ -147,7 +147,7 @@ final class ResolverTierRecoverySourceTests: XCTestCase {
                                      endingBefore: "// MARK: - Device DNS tier repair")
         XCTAssertTrue(legacy.containsTierPinsInOrder([
             "if hasConfiguredDeviceDNSTier", "reconsiderDeviceDNSTierRecovery(now: now)",
-            "let rawAttempts = Self.loadSelfReconnectAttemptTimes()", "TunnelSelfReconnectPolicy.decision("
+            "let rawAttempts = Self.loadSelfReconnectAttemptTimes()", "recoveryDecision(now: now)"
         ]))
         let captureExhaustion = try sourceBlock(in: source, startingAt: "func promptDeviceDNSRecaptureRestartIfPolicyAllows(",
                                                 endingBefore: "private var hasConfiguredDeviceDNSTier:")
@@ -265,13 +265,13 @@ final class ResolverTierRecoverySourceTests: XCTestCase {
                     "self.resolverTierHealth.deviceDNSRecaptureIsConfirmed(",
                     "observationSequence: tierGrant.observationSequence)",
                     "self.deviceDNSTierRecaptureIsEligible(tierGrant.evidence)",
-                    "Self.loadSelfReconnectAttemptTimes()", "Self.isOnDemandConfirmedEnabled()"] {
+                    "Self.loadSelfReconnectAttemptTimes()", "self.commitRecovery(.restart(reason)"] {
             XCTAssertTrue(teardown.contains(pin), pin)
         }
         XCTAssertTrue(teardown.containsTierPinsInOrder([
             "Self.saveSelfReconnectAttemptTimes(updatedAttempts)",
             "tunnel.lastCommittedSelfReconnectAt", "Self.saveLastSelfReconnectAt(revalidatedNow)",
-            "tunnel.selfReconnectRequiresDeviceDNSCredit", "self.cancelTunnelWithError(nil)"
+            "tunnel.selfReconnectRequiresDeviceDNSCredit", ".selfReconnectCommitted"
         ]))
         XCTAssertTrue(teardown.contains("reason == .deviceDNSRecapture, forKey: \"tunnel.selfReconnectRequiresDeviceDNSCredit\""),
                       "Every Device recapture restart, including legacy admission, requires Device service credit")
@@ -305,9 +305,13 @@ final class ResolverTierRecoverySourceTests: XCTestCase {
         let delivery = try sourceBlock(in: source, startingAt: "monitor.pathUpdateHandler =",
                                       endingBefore: "monitor.start(queue:")
         XCTAssertTrue(delivery.containsTierPinsInOrder([
-            "self.resolverBackoffPathEpoch += 1", "self.resetResolverTierEvidence()",
+            "self.dnsFallbackPathEpoch += 1", "self.resetResolverTierEvidence(keepingTunnelAnswer: keepAnswer || onProbation)",
+            "if !PathScopedEvidence.routeBackoff.survives(change) {", "self.resolverBackoffPathEpoch += 1",
             "self.latestMonitoredPathIsSatisfied = update.isSatisfied", "self.handleNetworkPathUpdate(update)"
         ]))
+        let context = try sourceBlock(in: source, startingAt: "func currentResolverTierContextIdentity()",
+                                      endingBefore: "func nextResolverTierObservationSequence()")
+        XCTAssertTrue(context.containsTierPinsInOrder(["resolverBackoffPathEpoch", "dnsFallbackPathEpoch"]))
         let begin = try sourceBlock(in: source, startingAt: "private func beginTunnelLifecycle(",
                                     endingBefore: "private func invalidateTunnelLifecycle(")
         let end = try sourceBlock(in: source, startingAt: "private func invalidateTunnelLifecycle(",

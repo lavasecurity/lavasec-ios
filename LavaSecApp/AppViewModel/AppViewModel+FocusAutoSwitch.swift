@@ -240,9 +240,6 @@ extension AppViewModel {
         if active {
             reloadSharedStateIfBlockedByDataProtection()
             loadProtectedPreferencesIfAvailable()
-            if UIApplication.shared.isProtectedDataAvailable {
-                backup.refreshUnavailableBackupStateAfterUnlock()
-            }
             // Belt-and-braces re-derive of an upgrade-transition suppression freeze (Codex P1 on
             // #385), for a first-unlock notification delivered before this process observed it.
             confirmReseedSuppressionAfterUnlock()
@@ -462,16 +459,7 @@ extension AppViewModel {
             PendingFilterSwitchStore.clearIfMatches(request, in: defaults, lockURL: pendingFilterSwitchMarkerLockURL)
             return
         }
-        // Already active: a headless immediate commit applied this switch (or a manual switch did). A
-        // headless commit could NOT schedule the encrypted-backup upload (its model never loaded the
-        // backup state), so schedule it here on the foreground — which HAS the backup state loaded — so
-        // an auto-backup user's Focus-driven config change is re-sealed + uploaded rather than waiting
-        // for the next foreground edit (Codex P2). Safe to call even if a concurrent foreground switch to the
-        // same target also schedules: scheduleAutomaticBackupAfterConfigurationChange CANCELS-AND-REPLACES the
-        // single debounced automaticBackupTask and content-gates its re-seal, so overlapping calls coalesce to
-        // one upload rather than double-firing (founder review P2-2). Then clear the (now-applied) marker.
         guard request.targetFilterID != library.activeFilterID else {
-            backup.scheduleAutomaticBackupAfterConfigurationChange()
             // Re-notify the tunnel BEFORE clearing: disk shows the target active, but the running tunnel may
             // still hold the OLD in-memory snapshot if the headless commit's notify was killed (App Intent
             // terminated after persistSharedState) or swallowed a send error. Clearing without this would
@@ -510,6 +498,11 @@ extension AppViewModel {
         // each cold-compile fails) surfaces as a repeating reconcile-apply for the same filter in QA dumps.
         // A failed apply is silent too; the kept marker (below) retries it on the next foreground / Focus edge.
         guard UIApplication.shared.applicationState == .active else { return }
+        // Adoption may have suspended while a different intent replaced this request.
+        guard PendingFilterSwitchStore.current(in: defaults) == request else {
+            pendingReconcileRerun = true
+            return
+        }
         logFocusSwitchEvent("reconcile-apply", details: ["filterID": request.targetFilterID])
         await switchToFilter(id: request.targetFilterID, stampsForegroundSwitch: false)
         // Clear the marker ONLY if the switch actually took effect. switchToFilter returns Void and LEAVES
@@ -592,7 +585,6 @@ extension AppViewModel {
         appendAppNetworkActivity(.changeFilters)
         await notifyTunnelSnapshotUpdated()
         await restoreProtectionIfNeeded(restoreRequest)
-        backup.scheduleAutomaticBackupAfterConfigurationChange()
     }
 
     // The headless Focus warm-switch orchestration (FocusWarmSwitchCatalogMovedError,

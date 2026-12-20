@@ -1,22 +1,10 @@
 import Foundation
 import LavaSecKit
 
-/// App-side notification effects. The delivery policy and cross-process history stay
-/// native; presentation callers request evaluation rather than owning notification state.
+/// The foreground app requests permission. The provider owns all connectivity delivery.
 @MainActor
 protocol ProtectionNotificationPresenting: AnyObject {
-    func scheduleIfNeeded(
-        assessment: ProtectionConnectivityAssessment,
-        health: TunnelHealthSnapshot,
-        now: Date
-    )
     func requestAuthorization() async -> Bool
-}
-
-extension ProtectionNotificationPresenting {
-    func scheduleIfNeeded(assessment: ProtectionConnectivityAssessment, health: TunnelHealthSnapshot) {
-        scheduleIfNeeded(assessment: assessment, health: health, now: Date())
-    }
 }
 
 /// The first app composition boundary for native presentation effects. Construction is

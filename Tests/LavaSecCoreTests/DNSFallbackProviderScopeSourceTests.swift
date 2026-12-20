@@ -29,7 +29,8 @@ final class DNSFallbackProviderScopeSourceTests: XCTestCase {
                                       endingBefore: "/// Feeds one path observation")
         XCTAssertTrue(monitor.containsInOrder([
             "monitor.pathUpdateHandler =", "let nextPhysicalIndex =", "self.dnsFallbackPathEpoch += 1",
-            "if self.resolverTierObservedPathKind != update.kind", "self.resolverBackoffPathEpoch += 1",
+            "self.resetResolverTierEvidence(keepingTunnelAnswer: keepAnswer || onProbation)", "self.invalidateInFlightSmokeProbes()",
+            "if !PathScopedEvidence.routeBackoff.survives(change) {", "self.resolverBackoffPathEpoch += 1",
             "self.deviceDNSCaptureProvenance.observePath(", "epoch: self.dnsFallbackPathEpoch"
         ]))
         let capture = try sourceBlock(in: source, startingAt: "func currentDNSFallbackQueryContext()",

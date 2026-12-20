@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 export const fullAppSources = [
   ...['LavaInlineSymbolTextView.mm','LavaInlineSymbolTextContent.swift','LavaSystemButtonView.mm','LavaSystemButtonContent.swift','LavaQAConfigurationView.mm','LavaPasscodeInputView.mm','LavaImportScannerView.mm','LavaBackupCredentialsView.mm','LavaScrollView.mm','LavaSwitchView.mm','ActivityDateBridge.swift','LavaAppearanceModule.mm','LavaChoiceView.mm','LavaControlTrackingGuard.m','LavaContextMenuView.mm','LavaDecorationContent.swift','LavaSymbolPalette.swift','LavaNativeContainment.swift','LavaSheetScrollEdge.swift','LavaDecorationView.mm','LavaReviewModule.mm','BundledNarrationPlayer.swift','LavaSliderView.mm','LavaTextFieldView.mm','ReviewDomainValidator.swift','ReviewReferenceContent.swift','LavaShareCardSurfaceView.mm','LavaShareQrView.mm','LavaShareCardCapture.swift'].map(file=>`ios/LavaSecUIReview/${file}`),
-  ...['LavaAppQA.swift','LavaAppPasscode.swift','LavaAppPreparation.swift','LavaAppImport.swift','LavaAppAccountBackup.swift','LavaBackupCredentialsContent.swift','AppearanceBridge.swift','LavaAppBridge.swift','LavaAppGuard.swift','LavaAppFilters.swift','LavaAppFlows.swift','LavaAppFeedback.swift','LavaAppWireGuardEditor.swift','LavaAppOnboarding.swift','LavaAppHost.swift','LavaAppModule.mm','LavaAppPresentation.swift','LavaAppFlowAlerts.swift','LavaAppQueries.swift','LavaAppSettings.swift','LavaAppShareCard.swift'].map(file=>`native-app/${file}`),
+  ...['LavaAppQA.swift','QADailyLogs.swift','LavaAppPasscode.swift','LavaAppPreparation.swift','LavaAppImport.swift','LavaAppAccountBackup.swift','LavaBackupCredentialsContent.swift','AppearanceBridge.swift','LavaAppBridge.swift','LavaAppGuard.swift','LavaAppFilters.swift','LavaAppFlows.swift','LavaAppFeedback.swift','LavaAppWireGuardEditor.swift','LavaAppOnboarding.swift','LavaAppHost.swift','LavaAppModule.mm','LavaAppPresentation.swift','LavaAppFlowAlerts.swift','LavaAppQueries.swift','LavaAppSettings.swift','LavaAppShareCard.swift'].map(file=>`native-app/${file}`),
 ];
 const shareCardTestName='LavaRNShareCardTests';
 function reviewedShareCardTestTarget(policy){
@@ -24,8 +24,8 @@ function reviewedShareCardTestTarget(policy){
     copies:[],type:'com.apple.product-type.bundle.unit-test',
     sources:['native-app/tests/share-card/LavaRNShareCardTests.swift'],resources:[],
     phases:['PBXShellScriptBuildPhase','PBXSourcesBuildPhase','PBXFrameworksBuildPhase','PBXResourcesBuildPhase'],
-    frameworks:[{product:'LavaSecKit'},{product:'GoogleSignIn'},{path:`libPods-${shareCardTestName}.a`,tree:'BUILT_PRODUCTS_DIR'}],
-    rules:[],products:['GoogleSignIn','LavaSecKit'],dependencies:['LavaSec'],scripts:[script],entitlements:[],
+    frameworks:[{product:'LavaSecKit'},{path:`libPods-${shareCardTestName}.a`,tree:'BUILT_PRODUCTS_DIR'}],
+    rules:[],products:['LavaSecKit'],dependencies:['LavaSec'],scripts:[script],entitlements:[],
   };
 }
 function reviewedShareCardPodTarget(){
@@ -56,6 +56,7 @@ export function validateFullAppProjects(projects, policy) {
   const expected=structuredClone(native);
   expected.project=full.project;
   const app=expected.targets.find(t=>t.name==='LavaSec');
+  app.settings.QA.INFOPLIST_FILE='ReactNative/.artifacts/LavaQA-Info.plist';
   app.sources.push(...fullAppSources);app.sources.sort();
   // The generated full-app project nests the shared narration pack under its ReactNative source
   // root; keep the expected resource path aligned with generate-project.rb.

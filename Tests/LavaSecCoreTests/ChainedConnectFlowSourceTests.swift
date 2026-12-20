@@ -24,6 +24,31 @@ final class ChainedConnectFlowSourceTests: XCTestCase {
         XCTAssertFalse(foreground.contains("setChainedObservationActive"), "Deferred scene publication must not reactivate observation.")
     }
 
+    func testBackgroundUnlockCannotStartForegroundLockWork() throws {
+        let source = sourceCodeOnly(try readSource(.appViewModelChainedConnectLifecycle))
+        let entry = try sourceBlock(in: source, startingAt: "center.publisher(for: UIApplication.willEnterForegroundNotification)",
+            endingBefore: "center.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)")
+        XCTAssertTrue(entry.contains("startChainedForegroundEntryPrefetch(restarting: true)"))
+        XCTAssertFalse(entry.contains("applicationState"))
+        let unlock = try sourceBlock(in: source, startingAt: "center.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)",
+            endingBefore: "center.publisher(for: UIApplication.didBecomeActiveNotification)")
+        XCTAssertTrue(unlock.contains("beginChainedForegroundEntryPrefetch()"))
+        let begin = try sourceBlock(in: source, startingAt: "private func beginChainedForegroundEntryPrefetch()",
+            endingBefore: "private func startChainedForegroundEntryPrefetch(")
+        let gate = try XCTUnwrap(begin.range(of: "guard UIApplication.shared.applicationState != .background else { return }"))
+        let start = try XCTUnwrap(begin.range(of: "startChainedForegroundEntryPrefetch(restarting: false)"))
+        XCTAssertLessThan(gate.lowerBound, start.lowerBound)
+        let prefetch = try sourceBlock(in: source, startingAt: "private func startChainedForegroundEntryPrefetch(",
+            endingBefore: "private func consumeChainedForegroundEntryPrefetch()")
+        XCTAssertFalse(prefetch.contains("applicationState"), "A real foreground transition can still report .background")
+        XCTAssertTrue(prefetch.contains("LavaProtectionCommandService.captureExternalRestartGeneration()"))
+        let refresh = try sourceBlock(in: source, startingAt: "func refreshProtectionStatusForForegroundPresentation()",
+            endingBefore: "private func logChainedEstablishmentGate(")
+        let foreground = try XCTUnwrap(refresh.range(of: "guard UIApplication.shared.applicationState != .background else { return }"))
+        let publish = try XCTUnwrap(refresh.range(of: "refreshProviderStatusPublication("))
+        XCTAssertLessThan(foreground.lowerBound, publish.lowerBound)
+    }
+
     func testForegroundEntryPrefetchStagesWithoutPublishingAndActivationAdmitsBeforeExpiry() throws {
         let source = try readAppViewModelSource()
         let begin = try sourceBlock(in: source,
@@ -358,7 +383,7 @@ final class ChainedConnectFlowSourceTests: XCTestCase {
         XCTAssertTrue(projection.contains("chainedEstablishing: chainedConnectEstablishing"))
         XCTAssertTrue(projection.contains("awaitingInitialRuntime: chainedProjection.awaitingInitialRuntime"))
         XCTAssertTrue(projection.contains("chainedProjection.claim == .unconfirmed && !chainedProjection.hasRuntimeObservation"))
-        XCTAssertTrue(projection.contains("protectionActionPresentation.status(whileObserving: status)"))
+        XCTAssertTrue(projection.contains("protectionActionPresentation.status(whileObserving: status.recommendsReconnect ? .rechecking : status)"))
         XCTAssertTrue(projection.contains("forwardingUnconfirmed: chainedForwardingUnconfirmed"))
         XCTAssertTrue(projection.contains("guardStatusPresentation.title"))
         let subtitle = try sourceBlock(in: projection, startingAt: "var protectionSubtitle: String {",

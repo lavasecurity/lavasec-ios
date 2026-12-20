@@ -3,46 +3,6 @@ import XCTest
 /// Cross-process ownership pins; backup cryptography and persistence retain their
 /// executable controller/storage suites, while RN flow behavior is tested in Jest.
 final class AccountBackupSessionSourceTests: XCTestCase {
-    func testEnableToRestoreRedirectClaimsTheInitiatingRuntime() throws {
-        let source = try readSource(.reactNativeAppBridge)
-        let claim = try sourceBlock(in: source, startingAt: "private func claimCommandOwners(",
-                                    endingBefore: "@objc func retireRuntime(")
-        XCTAssertTrue(sourceContainsInOrder([
-            "runtimeOwnership.isActive(runtime)",
-            "(requestedFlow == \"backupSetup\" && flow?.name == \"backupRestore\")",
-            "name == \"native.flow\" && flow?.id != previousFlow && matchesRequestedFlow",
-            "if let owner = accountBackupSession",
-            "runtimeOwnership.claim(runtimeOwner(\"accountBackup\""
-        ], in: claim))
-    }
-
-    func testEnableRoutesExistingOnlineBackupToRestoreWithoutReplacingIt() throws {
-        let source = try readSource(.reactNativeAppBridge)
-        let enable = try sourceBlock(in: source, startingAt: "else if name == \"backupSetup\"")
-        XCTAssertTrue(sourceContainsInOrder([
-            "let accountID = model.currentBackupAccountID",
-            "try await model.backup.existingBackupBeforeSetup()",
-            "try requireCurrentRuntime()",
-            "canReadPresentation(.appSettings), model.currentBackupAccountID == accountID",
-            "guard let existing",
-            "existing ? \"backupRestore\" : \"backupSetup\""
-        ], in: enable))
-    }
-
-    func testAccountDeletionFailureUsesTheFreshScopedProjection() throws {
-        let source = try readSource(.reactNativeAppAccountBackup)
-        let command = try sourceBlock(in: readSource(.reactNativeAppAccountBackup),
-                                      startingAt: "case \"account.delete\":", endingBefore: "case \"setup.begin\":")
-        XCTAssertTrue(sourceContainsInOrder([
-            "await model.account.deleteAccount()",
-            "if deleted, self.flow?.id == flow.id",
-            "retireAccountBackup(flow.id)"
-        ], in: command))
-        XCTAssertFalse(command.contains("throw CommandError"))
-        XCTAssertTrue(source.contains("kind == \"account\" && bridge.model.account.accountAuthMessageIsError"))
-        XCTAssertTrue(source.contains("\"error\": s?.errorMessage ?? accountError ?? \"\""))
-    }
-
     func testCredentialAtomUsesSafeNativeContainmentForHostedSwiftUI() throws {
         let source = try readSource(.reactNativeBackupCredentials)
         XCTAssertTrue(source.contains("LavaNativeContainment.update(controller, in: self)"))
@@ -58,22 +18,19 @@ final class AccountBackupSessionSourceTests: XCTestCase {
         for secret in ["recoveryPhrase", "recoveryWords", "credentialID", "prfOutput", "restoreSecret"] {
             XCTAssertFalse(projection.contains(secret), secret)
         }
+        XCTAssertFalse(projection.contains("bridge.model.account"))
         XCTAssertTrue(projection.contains("r?.reviewProjection()"))
-        XCTAssertTrue(projection.contains("bridge.model.account.accountConnections"))
     }
 
-    func testCommandsRecheckVisitAndAccountAfterAuthentication() throws {
+    func testCommandsRecheckVisitAfterAuthentication() throws {
         let source = try readSource(.reactNativeAppAccountBackup)
         let command = try sourceBlock(in: source, startingAt: "func accountBackupCommand(")
         XCTAssertTrue(sourceContainsInOrder([
-            "let initiatingAccountID = model.currentBackupAccountID",
             "try await authorize(.appSettings",
-            "self.flow?.id == flow.id, initiatingAccountID == model.currentBackupAccountID, canReadPresentation(.appSettings)",
+            "self.flow?.id == flow.id, canReadPresentation(.appSettings)",
             "let owner = accountBackupOwner(flow)",
             "guard owner.isCurrent"
         ], in: command))
-        XCTAssertTrue(source.contains("bridge.model.currentBackupAccountID != accountID"))
-        XCTAssertTrue(source.contains("retire(); bridge.accountBackupSession = nil; bridge.flow = nil"))
     }
 
     func testCloseRetiresOnlyTheExistingCurrentOwnerBeforeAuthentication() throws {
@@ -81,10 +38,10 @@ final class AccountBackupSessionSourceTests: XCTestCase {
         let command = try sourceBlock(in: source, startingAt: "func accountBackupCommand(")
         XCTAssertTrue(sourceContainsInOrder([
             #"input["id"] as? String == flow.id.uuidString"#,
-            #"["account", "backupSetup", "backupRestore"].contains(flow.name)"#,
+            #"["backupSetup", "backupRestore"].contains(flow.name)"#,
             #"if action == "close""#
         ], in: command))
-        let cleanup = try sourceBlock(in: command, startingAt: #"if action == "close""#, endingBefore: "let initiatingAccountID")
+        let cleanup = try sourceBlock(in: command, startingAt: #"if action == "close""#, endingBefore: "try await authorize(.appSettings")
         XCTAssertTrue(sourceContainsInOrder([
             "if let owner = accountBackupSession",
             "owner.id == flow.id", "owner.kind == flow.name", "owner.isCurrent",
@@ -93,7 +50,7 @@ final class AccountBackupSessionSourceTests: XCTestCase {
         ], in: cleanup))
         XCTAssertFalse(cleanup.contains("accountBackupOwner("))
         XCTAssertFalse(cleanup.contains("authorize("))
-        XCTAssertTrue(source.contains("bridge?.model.currentBackupAccountID == accountID"))
+        XCTAssertTrue(source.contains("bridge?.flow?.id == id"))
         let flows = try readSource(.reactNativeAppFlows)
         XCTAssertTrue(flows.contains(#"accountBackupCommand(["id": flow.id.uuidString, "command": ["action": "close"]])"#))
     }
@@ -121,10 +78,19 @@ final class AccountBackupSessionSourceTests: XCTestCase {
 
     func testNativeSessionsFenceAsyncCompletionsAndDiscardExactPreparedReview() throws {
         let setup = try readSource(.backupSetupView)
-        XCTAssertTrue(setup.contains("guard !Task.isCancelled, !retired, isCurrent()"))
-        XCTAssertTrue(setup.contains("!retired, isCurrent(), step == .validatePasskey"))
+        let bridge = try readSource(.reactNativeAppAccountBackup)
+        XCTAssertTrue(bridge.contains("isCurrentVisit: { [weak self] in self?.isCurrent == true }"))
+        XCTAssertTrue(bridge.contains("mayAccessCredentials: { [weak self] in self?.mayAccessCredentials == true }"))
+        XCTAssertTrue(setup.contains("guard !Task.isCancelled, !retired, isCurrentVisit(), step == .overview"))
+        XCTAssertTrue(setup.contains("guard !Task.isCancelled, !retired, isCurrentVisit(), step == .validatePasskey"))
         let restore = try readSource(.backupRestoreView)
-        XCTAssertTrue(restore.contains("guard !Task.isCancelled, !retired, isCurrent()"))
+        // A passkey assertion can complete before Lava is active again: the completion is
+        // fenced on the visit, and the read fence still guards entry and the projection.
+        XCTAssertTrue(restore.contains("guard !Task.isCancelled, !retired, isCurrentVisit() else { backup.discardPreparedBackupRestore(id: prepared.id)"))
+        XCTAssertTrue(restore.contains("if error is CancellationError || !isCurrentVisit() { restoreStatus = .cancelled }"))
+        XCTAssertTrue(restore.contains("guard canContinue, review == nil, !retired, isCurrent() else { return }"))
+        XCTAssertTrue(bridge.contains("isCurrentVisit: { [weak self] in self?.isCurrent == true }, isCurrent: { [weak self] in self?.mayAccessCredentials == true }"))
+        XCTAssertTrue(bridge.contains("contains(flow.name), canReadPresentation(.appSettings) else { return nil }"))
         XCTAssertTrue(restore.contains("backup.discardPreparedBackupRestore(id: prepared.id)"))
         XCTAssertTrue(restore.contains("backup.discardPreparedBackupRestore(id: review.id)"))
         XCTAssertTrue(restore.contains("restoreTask?.cancel()"))

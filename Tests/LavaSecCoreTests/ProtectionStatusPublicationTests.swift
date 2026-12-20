@@ -42,13 +42,56 @@ final class ProtectionStatusPublicationTests: XCTestCase {
         let input = ProtectionStatusEvidence(sampledAt: date.addingTimeInterval(1), lifecycleIsActive: true,
             health: health, pauseUntil: nil, isChained: false, sessionGeneration: nil, forwardedBytes: nil,
             providerLifecycleID: "provider-A", startupPhase: .blockedDNSRoutes)
-        let publication = try XCTUnwrap(publisher.observe(input, clock: clock(1)))
+        let publication = try XCTUnwrap(publisher.observe(input, clock: clock(1), inputs: .init()))
         XCTAssertEqual(publication.status, .networkSetupBlocked)
         XCTAssertEqual(publication.pendingStartupStatus(clock: clock(2), notBefore: date), .networkSetupBlocked)
         XCTAssertNil(publication.pendingStartupStatus(clock: clock(11), notBefore: date))
         XCTAssertNil(publication.pendingStartupStatus(clock: clock(2, boot: "replacement"), notBefore: date))
-        XCTAssertFalse(publication.status.recommendsReconnect)
+        XCTAssertTrue(publication.status.recommendsReconnect)
         XCTAssertFalse(GuardStatusPresentation(status: publication.status).allowsPause)
+    }
+
+    func testWakeAfterLeaseExpiryCanReadUnchangedStatusBeforeNextHeartbeat() throws {
+        var publisher = ProtectionStatusPublisher()
+        var reader = ProtectionStatusPublicationReader()
+        var inputs = ConnectivityRecoveryInputs()
+        inputs.service = .served(.tierOne, .device)
+        func sample(_ seconds: Double) throws -> ProtectionStatusPublication {
+            let observation = ProtectionStatusEvidence(sampledAt: clock(seconds).date, lifecycleIsActive: true,
+                health: .init(startedAt: date, networkPathIsSatisfied: true), pauseUntil: nil, isChained: false,
+                sessionGeneration: nil, forwardedBytes: nil, providerLifecycleID: "provider-A")
+            return try XCTUnwrap(publisher.observe(observation, clock: clock(seconds), inputs: inputs))
+        }
+        let initial = try sample(1)
+        XCTAssertTrue(reader.admit(initial, clock: clock(1), providerLifecycleID: "provider-A", connectedAt: date))
+        let wake = ProtectionStatusPublication.leaseSeconds + 2
+        XCTAssertEqual(reader.status(clock: clock(wake), providerLifecycleID: "provider-A", connectedAt: date), .unavailable)
+        let fresh = try sample(wake)
+        XCTAssertEqual(initial.status, fresh.status)
+        XCTAssertEqual(initial.recovery, fresh.recovery)
+        XCTAssertTrue(reader.admit(fresh, clock: clock(wake), providerLifecycleID: "provider-A", connectedAt: date))
+        XCTAssertEqual(reader.status(clock: clock(wake), providerLifecycleID: "provider-A", connectedAt: date), .connected(.healthy))
+        XCTAssertFalse(fresh.displaysReconnect(clock: clock(wake)))
+    }
+
+    func testBlockedSetupChangedJustAfterTickRenewsAtNextHeartbeat() throws {
+        var publisher = ProtectionStatusPublisher()
+        let inputs = ConnectivityRecoveryInputs()
+        let tick = ProtectionStatusPublication.heartbeatSeconds
+        func blocked(_ t: Double) throws -> ProtectionStatusPublication {
+            let input = ProtectionStatusEvidence(sampledAt: date.addingTimeInterval(t), lifecycleIsActive: true,
+                health: .init(startedAt: date, networkPathIsSatisfied: true), pauseUntil: nil, isChained: false,
+                sessionGeneration: nil, forwardedBytes: nil, providerLifecycleID: "provider-A",
+                startupPhase: .blockedDNSRoutes)
+            return try XCTUnwrap(publisher.observe(input, clock: clock(t), inputs: inputs))
+        }
+        let beforeTap = try blocked(0.1)
+        let tap = date.addingTimeInterval(0.2)
+        XCTAssertNil(beforeTap.pendingStartupStatus(clock: clock(tick), notBefore: tap))
+        let renewed = try blocked(tick)
+        XCTAssertTrue(renewed.continuesReconnect(beforeTap))
+        XCTAssertEqual(renewed.pendingStartupStatus(clock: clock(tick + 0.1), notBefore: tap), .networkSetupBlocked)
+        XCTAssertTrue(renewed.displaysReconnect(clock: clock(tick + 0.1)))
     }
 
     func testOnlyFreshNegativeStartupCanDisplayBeforeConnectedIdentityProof() throws {
@@ -79,6 +122,122 @@ final class ProtectionStatusPublicationTests: XCTestCase {
         _ = setup.observe(evidence(1, bytes: 0), clock: clock(1))
         XCTAssertEqual(setup.observe(evidence(30, bytes: 0, ready: false), clock: clock(30))?.status, .tunnelReady)
     }
+    /// A repeated Wi-Fi callback leaves the answer unproven. Status holds while the check runs,
+    /// and repeated callbacks cannot stretch that past the bound.
+    func testAnUnprovenAnswerHoldsItsStatusOnlyUntilTheBound() throws {
+        var publisher = ProtectionStatusPublisher()
+        var inputs = ConnectivityRecoveryInputs()
+        func publish(_ t: Double) throws -> ProtectionStatusPublication {
+            try XCTUnwrap(publisher.observe(evidence(t), clock: clock(t), inputs: inputs))
+        }
+        let limit = ConnectivityHealthSupervisor.tunnelAnswerProbationSeconds
+        inputs.service = .served(.tierZero, .upstream)
+        inputs.tunnelAnswerContext = TunnelDNSContext(evidence(1))
+        XCTAssertEqual(try publish(1).status, .connected(.healthy))
+        inputs.tunnelAnswerProbationSince = date.addingTimeInterval(2)
+        for second in [2.0, 5, 2 + limit - 0.5] {
+            inputs.scope = UUID() // more callbacks on the same network
+            let report = try publish(second)
+            XCTAssertEqual(report.status, .connected(.healthy), "\(second)")
+            XCTAssertEqual(report.recovery?.step, .verifyTunnelDNS, "\(second)")
+        }
+        XCTAssertEqual(try publish(2 + limit).status, .rechecking)
+        // The check answered: back to an ordinary healthy answer with nothing pending.
+        inputs.tunnelAnswerProbationSince = nil
+        inputs.service = .verified(.tierZero, .upstream)
+        let verified = try publish(3 + limit)
+        XCTAssertEqual(verified.status, .connected(.healthy))
+        XCTAssertNil(verified.recovery?.owner)
+    }
+
+    func testIdleRoamDoesNotWaitForClientTrafficOrRenewCheckingForever() throws {
+        var publisher = ProtectionStatusPublisher()
+        var inputs = ConnectivityRecoveryInputs()
+        func publish(_ t: Double) throws -> ProtectionStatusPublication {
+            try XCTUnwrap(publisher.observe(evidence(t), clock: clock(t), inputs: inputs))
+        }
+        inputs.service = .served(.tierZero, .upstream)
+        inputs.tunnelAnswerContext = TunnelDNSContext(evidence(1))
+        XCTAssertEqual(try publish(1).status, .connected(.healthy))
+        inputs = .init() // Wi-Fi to cellular, existing streams but no fresh client DNS.
+        let checking = try publish(2)
+        XCTAssertEqual(checking.status, .rechecking)
+        XCTAssertEqual(checking.recovery?.step, .verifyTunnelDNS)
+        XCTAssertEqual(try publish(11.999).status, .rechecking)
+        for second in [12.0, 17, 22, 27] {
+            inputs.scope = UUID() // Repeated path notifications cannot restart the UI deadline.
+            let report = try publish(second)
+            XCTAssertEqual(report.status, .unavailable)
+            XCTAssertEqual(report.recovery?.owner, .lava)
+            XCTAssertFalse(report.displaysReconnect(clock: clock(second)))
+        }
+        inputs.service = .verified(.tierZero, .upstream)
+        inputs.tunnelAnswerContext = TunnelDNSContext(evidence(28))
+        XCTAssertEqual(try publish(28).status, .connected(.healthy))
+        inputs = .init()
+        XCTAssertEqual(try publish(29).status, .rechecking)
+        inputs.pathSatisfied = false
+        XCTAssertEqual(try publish(30).status, .connected(.networkUnavailable))
+    }
+
+    func testDNSOnlySleepDoesNotSpendActiveCheckingWindowOrRenewExpiredLease() throws {
+        var publisher = ProtectionStatusPublisher()
+        let inputs = ConnectivityRecoveryInputs()
+        func sample(_ t: Double) throws -> ProtectionStatusPublication {
+            let dns = ProtectionStatusEvidence(sampledAt: clock(t).date, lifecycleIsActive: true,
+                health: .init(startedAt: date, networkPathIsSatisfied: true), pauseUntil: nil, isChained: false,
+                sessionGeneration: nil, forwardedBytes: nil, providerLifecycleID: "dns")
+            return try XCTUnwrap(publisher.observe(dns, clock: clock(t), inputs: inputs))
+        }
+        let sleeping = try sample(1)
+        XCTAssertEqual(sleeping.status, .rechecking)
+        publisher.suspendChecking() // The next observation can precede or replace an explicit wake.
+        let woke = try sample(300)
+        XCTAssertEqual(woke.revision, sleeping.revision + 1)
+        XCTAssertTrue(woke.isValid(clock: clock(309), providerLifecycleID: "dns", connectedAt: date))
+        XCTAssertFalse(woke.isValid(clock: clock(310), providerLifecycleID: "dns", connectedAt: date))
+        XCTAssertEqual(woke.status, .rechecking)
+        XCTAssertEqual(try sample(309).status, .rechecking)
+        XCTAssertEqual(try sample(310).status, .unavailable)
+    }
+
+    func testLookupCannotBorrowSuccessorTransportAtCompletion() throws {
+        var publisher = ProtectionStatusPublisher()
+        var inputs = ConnectivityRecoveryInputs()
+        let original = try XCTUnwrap(publisher.observe(evidence(1), clock: clock(1), inputs: inputs))
+        let admitted = try XCTUnwrap(TunnelDNSContext(original))
+        inputs.service = .served(.tierZero, .upstream)
+        inputs.tunnelAnswerContext = admitted
+        let first = try XCTUnwrap(publisher.observe(evidence(2), clock: clock(2), inputs: inputs))
+        XCTAssertEqual(first.status, .connected(.healthy))
+        let changed = try XCTUnwrap(publisher.observe(evidence(3, transport: 2), clock: clock(3), inputs: inputs))
+        XCTAssertNotEqual(TunnelDNSContext(changed), admitted)
+        XCTAssertEqual(changed.status, .rechecking)
+        XCTAssertEqual(changed.recovery?.service, .checking)
+        XCTAssertEqual(changed.recovery?.step, .verifyTunnelDNS)
+        inputs.tunnelAnswerContext = TunnelDNSContext(changed)
+        inputs.service = .verified(.tierZero, .upstream)
+        let fresh = try XCTUnwrap(publisher.observe(evidence(4, bytes: 10, transport: 2), clock: clock(4), inputs: inputs))
+        XCTAssertEqual(fresh.status, .connected(.healthy))
+    }
+
+    func testRevalidationWaitIsBoundedAndDNSAloneCannotConfirmForwarding() throws {
+        var publisher = ProtectionStatusPublisher()
+        var inputs = ConnectivityRecoveryInputs()
+        func sample(_ t: Double, _ condition: ChainedRuntimeCondition, bytes: UInt64 = 8) -> ProtectionStatus? {
+            publisher.observe(evidence(t, bytes: bytes, epoch: 2, baseline: 8, condition: condition),
+                              clock: clock(t), inputs: inputs)?.status
+        }
+        XCTAssertEqual(sample(1, .suspended), .rechecking)
+        XCTAssertEqual(sample(400, .revalidating), .rechecking)
+        inputs.service = .verified(.tierZero, .upstream)
+        inputs.tunnelAnswerContext = TunnelDNSContext(evidence(401, epoch: 2))
+        XCTAssertEqual(sample(401, .revalidating), .rechecking)
+        XCTAssertEqual(sample(410, .revalidating), .unavailable)
+        XCTAssertEqual(sample(411, .normal), .tunnelReady)
+        XCTAssertEqual(sample(412, .normal, bytes: 9), .connected(.healthy))
+    }
+
     func testKnownNegativeEvidenceImmediatelyReplacesHealthyPublication() throws {
         for (condition, expected): (ChainedRuntimeCondition, ProtectionStatus) in [
             (.recovering, .vpnRecovering), (.offline, .connected(.networkUnavailable)),
@@ -286,5 +445,17 @@ final class ProtectionStatusPublicationTests: XCTestCase {
         let unchangedWallClock = ProtectionStatusPublicationClock.Sample(date: date,
             bootSessionID: "boot-A", continuousNanoseconds: UInt64(expiredAt * 1_000_000_000))
         XCTAssertEqual(try XCTUnwrap(publisher.observe(evidence(expiredAt, bytes: 0, ready: false), clock: unchangedWallClock)).status, .vpnUnconfirmed)
+    }
+}
+
+// The lifecycle and lease fixtures model a serving DNS route unless a test explicitly
+// supplies different inputs. Production must always provide its observed recovery facts.
+extension ProtectionStatusPublisher {
+    mutating func observe(_ evidence: ProtectionStatusEvidence,
+                          clock: ProtectionStatusPublicationClock.Sample) -> ProtectionStatusPublication? {
+        var facts = ConnectivityRecoveryInputs()
+        facts.service = evidence.isChained ? .served(.tierZero, .upstream) : .served(.tierOne, .fixed)
+        facts.tunnelAnswerContext = TunnelDNSContext(evidence)
+        return observe(evidence, clock: clock, inputs: facts)
     }
 }

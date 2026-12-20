@@ -188,6 +188,18 @@ final class ChainedResolverEgressTests: XCTestCase {
     /// tunnel already sends the connection itself out the physical interface, so the observer
     /// holds the destination address and the TLS SNI before any of this — refusing to send the
     /// name protects nothing and costs the lookup.
+    func testTierOneSelectionCannotOverrideFullTunnelOrStrictEgress() {
+        for policy in [ChainedRoutingPolicy.fullTunnel, .splitTunnel] {
+            for strict in [true, false] {
+                for selection in [true, false] {
+                    XCTAssertEqual(ChainedResolverEgressPolicy.hasPhysicalTierOne(
+                        routingPolicy: policy, includeAllNetworks: strict, hasLatchedSelection: selection),
+                        policy == .splitTunnel && !strict && selection)
+                }
+            }
+        }
+    }
+
     func testTierOneMayLeavePhysicallyOnlyInASplitTunnel() {
         XCTAssertTrue(
             Policy.permitsTierOneFallbackOnPhysicalInterface(

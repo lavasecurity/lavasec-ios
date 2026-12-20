@@ -39,6 +39,80 @@ final class InternetPathHealthTests: XCTestCase {
             monitor.snapshot, pathEpoch: 7, pathIsSatisfied: false, now: date.addingTimeInterval(332)))
     }
 
+    func testRepeatedCellularCallbackCarriesVerificationWithoutNewEvidence() throws {
+        var monitor = InternetPathHealthMonitor()
+        monitor.reset(pathEpoch: 1)
+        let first = try XCTUnwrap(monitor.begin(now: 0, permitsPhysicalProbe: true))
+        XCTAssertTrue(monitor.complete(first, verified: true, now: 1, date: date))
+        XCTAssertTrue(monitor.hasNewVerification)
+
+        // A sample is in flight when the repeated callback arrives.
+        let stale = try XCTUnwrap(monitor.begin(now: 301, permitsPhysicalProbe: true))
+        monitor.reset(pathEpoch: 2, preserveFailureBackoff: true,
+            keepingVerificationAt: date.addingTimeInterval(301))
+        XCTAssertEqual(monitor.snapshot, .init(state: .verified, pathEpoch: 2, checkedAt: date))
+        XCTAssertFalse(monitor.hasNewVerification)
+        XCTAssertTrue(ChainedSurrenderAutoRecoveryPolicy.hasVerifiedInternet(
+            monitor.snapshot, pathEpoch: 2, pathIsSatisfied: true, now: date.addingTimeInterval(301)))
+        XCTAssertFalse(monitor.complete(stale, verified: true, now: 302, date: date.addingTimeInterval(302)),
+            "the carried epoch must still fence work started on the old one")
+
+        // Re-verifying the carried result is steady evidence, not a new recovery edge.
+        let again = try XCTUnwrap(monitor.begin(now: 306, permitsPhysicalProbe: true))
+        XCTAssertTrue(monitor.complete(again, verified: true, now: 307, date: date.addingTimeInterval(307)))
+        XCTAssertFalse(monitor.hasNewVerification)
+    }
+
+    func testCarriedVerificationKeepsItsOwnExpiryAndOtherStatesStillReset() throws {
+        var monitor = InternetPathHealthMonitor()
+        monitor.reset(pathEpoch: 1)
+        let first = try XCTUnwrap(monitor.begin(now: 0, permitsPhysicalProbe: true))
+        XCTAssertTrue(monitor.complete(first, verified: true, now: 1, date: date))
+
+        // Carrying does not extend the 360-second life of the original check.
+        monitor.reset(pathEpoch: 2, keepingVerificationAt: date.addingTimeInterval(359))
+        XCTAssertEqual(monitor.snapshot?.checkedAt, date)
+        monitor.reset(pathEpoch: 3, keepingVerificationAt: date.addingTimeInterval(360))
+        XCTAssertEqual(monitor.snapshot, .init(state: .checking, pathEpoch: 3, checkedAt: nil))
+
+        // Without a date, and for any state but verified, the reset is the old one.
+        let second = try XCTUnwrap(monitor.begin(now: 400, permitsPhysicalProbe: true))
+        XCTAssertTrue(monitor.complete(second, verified: true, now: 401, date: date.addingTimeInterval(401)))
+        monitor.reset(pathEpoch: 4)
+        XCTAssertEqual(monitor.snapshot?.state, .checking)
+        let third = try XCTUnwrap(monitor.begin(now: 406, permitsPhysicalProbe: true))
+        XCTAssertTrue(monitor.complete(third, verified: false, now: 407, date: date.addingTimeInterval(407)))
+        monitor.reset(pathEpoch: 5, keepingVerificationAt: date.addingTimeInterval(408))
+        XCTAssertEqual(monitor.snapshot?.state, .checking)
+    }
+
+    func testCarriedCallbacksOfferRecoveryOncePerMinute() throws {
+        var monitor = InternetPathHealthMonitor()
+        monitor.reset(pathEpoch: 1)
+        XCTAssertTrue(monitor.pathCallbackMayOfferRecovery(now: 0), "A reset to checking is gated by the check itself.")
+        XCTAssertTrue(monitor.pathCallbackMayOfferRecovery(now: 0))
+        let first = try XCTUnwrap(monitor.begin(now: 0, permitsPhysicalProbe: true))
+        XCTAssertTrue(monitor.complete(first, verified: true, now: 1, date: date))
+
+        // 2026-12-19 field export: one callback about every 4.5 seconds on one live bearer.
+        var offers = 0
+        for step in 0..<40 {
+            let elapsed = 2 + Double(step) * 4.5
+            monitor.reset(pathEpoch: UInt64(2 + step), keepingVerificationAt: date.addingTimeInterval(elapsed))
+            if monitor.pathCallbackMayOfferRecovery(now: elapsed) { offers += 1 }
+        }
+        XCTAssertEqual(offers, 3, "177.5 seconds of carried callbacks offer at 2, 65 and 128 seconds.")
+
+        // A real route change resets to checking and clears the meter for the next carry.
+        monitor.reset(pathEpoch: 100)
+        XCTAssertTrue(monitor.pathCallbackMayOfferRecovery(now: 180))
+        let second = try XCTUnwrap(monitor.begin(now: 180, permitsPhysicalProbe: true))
+        XCTAssertTrue(monitor.complete(second, verified: true, now: 181, date: date.addingTimeInterval(181)))
+        monitor.reset(pathEpoch: 101, keepingVerificationAt: date.addingTimeInterval(182))
+        XCTAssertTrue(monitor.pathCallbackMayOfferRecovery(now: 182))
+        XCTAssertFalse(monitor.pathCallbackMayOfferRecovery(now: 183))
+    }
+
     func testEquivalentPathKeepsFailedProbeBackoffButFencesOldResults() throws {
         var monitor = InternetPathHealthMonitor()
         monitor.reset(pathEpoch: 1)

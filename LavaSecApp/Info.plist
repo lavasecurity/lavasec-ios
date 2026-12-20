@@ -36,14 +36,6 @@
 	<array>
 		<dict>
 			<key>CFBundleTypeRole</key>
-			<string>Editor</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-				<string>$(LAVA_GOOGLE_REVERSED_CLIENT_ID)</string>
-			</array>
-		</dict>
-		<dict>
-			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
@@ -57,16 +49,8 @@
 	<string>$(LAVA_KEYCHAIN_SHARING_GROUP_ID)</string>
 	<key>LavaSourceRevision</key>
 	<string>$(LAVA_SOURCE_REVISION)</string>
-	<key>GIDClientID</key>
-	<string>$(LAVA_GOOGLE_IOS_CLIENT_ID)</string>
-	<key>GIDServerClientID</key>
-	<string>$(LAVA_GOOGLE_SERVER_CLIENT_ID)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
-	<key>LavaSupabaseAnonKey</key>
-	<string>$(LAVA_SUPABASE_ANON_KEY)</string>
-	<key>LavaSupabaseURL</key>
-	<string>$(LAVA_SUPABASE_URL)</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiredDeviceCapabilities</key>

@@ -118,7 +118,9 @@ final class FocusFilterIntentWiringSourceTests: XCTestCase {
                       "The query must read the shared filter-library file.")
         XCTAssertTrue(source.contains("JSONDecoder().decode(FilterLibrary.self, from: data)"),
                       "The query must decode the FilterLibrary directly (no AppViewModel dependency).")
-        XCTAssertTrue(source.contains("library.normalized().filters"),
+        XCTAssertTrue(source.contains("loadHostedFilters(identifiers: identifiers)"))
+        XCTAssertTrue(source.contains("normalized.filters(for: $0)"))
+        XCTAssertTrue(source.contains("let normalized = library.normalized()"),
                       "The query must normalize the library before listing filters.")
     }
 
@@ -214,6 +216,8 @@ final class FocusFilterIntentWiringSourceTests: XCTestCase {
         // only the committed-switch automation banner (asserted against the env factory below).
         XCTAssertTrue(perform.contains("feedback: .systemOwnedDialog"),
                       "The Shortcuts intent must pass .systemOwnedDialog — the system owns its dialog/error feedback.")
+        XCTAssertTrue(perform.contains("await ProtectionLifecycleExecution.runSharedWrite {"))
+        XCTAssertTrue(perform.contains("} ?? .disallowed"))
         XCTAssertTrue(perform.contains("await FocusSwitchEnvironment.performSwitch("),
                       "perform() must drive the shared engine via FocusSwitchEnvironment.performSwitch.")
         // Returns a dialog (ProvidesDialog), mapping each engine outcome; `.disallowed` — the switch did

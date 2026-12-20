@@ -62,9 +62,6 @@ packages:
   # The repo-root Swift package (library product LavaSecCore + its split layers).
   LavaSecPackage:
     path: .
-  GoogleSignIn:
-    url: https://github.com/google/GoogleSignIn-iOS
-    majorVersion: 9.1.0
 
 # Project-level settings, verbatim from the pre-C1 pbxproj (Phase C1 baseline).
 # SWIFT_EMIT_CONST_VALUE_PROTOCOLS is intentionally EMPTY at project level and set to
@@ -162,8 +159,6 @@ targets:
     platform: iOS
     sources:
       # App target proper.
-      - path: LavaSecApp/AccountAuthService.swift
-      - path: LavaSecApp/AccountController.swift
       - path: LavaSecApp/AccountSessionKeychainStore.swift
       - path: LavaSecApp/ActivityViewController.swift
       - path: LavaSecApp/AppViewModel.swift
@@ -201,11 +196,9 @@ targets:
       - path: LavaSecApp/AppViewModel/AppViewModel+HubBridges.swift
       - path: LavaSecApp/BootstrapHostResolveBroker.swift
       - path: LavaSecApp/BackupController.swift
-      - path: LavaSecApp/BackupKeychainStore.swift
       - path: LavaSecApp/BackupPasskeyCoordinator.swift
       - path: LavaSecApp/BackupRestoreView.swift
       - path: LavaSecApp/BackupSetupView.swift
-      - path: LavaSecApp/BackupSyncService.swift
       - path: LavaSecApp/FilterDraftController.swift
       - path: LavaSecApp/FilterLibraryController.swift
       - path: LavaSecApp/CatalogController.swift
@@ -313,8 +306,6 @@ targets:
         product: LavaSecPresentation
       - package: LavaSecPackage
         product: LavaSecAppServices
-      - package: GoogleSignIn
-        product: GoogleSignIn
     settings:
       base:
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: AppIconFireOpal AppIconAmethyst AppIconObsidian AppIconCherryQuartz AppIconEmerald AppIconKiwiCreme AppIconAquamarine
@@ -343,11 +334,6 @@ targets:
         INFOPLIST_FILE: LavaSecApp/Info.plist
         IPHONEOS_DEPLOYMENT_TARGET: "18.0"
         LAVA_DISPLAY_NAME: Lava
-        LAVA_GOOGLE_IOS_CLIENT_ID: "$(inherited)"
-        LAVA_GOOGLE_REVERSED_CLIENT_ID: "$(inherited)"
-        LAVA_GOOGLE_SERVER_CLIENT_ID: "$(inherited)"
-        LAVA_SUPABASE_ANON_KEY: "$(inherited)"
-        LAVA_SUPABASE_URL: "$(inherited)"
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/Frameworks"

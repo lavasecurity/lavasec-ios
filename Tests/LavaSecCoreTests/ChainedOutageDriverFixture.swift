@@ -243,11 +243,13 @@ final class StubSession: ChainedSessionDriving, @unchecked Sendable {
     /// Scripted, because what a rebind achieves is exactly what the driver has to triage: a
     /// swap with a live keypair, a swap with none, or a refusal. A stub that always succeeded
     /// could not tell the fast path from its fallbacks.
+    var onAdoption: (@Sendable () -> Void)?
     var rebindOutcome: ChainedRebindOutcome = .rebound
     private(set) var adoptedChannelCount = 0
 
     func adoptChannel(_ channel: ChainedUpstreamDatagramChannel) -> ChainedRebindOutcome {
-        lock.withLock {
+        onAdoption?()
+        return lock.withLock {
             adoptedChannelCount += 1
             // The real runner closes the replacement on every non-`.rebound` outcome, and the
             // driver relies on that to not leak a bound port. Mirrored here so a test cannot

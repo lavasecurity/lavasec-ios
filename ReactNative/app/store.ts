@@ -242,14 +242,13 @@ export class AppStore {
       // owner and presentation under the cover. Interactive callbacks remain
       // paused; setup cannot reject once and leave an empty retained route.
       const presentationWork=command.type.endsWith('.query')||['filter.review','filter.open','refresh',
-        'discovery.seen','backup.refresh','purchase.refresh','sudoku.new','activity.visibility','onboarding.enter',
+        'discovery.seen','purchase.refresh','sudoku.new','activity.visibility','onboarding.enter',
         'customEntry.enter','vpnEditor.enter','vpn.enter','foreground.enter','foreground.layout','feedback.enter','preparation.enter'].includes(command.type)
         ||command.type==='qa.command'&&command.action==='enter';
       if(!retiresOwner&&this.hydration.getSnapshot().required&&!presentationWork)throw new Error('Read access changed.');
       const navigationEpoch=this.navigationAuthorizationEpoch;
       const navigationOwner=command.type==='navigation.authorize'?presentationScaffoldOwnerScope(this.state.snapshot!):undefined;
-      const revokesReads = command.type === 'logs.clear' || command.type.startsWith('account.')
-        ||command.type==='accountBackup.command'&&['account.signOut','account.delete'].includes(command.command.action);
+      const revokesReads = command.type === 'logs.clear';
       if (revokesReads) {this.revokeReads(); this.notify();}
       const readEpoch = this.readEpoch;
       const sessionPauseEpoch=this.sessionPauseEpoch;

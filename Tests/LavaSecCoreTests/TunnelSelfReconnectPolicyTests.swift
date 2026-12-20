@@ -614,3 +614,96 @@ final class TunnelSelfReconnectPolicyTests: XCTestCase {
         )
     }
 }
+
+// Compatibility adapter for the old admission matrix. Only the ordered supervisor
+// can authorize a production restart. Exercise its current decisions under these fixtures.
+private extension TunnelSelfReconnectPolicy {
+    /// The recovery owner's evidenced reason to request the shared restart resource.
+    enum RecoveryRequirement: Equatable, Sendable {
+        /// Aggregate DNS health has established a sustained reconnect-worthy wedge.
+        case sustainedWedge(ProtectionConnectivityAssessment)
+        /// A Device DNS tier has established that its network resolver must be recaptured.
+        /// The caller must enforce tier admission, egress, and current lifecycle evidence.
+        case deviceDNSRecapture
+    }
+
+    /// The outcome of evaluating whether a tunnel self-reconnect may proceed.
+    enum Decision: Equatable, Sendable {
+        /// Restart now (and record `now` in the persisted attempt history).
+        case reconnect
+        /// Reconnect-worthy, but suppressed by the cooldown/cap — notify only.
+        case throttled
+        /// Not a self-reconnect situation.
+        case noAction
+    }
+
+    /// Preserves aggregate-health admission for existing callers before applying shared restart limits.
+    static func decision(
+        assessment: ProtectionConnectivityAssessment,
+        protectionEnabled: Bool,
+        onDemandEnabled: Bool,
+        recentReconnectTimes: [Date],
+        reason: RestartReason = .wedge,
+        lastCommittedReconnectAt: Date? = nil,
+        now: Date = Date()
+    ) -> Decision {
+        // Only the genuine wedge — not `.dnsSlow` (also `.reconnect`, but working)
+        // and not an active device-DNS fallback (DNS is still flowing).
+        guard assessment.severity == .needsReconnect,
+              assessment.primaryAction == .reconnect
+        else {
+            return .noAction
+        }
+
+        let requirement: RecoveryRequirement = reason == .deviceDNSRecapture
+            ? .deviceDNSRecapture
+            : .sustainedWedge(assessment)
+        return decision(
+            requirement: requirement,
+            protectionEnabled: protectionEnabled,
+            onDemandEnabled: onDemandEnabled,
+            recentReconnectTimes: recentReconnectTimes,
+            lastCommittedReconnectAt: lastCommittedReconnectAt,
+            now: now
+        )
+    }
+
+    /// Admits an evidenced requirement after checking recovery intent and shared restart limits.
+    /// `lastCommittedReconnectAt` retains cooldown after productive credit removes an attempt from the cap store.
+    static func decision(
+        requirement: RecoveryRequirement,
+        protectionEnabled: Bool,
+        onDemandEnabled: Bool,
+        recentReconnectTimes: [Date],
+        lastCommittedReconnectAt: Date? = nil,
+        now: Date = Date()
+    ) -> Decision {
+        var inputs = ConnectivityRecoveryInputs()
+        var health = TunnelHealthSnapshot(startedAt: now, networkPathIsSatisfied: true)
+        switch requirement {
+        case .sustainedWedge(let assessment):
+            guard assessment.severity == .needsReconnect, assessment.primaryAction == .reconnect else { return .noAction }
+            health.lastFailureReason = "receive-failed"
+            health.lastUpstreamFailureAt = now
+            health.consecutiveUpstreamFailureCount = 3
+            inputs.service = .uncovered(device: nil)
+        case .deviceDNSRecapture:
+            inputs.service = .uncovered(device: .tierOne)
+            inputs.confirmedDevice = .tierOne
+            inputs.hasDeviceTier = true
+        }
+        inputs.repairPermitted = protectionEnabled
+        inputs.onDemand = onDemandEnabled
+        inputs.attempts = recentReconnectTimes
+        inputs.lastCommitted = lastCommittedReconnectAt
+        let evidence = ProtectionStatusEvidence(sampledAt: now, lifecycleIsActive: true, health: health,
+            pauseUntil: nil, isChained: false, sessionGeneration: nil, forwardedBytes: nil)
+        let decision = ConnectivityHealthSupervisor.decide(evidence, inputs: inputs, now: now)
+        switch decision.step {
+        case .restart: return .reconnect
+        case .cooldown: return .throttled
+        case .reconnect where onDemandEnabled: return .throttled
+        default: return .noAction
+        }
+    }
+}

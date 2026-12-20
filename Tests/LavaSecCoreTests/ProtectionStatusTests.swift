@@ -53,7 +53,7 @@ final class ProtectionStatusTests: XCTestCase {
             let status = ProtectionStatus.resolve(lifecycle: .connected,
                 runtimeCondition: .recovering, connectivity: severity)
             XCTAssertEqual(status, .connected(severity))
-            XCTAssertTrue(status.recommendsReconnect)
+            XCTAssertEqual(status.recommendsReconnect, severity == .needsReconnect)
         }
         XCTAssertEqual(ProtectionStatus.resolve(lifecycle: .connected,
             runtimeCondition: .recovering, connectivity: .networkUnavailable), .connected(.networkUnavailable))
@@ -78,7 +78,7 @@ final class ProtectionStatusTests: XCTestCase {
         XCTAssertEqual(ProtectionStatus.resolve(lifecycle: .disconnected, chainedFailure: true), .off)
         XCTAssertEqual(ProtectionStatus.resolve(lifecycle: .disconnected, chainedFailure: true,
             awaitingOnDemandReconnect: true), .reconnecting)
-        XCTAssertTrue(ProtectionStatus.chainingFailed.recommendsReconnect)
+        XCTAssertFalse(ProtectionStatus.chainingFailed.recommendsReconnect)
     }
 
     func testReadOnlyDNSFallbackUsesTheSharedChainedFailureMarker() {

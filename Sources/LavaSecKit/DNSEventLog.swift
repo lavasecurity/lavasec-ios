@@ -40,6 +40,8 @@ public final class DNSEventLog: @unchecked Sendable {
         public let domain: String
         /// The allow/block decision and its reason.
         public let decision: FilterDecision
+        /// Unknown for rows written before reply observations were available.
+        public let reply: DNSReplyEvidence?
 
         /// `timestampMs` as a `Date` for display.
         public var timestamp: Date {
@@ -79,6 +81,7 @@ public final class DNSEventLog: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.lavasec.dns-event-log")
     private var db: OpaquePointer?
     private var inSnapshot = false
+    private var hasReplyColumns = false
 
     /// Hot-path statements compiled once per connection and rebound per use. Re-preparing the
     /// intern+insert trio on every appended event was measurable CPU on the writer queue
@@ -305,11 +308,35 @@ public final class DNSEventLog: @unchecked Sendable {
                 ts INTEGER NOT NULL,
                 domain_id INTEGER NOT NULL,
                 action INTEGER NOT NULL,
-                reason TEXT NOT NULL
+                reason TEXT NOT NULL,
+                qtype INTEGER, reply_source TEXT, rcode INTEGER, terminal_addresses INTEGER, packet_write TEXT
             );
             """)
             try exec("CREATE INDEX IF NOT EXISTS idx_event_action_ts ON dns_event(action, ts);")
         }
+        // An upgraded app can export before the first upgraded provider start.
+        // Only writers migrate. The app's clear writer and provider may race, so
+        // recheck inside the immediate transaction and commit all columns together.
+        hasReplyColumns = try replyColumnsExist()
+        if !readOnly && !hasReplyColumns {
+            try inTransaction {
+                guard try !replyColumnsExist() else { return }
+                for column in ["qtype INTEGER", "reply_source TEXT", "rcode INTEGER",
+                               "terminal_addresses INTEGER", "packet_write TEXT"] {
+                    try exec("ALTER TABLE dns_event ADD COLUMN \(column);")
+                }
+            }
+            hasReplyColumns = true
+        }
+    }
+
+    private func replyColumnsExist() throws -> Bool {
+        let statement = try prepare("SELECT count(*) FROM pragma_table_info('dns_event') WHERE name = 'packet_write';")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else {
+            throw LogError.sql("dns_event schema", sqlite3_errcode(db))
+        }
+        return sqlite3_column_int(statement, 0) == 1
     }
 
     // MARK: - Write
@@ -337,7 +364,7 @@ public final class DNSEventLog: @unchecked Sendable {
         try queue.sync {
             try inTransaction {
                 for event in events {
-                    try insert(domain: event.domain, decision: event.decision, timestamp: event.timestamp)
+                    try insert(domain: event.domain, decision: event.decision, timestamp: event.timestamp, reply: event.reply)
                 }
             }
         }
@@ -363,13 +390,15 @@ public final class DNSEventLog: @unchecked Sendable {
     /// only buffer — at most one transaction attempt per flush interval rides the busy
     /// timeout, never one per event (see `bestEffortRetryBackoff`).
     /// - pinned: DNSEventLogTests.testBestEffortAppendsBufferUntilFlushAndCommitTogether
-    public func appendBestEffort(domain: String, decision: FilterDecision, timestamp: Date) {
+    public func appendBestEffort(
+        domain: String, decision: FilterDecision, timestamp: Date, reply: DNSReplyEvidence? = nil
+    ) {
         queue.async { [weak self] in
             guard let self else {
                 return
             }
             self.pendingBestEffort.append(
-                DNSQueryEvent(timestamp: timestamp, domain: domain, decision: decision)
+                DNSQueryEvent(timestamp: timestamp, domain: domain, decision: decision, reply: reply)
             )
             // Bound the buffer at APPEND time too: while the retry backoff suppresses
             // cap-triggered attempts, the flush path's trim never runs, so a DNS burst
@@ -424,7 +453,7 @@ public final class DNSEventLog: @unchecked Sendable {
         do {
             try inTransaction {
                 for event in batch {
-                    try insert(domain: event.domain, decision: event.decision, timestamp: event.timestamp)
+                    try insert(domain: event.domain, decision: event.decision, timestamp: event.timestamp, reply: event.reply)
                 }
             }
             bestEffortRetryBackoff = false
@@ -535,7 +564,10 @@ public final class DNSEventLog: @unchecked Sendable {
         try append(events)
     }
 
-    private static let insertEventSQL = "INSERT INTO dns_event(ts, domain_id, action, reason) VALUES(?, ?, ?, ?);"
+    private static let insertEventSQL = """
+    INSERT INTO dns_event(ts, domain_id, action, reason, qtype, reply_source, rcode, terminal_addresses, packet_write)
+    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?);
+    """
     private static let internInsertSQL = "INSERT OR IGNORE INTO domain(name) VALUES(?);"
     private static let internSelectSQL = "SELECT id FROM domain WHERE name = ?;"
 
@@ -553,7 +585,9 @@ public final class DNSEventLog: @unchecked Sendable {
         return statement
     }
 
-    private func insert(domain: String, decision: FilterDecision, timestamp: Date) throws {
+    private func insert(
+        domain: String, decision: FilterDecision, timestamp: Date, reply: DNSReplyEvidence? = nil
+    ) throws {
         // Store the same normalized form the events buffer does (`DNSQueryEvent`), so interning
         // dedups correctly and the case-insensitive LIKE search matches reliably.
         let normalized = (try? DomainName.normalize(domain)) ?? domain.lowercased()
@@ -563,6 +597,14 @@ public final class DNSEventLog: @unchecked Sendable {
         sqlite3_bind_int64(statement, 2, domainID)
         sqlite3_bind_int(statement, 3, decision.action.logValue)
         sqlite3_bind_text(statement, 4, decision.reason.rawValue, -1, sqliteTransient)
+        // cachedStatement clears every binding on reuse. Unmeasured fields stay SQL NULL.
+        if let reply {
+            sqlite3_bind_int(statement, 5, Int32(reply.queryType))
+            sqlite3_bind_text(statement, 6, reply.source.rawValue, -1, sqliteTransient)
+            if let code = reply.rcode { sqlite3_bind_int(statement, 7, Int32(code)) }
+            if let count = reply.terminalAddresses { sqlite3_bind_int(statement, 8, Int32(count)) }
+            sqlite3_bind_text(statement, 9, reply.write.rawValue, -1, sqliteTransient)
+        }
         guard sqlite3_step(statement) == SQLITE_DONE else {
             throw LogError.sql(Self.insertEventSQL, sqlite3_errcode(db))
         }
@@ -720,10 +762,13 @@ public final class DNSEventLog: @unchecked Sendable {
     ) throws -> [Entry] {
         let trimmedSearch = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
+        // A long-lived reader may have opened before another process migrated the log.
+        if !hasReplyColumns { hasReplyColumns = try replyColumnsExist() }
         let sql = Self.pageSQL(
             includesSearch: !trimmedSearch.isEmpty,
             includesSince: since != nil,
-            includesCursor: cursor != nil
+            includesCursor: cursor != nil,
+            includesReply: hasReplyColumns
         )
 
         let statement = try prepare(sql)
@@ -757,10 +802,14 @@ public final class DNSEventLog: @unchecked Sendable {
     static func pageSQL(
         includesSearch: Bool,
         includesSince: Bool,
-        includesCursor: Bool
+        includesCursor: Bool,
+        includesReply: Bool = true
     ) -> String {
+        let reply = includesReply
+            ? "e.qtype, e.reply_source, e.rcode, e.terminal_addresses, e.packet_write"
+            : "NULL, NULL, NULL, NULL, NULL"
         var sql = """
-        SELECT e.rowid, e.ts, d.name, e.action, e.reason
+        SELECT e.rowid, e.ts, d.name, e.action, e.reason, \(reply)
         FROM dns_event e
         JOIN domain d ON d.id = e.domain_id
         WHERE e.action = ?
@@ -835,11 +884,26 @@ public final class DNSEventLog: @unchecked Sendable {
                     id: rowID,
                     timestampMs: ts,
                     domain: name,
-                    decision: FilterDecision(action: resolvedAction, reason: resolvedReason)
+                    decision: FilterDecision(action: resolvedAction, reason: resolvedReason),
+                    reply: readReply(from: statement)
                 )
             )
         }
         return entries
+    }
+
+    private func readReply(from statement: OpaquePointer) -> DNSReplyEvidence? {
+        func number(_ column: Int32) -> UInt16? {
+            guard sqlite3_column_type(statement, column) == SQLITE_INTEGER else { return nil }
+            return UInt16(exactly: sqlite3_column_int64(statement, column))
+        }
+        guard let type = number(5),
+              let origin = sqlite3_column_text(statement, 6),
+              let source = DNSReplyEvidence.Source(rawValue: String(cString: origin)),
+              let result = sqlite3_column_text(statement, 9),
+              let write = DNSReplyEvidence.Write(rawValue: String(cString: result)) else { return nil }
+        return DNSReplyEvidence(queryType: type, source: source, rcode: number(7),
+                                terminalAddresses: number(8), write: write)
     }
 
     // MARK: - Retention

@@ -232,19 +232,17 @@ final class LavaSecurityPlusSourceTests: XCTestCase {
         XCTAssertTrue(screen.contains("Linking.openURL('https://lavasecurity.app/privacy/')"))
     }
 
-    func testStoreKitBoundaryMirrorsEntitlementsAfterLocalVerification() throws {
+    func testStoreKitBoundaryKeepsVerifiedEntitlementsLocal() throws {
         let storeSource = try readSource(.lavaSecurityPlusStore)
-        // The entitlement sync client + its callers live on LavaSecurityPlusController
-        // (Phase D2 peel).
         let controllerSource = try readSource(.lavaSecurityPlusController)
 
         XCTAssertTrue(storeSource.contains("Transaction.currentEntitlements"))
         XCTAssertTrue(storeSource.contains("Transaction.updates"))
         XCTAssertTrue(storeSource.contains("AppStore.sync()"))
         XCTAssertTrue(storeSource.contains(".appAccountToken"))
-        XCTAssertTrue(controllerSource.contains("LavaSecurityPlusEntitlementSyncClient"))
-        XCTAssertTrue(controllerSource.contains("syncLavaSecurityPlusEntitlementIfPossible"))
-        XCTAssertTrue(controllerSource.contains("signedTransactionJWS"))
+        XCTAssertTrue(controllerSource.contains("appAccountToken: nil"))
+        XCTAssertFalse(controllerSource.contains("syncLavaSecurityPlusEntitlementIfPossible"))
+        XCTAssertFalse(controllerSource.contains("signedTransactionJWS"))
     }
 
     func testCurrentEntitlementsSourceTrustsStoreKitGracePeriodWindow() throws {

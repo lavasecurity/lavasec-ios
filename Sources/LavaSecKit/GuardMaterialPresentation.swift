@@ -1,14 +1,38 @@
 import Foundation
 
 /// The Guard module's single semantic projection. Text and concrete colors are resolved by the
-/// host, while panel material and status tint follow the same service status. A current,
-/// deferred Device DNS repair may offer reconnect without changing that service claim.
+/// host. Only the provider's user-owned repair status offers a reconnect.
 public struct GuardStatusPresentation: Equatable, Sendable {
     public enum Headline: Equatable, Sendable { case status(ProtectionStatus), needsAttention }
     public let headline: Headline
 
     public enum PrimaryAction: String, Sendable { case turnOn, turnOff, reconnect, resume }
     public enum ActionTone: String, Sendable { case affirmative, quiet, recovery }
+
+    /// The controls are one value so an in-flight action can keep its layout and tone
+    /// even when the status, headline and panel material have already changed.
+    public struct Actions: Equatable, Sendable {
+        /// Only Reconnect needs a separate way to stop the existing protection session.
+        public enum Layout: String, Sendable {
+            case single, reconnectAndTurnOff
+        }
+
+        /// The command presented by the primary pill.
+        public let primary: PrimaryAction
+        /// The accepted semantic fill for that pill.
+        public let tone: ActionTone
+
+        /// Every new primary command must choose a layout explicitly.
+        public var layout: Layout {
+            switch primary {
+            case .turnOn, .turnOff, .resume: .single
+            case .reconnect: .reconnectAndTurnOff
+            }
+        }
+    }
+
+    /// Includes any qualified Device DNS repair, independent of material and error copy.
+    public var actions: Actions { Actions(primary: primaryAction, tone: actionTone) }
 
     public private(set) var materialIntent: GuardMaterialIntent
     public private(set) var tintRole: ProtectionTintRole
@@ -18,8 +42,7 @@ public struct GuardStatusPresentation: Equatable, Sendable {
     public private(set) var allowsPause: Bool
 
     /// Projects service health and an optional, already-qualified explicit Device DNS repair.
-    public init(status: ProtectionStatus, hasErrorNotice: Bool = false,
-                offersDeviceDNSRecapture: Bool = false) {
+    public init(status: ProtectionStatus, hasErrorNotice: Bool = false) {
         // Operational errors must replace a normal headline together with its colors.
         headline = hasErrorNotice && status != .chainingFailed ? .needsAttention : .status(status)
         switch status {
@@ -35,7 +58,7 @@ public struct GuardStatusPresentation: Equatable, Sendable {
         case .paused:
             (materialIntent, tintRole, mascotState, primaryAction, actionTone, allowsPause) =
                 (.paused, .paused, .paused, .resume, .affirmative, false)
-        case .reconnecting, .vpnRecovering, .networkSetupPending, .networkSetupBlocked, .rechecking:
+        case .vpnRecovering, .networkSetupPending, .reconnecting, .rechecking:
             (materialIntent, tintRole, mascotState, primaryAction, actionTone, allowsPause) =
                 (.recovery, .transitioning, .retrying, .turnOff, .recovery, false)
         case .internetUnverified:
@@ -49,7 +72,11 @@ public struct GuardStatusPresentation: Equatable, Sendable {
         case .tunnelReady:
             (materialIntent, tintRole, mascotState, primaryAction, actionTone, allowsPause) =
                 (.unknown, .transitioning, .waking, .turnOff, .quiet, false)
+        // Only an explicit tap restarts a blocked setup. The provider keeps its own retry schedule.
         case .chainingFailed:
+            (materialIntent, tintRole, mascotState, primaryAction, actionTone, allowsPause) =
+                (.recovery, .attention, .concerned, .turnOff, .recovery, false)
+        case .networkSetupBlocked:
             (materialIntent, tintRole, mascotState, primaryAction, actionTone, allowsPause) =
                 (.recovery, .attention, .concerned, .reconnect, .recovery, false)
         case .unavailable:
@@ -66,7 +93,10 @@ public struct GuardStatusPresentation: Equatable, Sendable {
             case .usingDeviceDNSFallback, .usingEncryptedFallback:
                 (materialIntent, tintRole, mascotState, primaryAction, actionTone, allowsPause) =
                     (.recovery, .attention, .concerned, .turnOff, .recovery, true)
-            case .dnsSlow, .needsReconnect:
+            case .dnsSlow:
+                (materialIntent, tintRole, mascotState, primaryAction, actionTone, allowsPause) =
+                    (.recovery, .attention, .concerned, .turnOff, .recovery, false)
+            case .needsReconnect:
                 (materialIntent, tintRole, mascotState, primaryAction, actionTone, allowsPause) =
                     (.recovery, .attention, .concerned, .reconnect, .recovery, false)
             case .networkUnavailable:
@@ -77,12 +107,6 @@ public struct GuardStatusPresentation: Equatable, Sendable {
         // A deferred Device tier can need an explicit repair while other tiers keep the
         // whole connection healthy. Keep its observed health and material; only the action
         // offers the recapture the current tier and route context admit.
-        if offersDeviceDNSRecapture, case .connected = status {
-            primaryAction = .reconnect
-            actionTone = .recovery
-        }
-        // An operational failure can arrive before the lifecycle sample catches up. Keep the
-        // action truthful to the observed status, but never paint an error over a green panel.
         if hasErrorNotice {
             materialIntent = .unknown
             tintRole = .attention

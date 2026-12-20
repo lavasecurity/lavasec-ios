@@ -102,7 +102,7 @@ final class LavaAppFlowAlert: NSObject {
         model.dismissed = { [weak self] in self?.resolve(nil) }
         controller.onDetached = { [weak self] in self?.finishIfDetached() }
         // Reuse existing owner/read admission after synchronous native changes.
-        for publisher in [bridge.objectWillChange, bridge.security.objectWillChange, bridge.model.account.objectWillChange] {
+        for publisher in [bridge.objectWillChange, bridge.security.objectWillChange] {
             publisher.sink { [weak self] _ in Task { @MainActor [weak self] in self?.revalidate() } }.store(in: &subscriptions)
         }
         for name in [UIApplication.willResignActiveNotification, UIApplication.protectedDataWillBecomeUnavailableNotification] {
@@ -268,7 +268,7 @@ extension LavaAppBridge {
                         && session.ownsFlow() && self.canReadPresentation(.appUnlock)
                 }
             }
-            if ["account", "backupSetup", "backupRestore"].contains(flow.name), let session = accountBackupSession,
+            if ["backupSetup", "backupRestore"].contains(flow.name), let session = accountBackupSession,
                session.id == flow.id, session.kind == flow.name, session.isCurrent {
                 return { [weak self, weak session] in
                     guard let self, let session else { return false }

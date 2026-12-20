@@ -22,9 +22,6 @@ jest.mock('../specs/NativeLavaReview', () => ({__esModule: true, default: {getGu
 
 const base = {
   qaTools: true, plus: {enabled: false}, account: {signedIn: true},
-  backup: {enablement: {state:'on',value:true,canEnable:false,canDisable:true,canBackUp:true,canRestore:true,canChangeAutomatic:true,canRetryDeletion:false},
-    configured: true, automatic: true, busy: false, backingUp: false,
-    summary: 'Last updated at 19:23, Sep 12, 2026', detail: '', needsAttention:false},
 } as unknown as AppSnapshot;
 function Provider({children, live = base, app}: PropsWithChildren<{live?: AppSnapshot; app?: AppStore}>) {
   return <ReviewContext.Provider value={{app, live, session: initialSession(), setSession: jest.fn()} as unknown as ReviewState}>{children}</ReviewContext.Provider>;
@@ -74,24 +71,9 @@ test('preview feedback returns through its React sheet and has no native page bo
   options.unstable_headerLeftItems()[0].onPress();expect(mockGoBack).toHaveBeenCalledTimes(1);
 });
 
-test.each([
-  ['on', true, true, 'Last updated at 19:23, Sep 12, 2026'],
-  ['off', false, true, 'No backup'],
-  ['unavailable', null, true, 'Backup status unavailable'],
-  ['signed out', false, false, 'Ready after sign-in'],
-] as const)('backup %s uses the current native enablement state', (_state, value, signedIn, expected) => {
-  const enablement = {...base.backup.enablement!,state:value===null?'unavailable':value?'on':'off',value};
-  const live = {...base, account:{...base.account,signedIn}, backup:{...base.backup,enablement,
-    summary:value===true?expected:'Not uploaded yet',detail:expected}} as AppSnapshot;
-  render(<Provider live={live}><AccountScreen /></Provider>);
-  expect(screen.getAllByText(expected)).toHaveLength(1);
-  if (value!==true) expect(screen.queryByText('Back up now')).toBeNull();
-});
-
-test('backup summary follows the latest native snapshot', () => {
-  const {rerender} = render(<Provider><AccountScreen /></Provider>);
-  expect(screen.getAllByText(base.backup.summary)).toHaveLength(1);
-  rerender(<Provider live={{...base, backup: {...base.backup, summary: 'Updated just now'}}}><AccountScreen /></Provider>);
-  expect(screen.queryByText(base.backup.summary)).toBeNull();
-  expect(screen.getAllByText('Updated just now')).toHaveLength(1);
+test('file actions are available without account state and have no cloud status',()=>{
+  render(<Provider><AccountScreen /></Provider>);
+  expect(screen.getByRole('button',{name:'Export Backup'})).toBeEnabled();
+  expect(screen.getByRole('button',{name:'Import Backup'})).toBeEnabled();
+  expect(screen.queryByRole('switch')).toBeNull();
 });

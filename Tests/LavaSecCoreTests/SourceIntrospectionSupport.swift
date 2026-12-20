@@ -34,6 +34,7 @@ enum SourceFile: String, CaseIterable {
     case reactNativeAppAccountBackup = "ReactNative/native-app/LavaAppAccountBackup.swift"
     case reactNativeBackupCredentials = "ReactNative/native-app/LavaBackupCredentialsContent.swift"
     case reactNativeAppQA = "ReactNative/native-app/LavaAppQA.swift"
+    case reactNativeQADailyLogs = "ReactNative/native-app/QADailyLogs.swift"
     case reactNativeQAFlow = "ReactNative/src/flows/qa/QAScreens.tsx"
     case reactNativeQAFlowAdapter = "ReactNative/review/QAFlowAdapter.ios.tsx"
     case reactNativeInlineSymbolText = "ReactNative/ios/LavaSecUIReview/LavaInlineSymbolTextContent.swift"
@@ -94,8 +95,6 @@ enum SourceFile: String, CaseIterable {
 
     // MARK: LavaSecApp
     case accountBackupSettingsView = "LavaSecApp/AccountBackupSettingsView.swift"
-    case accountAuthService = "LavaSecApp/AccountAuthService.swift"
-    case accountController = "LavaSecApp/AccountController.swift"
     case accountSessionKeychainStore = "LavaSecApp/AccountSessionKeychainStore.swift"
     case appEntitlements = "LavaSecApp/LavaSecApp.entitlements"
     case appInfoPlist = "LavaSecApp/Info.plist"
@@ -137,11 +136,9 @@ enum SourceFile: String, CaseIterable {
     case appViewModelHubBridges = "LavaSecApp/AppViewModel/AppViewModel+HubBridges.swift"
     case appBundledLibraryNotices = "LavaSecApp/THIRD-PARTY-NOTICES.txt"
     case backupController = "LavaSecApp/BackupController.swift"
-    case backupKeychainStore = "LavaSecApp/BackupKeychainStore.swift"
     case backupPasskeyCoordinator = "LavaSecApp/BackupPasskeyCoordinator.swift"
     case backupRestoreView = "LavaSecApp/BackupRestoreView.swift"
     case backupSetupView = "LavaSecApp/BackupSetupView.swift"
-    case backupSyncService = "LavaSecApp/BackupSyncService.swift"
     case lavaSheetLockMask = "LavaSecApp/LavaSheetLockMask.swift"
     case filterDraftController = "LavaSecApp/FilterDraftController.swift"
     case filterLibraryController = "LavaSecApp/FilterLibraryController.swift"
@@ -323,7 +320,6 @@ enum SourceFile: String, CaseIterable {
     case sharedStateFileProtection = "Sources/LavaSecKit/SharedStateFileProtection.swift"
     case socketResolvers = "Sources/LavaSecDNS/SocketResolvers.swift"
     case streamingCompactSnapshotCompiler = "Sources/LavaSecFilterPipeline/StreamingCompactSnapshotCompiler.swift"
-    case supabaseIDTokenAuth = "Sources/LavaSecAppServices/SupabaseIDTokenAuth.swift"
     case thirdPartyLegalNotice = "Sources/LavaSecAppServices/ThirdPartyLegalNotice.swift"
     case tunnelHealthSignal = "Sources/LavaSecKit/TunnelHealthSignal.swift"
     case tunnelSelfReconnectPolicy = "Sources/LavaSecKit/TunnelSelfReconnectPolicy.swift"
@@ -1358,7 +1354,6 @@ final class SourceFileRegistryTests: XCTestCase {
             "// MARK: - Catalog sync bridge",
             "// MARK: - Backup hub bridge",
             "// MARK: - LavaSecurity+ hub bridge",
-            "// MARK: - Account hub bridge",
             "// MARK: - Diagnostics hub bridge",
             "// MARK: - Customization hub bridge",
             "// MARK: - Library presentation bridge",

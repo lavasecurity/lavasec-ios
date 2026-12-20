@@ -1,12 +1,15 @@
 import {useWindowLayout,useWindowStyles,useScaffoldStyles} from '../src/window-layout';
 import {Fragment,useState,useEffect,useLayoutEffect,useRef,type PropsWithChildren,type ReactNode,type ComponentRef} from 'react';
 import {Animated,AppState,Image,Pressable,ScrollView,StyleSheet,View,useWindowDimensions,type AccessibilityActionEvent,type AccessibilityActionInfo,type LayoutRectangle,type GestureResponderEvent,type ScrollViewInstance} from 'react-native';
-import {localized} from '../app/presentation';
+import {localized,localizedFormat} from '../app/presentation';
+import type {AppSnapshot,GuardCommand} from '../app/contract';
+import {ContextMenu} from './ContextMenu';
+import {useOnboardingDestination} from './onboarding-geometry';
 import {useTextScale,useAccessibilityTextScale} from '../app/text-metrics';
 import {colors,colorForScheme} from '../src/colors.ios';
 import {useLavaColorScheme} from '../src/appearance';
 import {foundation} from '../src/foundation';
-import {Copy, Section, Row, RowContent, RowAccessory, Symbol,usePageInspectionLock} from './primitives';
+import {Copy, Guardian, type GuardianGesture, Section, Row, RowContent, RowAccessory, Symbol,usePageInspectionLock} from './primitives';
 import {LavaActionButton,LavaCard,LavaIconButton,LavaIconButtonGroup} from '../src';
 import {LavaDiscoveryDot} from '../src/LavaDiscoveryDot';
 import {CatalogControlMaterial,Group,Quiet,StableVariants,Sheet,Search,useSheetHeaderInset} from './scaffold';
@@ -16,7 +19,7 @@ import Decoration from '../specs/LavaDecorationNativeComponent';
 import {connectionParts,type ConnectionPart,type ConnectionStage} from './connection-model';
 import {connectionAttention,connectionAperture,type GlyphCenter} from './connection-reveal';
 import {CountLegend,ProportionBar} from './detail-scaffold';
-import {GuardMaterial,type GuardMaterialIntent} from './guard-material';
+import {GuardMaterial} from './guard-material';
 import {useReducedMotionPreference} from './navigation-scaffold';
 
 import {lavaTokens} from '../src/generated/tokens';
@@ -87,11 +90,60 @@ export function DemoTransport({frame,total,playing,onPrevious,onPlay,onNext}:{fr
     </LavaIconButtonGroup>
   </SettingsControl></View>;
 }
-export function ProtectionHero({ready=false,title,description,mascot,children,action,materialIntent,active,onAccessibilityAction,accessibilityActions}:PropsWithChildren<{
-  ready?:boolean;action?:ReactNode;materialIntent?:GuardMaterialIntent;active?:boolean;
-  title:string;description:string;mascot:ReactNode;
+type GuardControls = {
+  protection:AppSnapshot['protection']|undefined;
+  ready?:boolean;
+  onCommand:(input:GuardCommand)=>Promise<void>;
+};
+
+// A new layout needs an explicit command for every visible control. Never
+// infer what a tap means from the translated title or the panel color.
+const guardCommands={
+  single:{primary:{type:'protection.toggle'},stop:undefined},
+  reconnectAndTurnOff:{
+    primary:{type:'protection.toggle',blockedAction:'reconnect'},
+    stop:{type:'protection.toggle',blockedAction:'turnOff'},
+  },
+} as const satisfies Record<AppSnapshot['protection']['actionLayout'],{primary:GuardCommand;stop?:GuardCommand}>;
+
+// Only the primary pill owns pause. An authorization prompt can precede native busy state.
+function GuardActions({protection,ready,onCommand}:GuardControls){
+  const pending=useRef(false);
+  const {primary,stop}=guardCommands[protection?.actionLayout??'single'];
+  const locked=!!(protection?.disabled||protection?.configuring);
+  const dispatch=async(input:GuardCommand)=>{
+    if(ready||locked||pending.current)return;
+    pending.current=true;
+    try {await onCommand(input);} finally {pending.current=false;}
+  };
+  const options=protection?.canPause&&!locked
+    ?protection.pauseOptions??([5,10,15] as const).map(minutes=>({minutes,title:localizedFormat('Pause for %d minutes',minutes)}))
+    :[];
+  const pause=(id:string)=>{
+    const selected=options.find(option=>String(option.minutes)===id);
+    if(selected)void dispatch({type:'protection.pause',minutes:selected.minutes});
+  };
+  return <>
+    <ContextMenu testID="guard.pause-menu" actions={options.map(({minutes,title})=>({id:String(minutes),title,symbol:'pause.circle'}))} onAction={pause}>
+      <LavaActionButton role="primary" stablePill tone={protection?.actionTone}
+        title={ready?'Open Guard':protection?.action??'Turn On'} subtitle={options.length?'Long-press for pause options':undefined}
+        disabled={protection?.disabled} busy={protection?.configuring??false}
+        onPress={()=>void dispatch(primary)}
+        accessibilityActions={options.map(({minutes,title})=>({name:String(minutes),label:localized(title)}))}
+        onAccessibilityAction={event=>pause(event.nativeEvent.actionName)}/>
+    </ContextMenu>
+    {stop&&<LavaActionButton role="secondary" title="Turn off" disabled={locked} onPress={()=>void dispatch(stop)}/>}
+  </>;
+}
+
+export function ProtectionHero({ready=false,protection,onCommand,look,mood,gesturesEnabled,onGesture,active,onAccessibilityAction,accessibilityActions}:GuardControls & {
+  active?:boolean;look:string;mood:string;gesturesEnabled?:boolean;onGesture?:(gesture:GuardianGesture)=>void;
   onAccessibilityAction:(event:AccessibilityActionEvent)=>void;accessibilityActions:readonly AccessibilityActionInfo[];
-}>){
+}){
+  const anchors=useOnboardingDestination();
+  const title=protection?.title??'Protection Off';
+  const description=protection?.subtitle??'Tap once to add local protection';
+  const materialIntent=protection?.materialIntent;
   const s=useScaffoldStyles(windowBase_s);
   const scale=useAccessibilityTextScale();
   const [actionFrame,setActionFrame]=useState<LayoutRectangle>();
@@ -102,16 +154,27 @@ export function ProtectionHero({ready=false,title,description,mascot,children,ac
   const copy=(normal:string,final:string,role:'heading'|'body')=>materialIntent==='rest'||materialIntent===undefined
     ? <View style={{flexDirection:'row',alignItems:'flex-start'}}>{[{text:normal,opacity:reveal.interpolate({inputRange:[0,1],outputRange:[1,0]}),visible:!ready},{text:final,opacity:reveal,visible:ready}].map((item,index)=><Animated.View key={index} pointerEvents="none" accessibilityElementsHidden={!item.visible} importantForAccessibility={item.visible?'auto':'no-hide-descendants'} style={{width:'100%',flexShrink:0,marginLeft:index===0?0:'-100%',opacity:item.opacity}}><Copy role={role} color={role==='body'?colors.secondaryText:colors.primaryText}>{item.text}</Copy></Animated.View>)}</View>
     : <Copy role={role} color={role==='body'?colors.secondaryText:colors.primaryText}>{normal}</Copy>;
-  return <GuardMaterial intent={materialIntent} active={active} action={actionFrame}><View style={[s.heroHeading,scale>1.5&&s.heroHeadingStacked]}>
-    <View style={scale>1.5?undefined:s.heroText} accessible accessibilityLabel={localized('Protection status')}
-      accessibilityValue={{text:`${localized(ready?'Ready':title)}. ${localized(ready?'Your next step to a safer internet.':description)}`}}
-      accessibilityActions={accessibilityActions} onAccessibilityAction={onAccessibilityAction}>
-      <View style={s.heroCopy}>
-        <View style={s.titleStack}><Copy role="supporting" weight="600" color={colors.lavaOrangeText}>Lava Security</Copy>{copy(title,'Ready','heading')}</View>
-        <View style={s.description}><View style={s.flex}>{copy(description,'Your next step to a safer internet.','body')}</View></View>
+  return <View testID="guard.panel" ref={anchors.panel} collapsable={false}>
+    <GuardMaterial intent={materialIntent} active={active} action={actionFrame}>
+      <View style={[s.heroHeading,scale>1.5&&s.heroHeadingStacked]}>
+        <View style={scale>1.5?undefined:s.heroText} accessible accessibilityLabel={localized('Protection status')}
+          accessibilityValue={{text:`${localized(ready?'Ready':title)}. ${localized(ready?'Your next step to a safer internet.':description)}`}}
+          accessibilityActions={accessibilityActions} onAccessibilityAction={onAccessibilityAction}>
+          <View style={s.heroCopy}>
+            <View style={s.titleStack}><Copy role="supporting" weight="600" color={colors.lavaOrangeText}>Lava Security</Copy>{copy(title,'Ready','heading')}</View>
+            <View style={s.description}><View style={s.flex}>{copy(description,'Your next step to a safer internet.','body')}</View></View>
+          </View>
+        </View><View style={s.mascotSlot}>
+          <View ref={anchors.mascot} collapsable={false} style={{opacity:anchors.setup&&anchors.setup.phase!=='released'?0:1}}>
+            <Guardian testID="guard.mascot" look={look} mood={mood} gesturesEnabled={gesturesEnabled} onGesture={onGesture}/>
+          </View>
+        </View>
       </View>
-    </View><View style={s.mascotSlot}>{mascot}</View>
-  </View>{children}{action&&<View onLayout={event=>setActionFrame(event.nativeEvent.layout)}>{action}</View>}</GuardMaterial>;
+      <View testID="guard.action" style={s.guardActions} ref={anchors.action} collapsable={false} onLayout={event=>setActionFrame(event.nativeEvent.layout)}>
+        <GuardActions protection={ready||anchors.setup?undefined:protection} ready={ready} onCommand={onCommand}/>
+      </View>
+    </GuardMaterial>
+  </View>;
 }
 export function GuardSummaries({today,filter,onActivity,onFilters}:{
   today:{value:string;emphasis?:string;allowed?:number;blocked?:number};filter:{name:string;emoji?:string;count?:string};onActivity:()=>void;onFilters:()=>void;
@@ -388,6 +451,7 @@ const s=StyleSheet.create({
   // Copy and artwork begin together. Content determines the height; this hero
   // does not reserve another full-width description band or a tallest-state box.
   heroHeading:{flexDirection:'row',alignItems:'flex-start',gap:space.md},heroHeadingStacked:{flexDirection:'column-reverse',alignItems:'flex-start'},
+  guardActions:{flexDirection:'column',alignItems:'stretch'},
   heroCopy:{gap:space.sm},
   heroText:foundation.layout.horizontalPart,
   titleStack:{gap:space.xs},mascotSlot:{width:lavaTokens.guard.mascotSize,height:lavaTokens.guard.mascotSlotHeight,alignItems:'center',justifyContent:'center'},

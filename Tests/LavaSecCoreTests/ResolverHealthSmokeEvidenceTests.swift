@@ -773,13 +773,12 @@ final class ResolverHealthSmokeEvidenceTests: XCTestCase {
         XCTAssertEqual(transition.state.session.lastResolverTransport, .plainDNS)
         XCTAssertEqual(projected.upstreamFailureCount, 41)
         XCTAssertEqual(projected.lastDNSSmokeProbeFailureReason, "timeout")
-        XCTAssertNotEqual(
+        XCTAssertFalse(
             ProtectionConnectivityPolicy.assessment(
                 isConnected: true,
                 health: projected,
                 now: later
-            ).primaryAction,
-            .reconnect
+            ).needsResolverProbe
         )
         XCTAssertEqual(
             transition.effects,
@@ -849,13 +848,12 @@ final class ResolverHealthSmokeEvidenceTests: XCTestCase {
         var projected = providerBase()
         transition.projection.apply(to: &projected)
 
-        XCTAssertNotEqual(
+        XCTAssertFalse(
             ProtectionConnectivityPolicy.assessment(
                 isConnected: true,
                 health: projected,
                 now: later
-            ).primaryAction,
-            .reconnect
+            ).needsResolverProbe
         )
         XCTAssertEqual(transition.state.reconnectEpisode?.startedAt, start)
         XCTAssertEqual(transition.state.reconnectEpisode?.peakUpstreamFailureCount, 7)
@@ -1024,23 +1022,21 @@ final class ResolverHealthSmokeEvidenceTests: XCTestCase {
         XCTAssertEqual(transition.state.session.dnsSmokeProbeFailureCount, 12)
         XCTAssertEqual(transition.state.episode.consecutiveSmokeProbeFailureCount, 1)
         XCTAssertEqual(transition.state.reconnectEpisode?.reason, "rejected-response")
-        XCTAssertNotEqual(
+        XCTAssertFalse(
             ProtectionConnectivityPolicy.assessment(
                 isConnected: true,
                 health: providerBase(),
                 now: later.addingTimeInterval(2)
-            ).primaryAction,
-            .reconnect
+            ).needsResolverProbe
         )
         var projectedAtThreshold = providerBase()
         transition.projection.apply(to: &projectedAtThreshold)
-        XCTAssertEqual(
+        XCTAssertTrue(
             ProtectionConnectivityPolicy.assessment(
                 isConnected: true,
                 health: projectedAtThreshold,
                 now: later.addingTimeInterval(2)
-            ).primaryAction,
-            .reconnect
+            ).needsResolverProbe
         )
         XCTAssertEqual(
             transition.effects.filter { effect in

@@ -275,7 +275,7 @@ private final class LavaAppViewController: UIViewController {
         let m = bridge.model
         let content = LavaAppNativeFlowView(flow: flow)
             .environmentObject(m).environmentObject(m.catalog).environmentObject(m.filterDrafts)
-            .environmentObject(m.backup).environmentObject(m.plus).environmentObject(m.account)
+            .environmentObject(m.backup).environmentObject(m.plus)
             .environmentObject(m.reports).environmentObject(m.customization).environmentObject(bridge.security)
             .preferredColorScheme(m.customization.preferredColorScheme)
             .lavaTextSizeOverride(m.customization.textSizeOverride)
@@ -300,12 +300,6 @@ private final class LavaAppViewController: UIViewController {
         }
         controller.modalPresentationStyle = flow.name == "preparation" ? .fullScreen
             : controller.fitsUtilitySheet ? .formSheet : .pageSheet
-        if flow.name == "account", let sheet = controller.sheetPresentationController {
-            // UIKit owns the effective detents of this hosted SwiftUI sheet.
-            // Keep its growing/scrolling account content reachable at large text.
-            sheet.detents = [.medium(), .large()]
-            sheet.prefersGrabberVisible = true
-        }
         if flow.name == "renameFilter", let sheet = controller.sheetPresentationController {
             sheet.detents = [.medium()]
             sheet.selectedDetentIdentifier = .medium

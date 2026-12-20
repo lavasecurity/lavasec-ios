@@ -302,7 +302,7 @@ extension PacketTunnelProvider {
             routingPolicy: upstream.effectiveRoutingPolicy,
             onSurrender: { [weak self] surrender, counters in
                 self?.performChainedSurrenderRecovery(
-                    surrender, counters: counters,
+                    surrender, counters: counters, lifecycleGeneration: lifecycleGeneration,
                     owningLifecycleID: lifecycleEvidenceID)
             },
             // A delivered inbound packet is the point where this lifecycle stops being a
@@ -577,9 +577,9 @@ extension PacketTunnelProvider {
     /// Cancellation remains unconditional: a surrendered runner holds routes without forwarding.
     /// Confirmed recoverable suppression preserves DNS-only recovery; a failed persistence or an
     /// unresolvable fault writes a terminal refusal so On-Demand cannot loop through chained starts.
-    /// pinned: ChainedProviderConstructionSourceTests.testTheSurrenderPersistsBeforeItRestartsAndNeverTouchesTheDNSQueue
+    /// pinned: ChainedProviderConstructionSourceTests.testTheSurrenderPersistsBeforeItRestartsAndNeverWaitsForTheDNSQueue
     private func performChainedSurrenderRecovery(
-        _ surrender: ChainedReconnectPolicy.Surrender, counters: ChainedDriverCounters,
+        _ surrender: ChainedReconnectPolicy.Surrender, counters: ChainedDriverCounters, lifecycleGeneration: UInt64,
         owningLifecycleID: String?
     ) {
         var suppressionPersisted = false
@@ -661,7 +661,9 @@ extension PacketTunnelProvider {
                     "egressDeadOutageCount": "\(counters.egressDeadOutageCount)",
                     "tunnelDNSOutageCount": "\(counters.tunnelDNSOutageCount)",
                 ])
-                cancelTunnelWithError(nil)
+                dnsStateQueue.async { [weak self] in
+                    self?.commitModeTransition(.surrender, generation: lifecycleGeneration)
+                }
             })
     }
 }

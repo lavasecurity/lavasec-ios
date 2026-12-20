@@ -1,6 +1,107 @@
 import XCTest
+import Network
+import LavaSecKit
+@testable import LavaSecDNS
 
 final class DNSPatchRouteDiscoverySourceTests: XCTestCase {
+    func testNativeCellularRecoveryRequiresLiveNetworkDownAndExactProfileIPv6() throws {
+        let contract = try DNSPatchContract.bundled()
+        func admits(_ address: String = "2620:fe::10", state: NWConnection.State = .waiting(.posix(.ENETDOWN)),
+                    v4: Bool = false, monitor: Bool = true, candidate: Bool = true) -> Bool {
+            DNSPatchRouteDiscovery.admitsNativeRoute(contract: contract, address: address, original: state,
+                hasIPv4: v4, monitorIsNativeOnly: monitor, candidateIsNativeOnly: candidate)
+        }
+        XCTAssertTrue(admits("2620:fe:0:0:0:0:0:10"))
+        for address in ["9.9.9.10", "2620:fe::fe", "64:ff9b::909:90a", "dns10.quad9.net", ""] {
+            XCTAssertFalse(admits(address))
+        }
+        for state: NWConnection.State in [.ready, .preparing, .cancelled, .waiting(.posix(.ETIMEDOUT)),
+                                          .failed(.posix(.ENETDOWN))] {
+            XCTAssertFalse(admits(state: state))
+        }
+        XCTAssertFalse(admits(v4: true))
+        XCTAssertFalse(admits(monitor: false))
+        XCTAssertFalse(admits(candidate: false))
+        XCTAssertEqual(contract.captureAddresses(observedEndpoints: ["2620:fe::10"]), contract.serverAddresses)
+        XCTAssertEqual(contract.captureAddresses(observedEndpoints: ["64:ff9b::909:90a"]),
+                       contract.serverAddresses + ["64:ff9b::909:90a"])
+    }
+
+    func testNativeRouteRetiresStaleSocketsAndKeepsLaterNAT64Observation() throws {
+        let source = try readSource(.dnsPatchRouteDiscovery)
+        XCTAssertTrue(sourceContainsInOrder(["guard !self.watchingTranslation else { return }",
+            "private func evaluateNativeCellularRoute", "self.waitRevision == revision",
+            "parameters.requiredInterface = interface", "self.connections[key] === original",
+            "self.nativeCandidate === candidate", "candidate.state == .ready", "Self.admitsNativeRoute(",
+            "self.watchingTranslation = true", "self.update(", "self.initialPolicy.evaluationCompleted("], in: source))
+        XCTAssertTrue(sourceContainsInOrder(["private func stopMonitoring()", "connections.removeAll()",
+            "retireNativeCandidate()"], in: source))
+    }
+
+    /// A deferred interface was settled without an endpoint. Its waiting connection is the only
+    /// thing that will report the endpoint when the interface comes up, so the per-connection
+    /// timeout must not cancel it, and only the live network-down state may defer.
+    func testADeferredInterfaceKeepsItsObserverUntilItsPathChanges() throws {
+        let source = try readSource(.dnsPatchRouteDiscovery)
+        let start = try sourceBlock(in: source, startingAt: "private func start()",
+            endingBefore: "private func evaluate(")
+        XCTAssertTrue(sourceContainsInOrder([
+            "self.connections.filter { Self.isNetworkDown($0.value.state) }",
+            "self.initialPolicy.deadlineDidExpire(",
+            "if action == .complete(.succeeded) { self.deferredObservers = Set(down) }",
+            "self.publishInitialAction(action)",
+        ], in: start))
+        let evaluation = try sourceBlock(in: source, startingAt: "private func evaluate(",
+            endingBefore: "private func retireNativeCandidate()")
+        XCTAssertTrue(sourceContainsInOrder([
+            "connections.removeValue(forKey: key)?.cancel()", "deferredObservers.remove(key)",
+            "initialPolicy.pathObserved",
+            "queue.asyncAfter(deadline: .now() + 5)",
+            "if self.deferredObservers.contains(key) { return }",
+            "self.connections.removeValue(forKey: key)?.cancel()",
+        ], in: evaluation))
+        XCTAssertTrue(sourceContainsInOrder(["private func stopMonitoring()", "deferredObservers.removeAll()"], in: source))
+        // An endpoint or a terminal failure ends the deferral; nothing else does.
+        XCTAssertTrue(sourceContainsInOrder(["case .ready:", "self.deferredObservers.remove(key)",
+            "case .failed, .cancelled:", "self.deferredObservers.remove(key)"], in: evaluation))
+        // A deferred success never starts the QA comparison, which startup success would cancel at once.
+        XCTAssertTrue(source.contains("Self.isCellularTimeout(completion, state: connection.state),\n"))
+
+        XCTAssertTrue(DNSPatchRouteDiscovery.isNetworkDown(.waiting(.posix(.ENETDOWN))))
+        for state: NWConnection.State in [.setup, .ready, .preparing, .waiting(.posix(.ETIMEDOUT)),
+                                         .waiting(.posix(.ENETUNREACH)), .failed(.posix(.ENETDOWN)), .cancelled] {
+            XCTAssertFalse(DNSPatchRouteDiscovery.isNetworkDown(state))
+        }
+    }
+
+    func testOnlyUnresolvedCellularNetworkDownAtTheDeadlineQualifies() {
+        let down = NWConnection.State.waiting(.posix(.ENETDOWN))
+        XCTAssertTrue(DNSPatchRouteDiscovery.isCellularTimeout(.failed(.timedOut), state: down))
+        for state: NWConnection.State? in [nil, .ready, .preparing, .waiting(.posix(.ETIMEDOUT)),
+                                          .failed(.posix(.ENETDOWN)), .cancelled] {
+            XCTAssertFalse(DNSPatchRouteDiscovery.isCellularTimeout(.failed(.timedOut), state: state))
+        }
+        for result: DNSPatchInitialDiscoveryPolicy.Completion in [.succeeded, .failed(.cancelled), .failed(.evaluationFailed)] {
+            XCTAssertFalse(DNSPatchRouteDiscovery.isCellularTimeout(result, state: down))
+        }
+    }
+
+    func testQAComparisonIsBoundedAndIndependentOfRouteAdmission() throws {
+        let lifecycle = try readSource(.packetTunnelProviderLifecycle)
+        XCTAssertTrue(sourceContainsInOrder(["#if LAVA_QA_TOOLS", "timeoutObserver = {", "self.isCurrentTunnelLifecycle(lifecycleGeneration)",
+            "self.dnsPatchStartupAttempt == attempt", "self.compareCellularRoutes(", "#endif"], in: lifecycle))
+        let source = try readSource(.packetTunnelProviderNetworkPath)
+        let sample = try sourceBlock(in: source, startingAt: "func compareCellularRoutes(", endingBefore: "#endif")
+        XCTAssertTrue(sourceContainsInOrder(["cellularComparison == nil", "physicalInterfaceHealthProbesMayRun",
+            "internetPathProbeInterface == interface", "snapshot.pathEpoch ==", "snapshot.isVerified(",
+            "cellularComparison = comparison", "comparison.start(original: path)"], in: sample))
+        XCTAssertTrue(sample.contains("parameters.requiredInterface = binding"))
+        XCTAssertTrue(sample.contains("queue.asyncAfter(deadline: .now() + 4)"))
+        for forbidden in [".send(", "setTunnelNetworkSettings", "observeEndpoints(", "cancelTunnelWithError", "startVPNTunnel"] {
+            XCTAssertFalse(sample.contains(forbidden))
+        }
+    }
+
     func testPreparationReservationsAndPathCallbacksCannotRaceOrBypassReadiness() throws {
         let source = try readSource(.packetTunnelProviderLifecycle)
         let scheduled = try sourceBlock(in: source, startingAt: "private func scheduleDNSPatchDiscoveryAttempt(",
@@ -24,12 +125,13 @@ final class DNSPatchRouteDiscoverySourceTests: XCTestCase {
         XCTAssertTrue(completed.contains("attemptChainedSurrenderAutoRecoveryIfNeeded()"))
         let recovery = try sourceBlock(in: network, startingAt: "private func chainedAutoRecoveryRemainsViable(",
             endingBefore: "private func attemptChainedSurrenderAutoRecoveryIfNeeded(")
-        XCTAssertEqual(recovery.components(separatedBy: "&& tunnelStartupDidComplete").count - 1, 2)
+        // One body serves both queue entries.
+        XCTAssertEqual(recovery.components(separatedBy: "&& self.tunnelStartupDidComplete").count - 1, 1)
         let reconnect = try readSource(.packetTunnelProviderSelfReconnect)
         let teardown = try sourceBlock(in: reconnect, startingAt: "private func performGuardedSelfReconnectTeardown(",
             endingBefore: "private func selfReconnectProtectionIsWanted()")
-        XCTAssertTrue(sourceContainsInOrder(["guard self.tunnelStartupDidComplete else", "self.hasRequestedSelfReconnect = false",
-            "Self.saveSelfReconnectAttemptTimes", "self.cancelTunnelWithError(nil)"], in: teardown))
+        XCTAssertTrue(sourceContainsInOrder(["guard self.tunnelStartupDidComplete,", "self.hasRequestedSelfReconnect = false",
+            "self.commitRecovery(.restart(reason)", "Self.saveSelfReconnectAttemptTimes"], in: teardown))
     }
 
     func testDiscoveryRetriesRetainThePreparationAndCannotSpendTheChainedOutageBudget() throws {
@@ -230,7 +332,7 @@ final class DNSPatchRouteDiscoverySourceTests: XCTestCase {
             endingBefore: "private func evaluate(")
         XCTAssertTrue(sourceContainsInOrder([
             "queue.asyncAfter(deadline: .now() + DNSPatchInitialDiscoveryPolicy.timeoutSeconds)",
-            "self.initialPolicy.deadlineDidExpire()",
+            "self.initialPolicy.deadlineDidExpire(",
             "let monitor = NWPathMonitor(requiredInterfaceType: type)",
             "monitor.start(queue: queue)",
         ], in: start), "The overall deadline must include a missing first monitor callback.")

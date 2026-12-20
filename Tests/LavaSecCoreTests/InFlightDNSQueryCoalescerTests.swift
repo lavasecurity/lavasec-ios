@@ -20,9 +20,12 @@ final class InFlightDNSQueryCoalescerTests: XCTestCase {
             let admitted = PendingDNSResponse(request: Request(), protocolNumber: 2, maximumAnswerTTL: nil,
                 temporaryPauseNormalizedDomain: nil, lifecycle: 1, deadline: deadline,
                 replayedOnPathEpoch: epoch)
-            XCTAssertFalse(admitted.canReplay(on: epoch, now: start))
-            XCTAssertTrue(admitted.canReplay(on: epoch + 1, now: start.advanced(by: .seconds(epoch))))
-            XCTAssertFalse(admitted.canReplay(on: epoch + 1, now: deadline.instant))
+            XCTAssertFalse(admitted.canQueueForReplay(on: epoch, pathSatisfied: true, now: start))
+            // Path goes offline after the replay worker has selected this same epoch.
+            XCTAssertTrue(admitted.canQueueForReplay(on: epoch, pathSatisfied: false, now: start))
+            XCTAssertFalse(admitted.canQueueForReplay(on: epoch, pathSatisfied: false, now: deadline.instant))
+            XCTAssertTrue(admitted.canQueueForReplay(on: epoch + 1, pathSatisfied: true, now: start.advanced(by: .seconds(epoch))))
+            XCTAssertFalse(admitted.canQueueForReplay(on: epoch + 1, pathSatisfied: true, now: deadline.instant))
         }
     }
 

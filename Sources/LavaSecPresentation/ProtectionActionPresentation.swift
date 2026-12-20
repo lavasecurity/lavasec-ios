@@ -1,24 +1,24 @@
 import LavaSecKit
 
-/// Retains the accepted action label while its native operation owns the gate.
+/// Retains the accepted Guard controls while its native operation owns the gate.
 /// Connectivity observations still update status; they cannot rename in-flight work.
 public struct ProtectionActionPresentation: Equatable, Sendable {
-    /// The label captured at claim, or nil after the operation releases ownership.
-    public private(set) var pendingTitle: String?
+    /// The controls captured at claim, or nil after the operation releases ownership.
+    public private(set) var pendingActions: GuardStatusPresentation.Actions?
     private var startsProtection = false
 
     /// Creates an idle action presentation.
     public init() {}
 
     /// Receives the orchestrator's ownership transition before its busy UI mirror.
-    /// Repeated busy observations cannot replace the original accepted action label.
-    public mutating func update(action: ProtectionActionKind?, currentTitle: String,
+    /// Repeated busy observations cannot replace the accepted layout, label or tone.
+    public mutating func update(action: ProtectionActionKind?, currentActions: GuardStatusPresentation.Actions,
                                currentStatus: ProtectionStatus? = nil) {
         if action == nil {
-            pendingTitle = nil
+            pendingActions = nil
             startsProtection = false
-        } else if pendingTitle == nil {
-            pendingTitle = currentTitle
+        } else if pendingActions == nil {
+            pendingActions = currentActions
             startsProtection = (action == .turnOn || action == .toggle)
                 && (currentStatus == .off || currentStatus == .notInstalled)
         }

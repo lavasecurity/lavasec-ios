@@ -18,6 +18,35 @@ public enum ProtectionLifecycleExecution {
         case backgroundExecutionUnavailable
     }
 
+    /// Admit a short shared write before taking its first lock. Defer the returned
+    /// release through the pair write and any artifact publish. No actor hop between
+    /// admission and the synchronous write may invalidate the checked generation.
+    /// pinned: ProtectionLifecycleExecutionTests.testSharedWriteHoldsExecutionUntilUnlockOnSuccessAndFailure
+    public static func beginSharedWrite(begin: Begin? = nil) throws -> End {
+        guard let begin = begin ?? beginBackgroundExecution else { return {} }
+        let state = OperationState<Void>()
+        guard let end = begin({ state.expire() }) else { throw Failure.backgroundExecutionUnavailable }
+        if state.expired {
+            end()
+            throw Failure.backgroundExecutionUnavailable
+        }
+        // An admitted write must drain its file locks even if time expires during
+        // publication. Report its actual result so a commit cannot become a stale retry.
+        return end
+    }
+
+    /// Refuse before dispatch when cancelled or denied. After entry a switch may
+    /// already have committed. Preserve the writer's actual outcome through unlock.
+    /// pinned: ProtectionLifecycleExecutionTests.testSharedWritePreservesCommitAfterCancellation
+    public static func runSharedWrite<T: Sendable>(
+        begin: Begin? = nil,
+        operation: @MainActor () async -> T
+    ) async -> T? {
+        guard !Task.isCancelled, let end = try? beginSharedWrite(begin: begin) else { return nil }
+        defer { end() }
+        return await operation()
+    }
+
     /// Obtains execution time before dispatching work, cancels on expiration, and drains the
     /// operation before ending the assertion. Cancellation cannot release a fence around an
     /// outstanding, non-cancellable NetworkExtension callback (INV-PERSIST-3).

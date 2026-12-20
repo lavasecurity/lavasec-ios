@@ -170,7 +170,7 @@ public final class ChainedUpstreamChannel: ChainedUpstreamDatagramChannel, @unch
     /// Stable, PII-free log forms. An `NWError`'s description can be verbose; the code and
     /// family are what a device log needs to name a mechanism (`posix-50` is `ENETDOWN`,
     /// `posix-65` `EHOSTUNREACH`), and neither carries an address or a name.
-    private static func describe(_ state: NWConnection.State) -> String {
+    static func describe(_ state: NWConnection.State) -> String {
         switch state {
         case .setup: return "setup"
         case .preparing: return "preparing"
@@ -182,7 +182,7 @@ public final class ChainedUpstreamChannel: ChainedUpstreamDatagramChannel, @unch
         }
     }
 
-    private static func describe(_ error: NWError) -> String {
+    static func describe(_ error: NWError) -> String {
         // A plain `default`, not `@unknown default`: the SDK grows named cases (`.wifi` on
         // newer platforms) and this build compiles for more than one of them — an exhaustive
         // list here is a per-SDK compile break for a log string.

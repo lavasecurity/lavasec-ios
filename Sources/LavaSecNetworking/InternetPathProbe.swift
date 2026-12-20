@@ -9,13 +9,18 @@ import Security
 public final class InternetPathProbe: @unchecked Sendable {
     private let queue = DispatchQueue(label: "LavaSec.internet-path-probe", qos: .utility)
     private var connections: [NWConnection] = []
-    private var completion: (@Sendable (Bool) -> Void)?
+    private var completion: (@Sendable (Bool, NWPath?) -> Void)?
     private var deadline: DispatchWorkItem?
 
     /// Starts two HTTPS HEAD requests on exactly the selected physical interface.
-    public init(interface: NWInterface, completion: @escaping @Sendable (Bool) -> Void) {
+    public convenience init(interface: NWInterface, completion: @escaping @Sendable (Bool) -> Void) {
+        self.init(interface: interface, pathCompletion: { verified, _ in completion(verified) })
+    }
+
+    /// Supplies the winning connection's path for diagnostics only after validating its response.
+    public init(interface: NWInterface, pathCompletion: @escaping @Sendable (Bool, NWPath?) -> Void) {
         queue.async { [self] in
-            self.completion = completion
+            self.completion = pathCompletion
             let deadline = DispatchWorkItem { [weak self] in self?.finish(false) }
             self.deadline = deadline
             queue.asyncAfter(deadline: .now() + 6, execute: deadline)
@@ -81,12 +86,13 @@ public final class InternetPathProbe: @unchecked Sendable {
         guard completion != nil, let index = connections.firstIndex(where: { $0 === connection }) else { return }
         connections.remove(at: index)
         connection.stateUpdateHandler = nil
+        let path = verified ? connection.currentPath : nil
         connection.cancel()
-        if verified { finish(true) }
+        if verified { finish(true, path: path) }
         else if connections.isEmpty { finish(false) }
     }
 
-    private func finish(_ verified: Bool) {
+    private func finish(_ verified: Bool, path: NWPath? = nil) {
         guard let completion else { return }
         self.completion = nil
         deadline?.cancel()
@@ -96,6 +102,6 @@ public final class InternetPathProbe: @unchecked Sendable {
             connection.cancel()
         }
         connections.removeAll()
-        completion(verified)
+        completion(verified, path)
     }
 }

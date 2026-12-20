@@ -148,7 +148,7 @@ enum LavaProtectionStatusReader {
             } else {
                 chainedFailure = false
             }
-            if evidence.isChained, let publication = evidence.statusPublication {
+            if let publication = evidence.statusPublication {
                 var reader = ProtectionStatusPublicationReader()
                 let clock = ProtectionStatusPublicationClock.capture()
                 // The exact live session and connected epoch were fenced across query(). Its
@@ -162,10 +162,11 @@ enum LavaProtectionStatusReader {
                 }
                 let status = reader.status(clock: clock, providerLifecycleID: providerID,
                     connectedAt: connectedAt, connectionProof: proof)
-                if chainedFailure, status != .connected(.networkUnavailable) { return .chainingFailed }
+                if publication.recovery == nil, chainedFailure, status != .connected(.networkUnavailable) { return .chainingFailed }
                 return status
             }
-            return evidence.status(now: Date(), chainedFailure: chainedFailure)
+            let legacy = evidence.status(now: Date(), chainedFailure: chainedFailure)
+            return legacy.recommendsReconnect ? .rechecking : legacy
         } catch { return .unavailable }
     }
 

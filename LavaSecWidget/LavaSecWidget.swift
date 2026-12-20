@@ -141,6 +141,8 @@ private struct LavaLiveActivityExpandedView: View {
     var body: some View {
         TimelineView(.periodic(from: Date(), by: 1)) { timeline in
             let protectionState = state.effectiveProtectionState(now: timeline.date)
+            let canRestart = !isStale && LavaSecAppGroup.readProtectionStatusPublication()?
+                .displaysReconnect(clock: ProtectionStatusPublicationClock.capture()) == true
             // Per-render pin read — see LavaLiveActivityCompactGuardianView for the full
             // rationale (system-language widget process; ≤1 s post-unlock self-heal).
             let languageCode = LavaNotificationLanguage.pinnedCode(in: LavaSecAppGroup.sharedDefaults)
@@ -190,9 +192,11 @@ private struct LavaLiveActivityExpandedView: View {
                                             accessibilityLabel: pauseButtonAccessibilityLabel(forMinutes: state.pauseMinutes, languageCode: languageCode)
                                         )
                                     }
-                                    restartIconButton(languageCode: languageCode)
+                                    if canRestart {
+                                        restartIconButton(languageCode: languageCode)
+                                    }
                                 }
-                            } else {
+                            } else if canRestart {
                                 // Pause is locked behind authentication, so Restart stands
                                 // alone — promote it to a full labelled control.
                                 restartLabeledButton(languageCode: languageCode)

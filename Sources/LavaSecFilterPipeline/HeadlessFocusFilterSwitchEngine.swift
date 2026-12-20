@@ -213,18 +213,44 @@ public enum HeadlessFocusFilterSwitchEngine {
         }
     }
 
+    /// Distinguishes an explicit Switch Filter action from a Focus activation.
+    public enum Source: String, Sendable {
+        case focus
+        case shortcut
+    }
+
+    // A wake/sleep transition can invoke both callers before the tunnel polls once.
+    // Keep only a timestamp beside the shared lock. The pending marker may already
+    // have been consumed by the foreground. A replay never renews this window.
+    // pinned: HeadlessFocusFilterSwitchEngineTests.testExplicitShortcutSurvivesOverlappingFocusEvenAfterMarkerConsumption
+    static func coincidesWithShortcut(_ request: Date, lastShortcut: Date) -> Bool {
+        abs(request.timeIntervalSince(lastShortcut)) < 15
+    }
+
+    private static func shortcutStamp(_ env: Environment) -> URL {
+        env.focusSwitchLockURL.appendingPathExtension("shortcut")
+    }
+
     /// The single marker-record funnel for BOTH `runLocked` record sites: an unconditional
     /// newest-wins `record` for fresh intents, a compare-and-record (`recordIfMatches`, expecting the
     /// replayed request) when `env.replayExpectedMarker` is set — so a replay can never erase a newer
     /// intent's marker. See `Environment.replayExpectedMarker`.
     @discardableResult
-    private static func recordMarker(_ request: PendingFilterSwitchRequest, env: Environment) -> Bool {
+    private static func recordMarker(_ request: PendingFilterSwitchRequest, env: Environment, source: Source) -> Bool {
         if let expected = env.replayExpectedMarker {
             return PendingFilterSwitchStore.recordIfMatches(
                 request, expecting: expected, in: env.defaults, lockURL: env.pendingMarkerLockURL
             )
         }
-        return PendingFilterSwitchStore.record(request, in: env.defaults, lockURL: env.pendingMarkerLockURL)
+        guard PendingFilterSwitchStore.record(request, in: env.defaults, lockURL: env.pendingMarkerLockURL) else {
+            return false
+        }
+        if source == .shortcut {
+            // Best effort. Missing coordination data leaves ordinary newest-wins behavior.
+            let timestamp = Data(String(request.requestedAt.timeIntervalSinceReferenceDate).utf8)
+            try? timestamp.write(to: shortcutStamp(env), options: .atomic)
+        }
+        return true
     }
 
     /// Thrown by the in-lock `commitBeforeFlip` to VETO the pointer flip when a concurrent background
@@ -261,6 +287,7 @@ public enum HeadlessFocusFilterSwitchEngine {
         let reason: String
         /// Captured when the engine decides, before any outcome notification or consent-gated write.
         let diagnosticEvent: FocusSwitchDiagnosticEvent?
+        var committedGeneration: Int?
         init(
             _ outcome: HeadlessFocusSwitchOutcome,
             _ reason: String,
@@ -296,10 +323,14 @@ public enum HeadlessFocusFilterSwitchEngine {
     /// by a dedicated app-group flock; the pending-switch marker + the publish lock already make any
     /// interleave safe, so the lock degrades OPEN if unavailable.
     @discardableResult
-    public static func performSwitch(toFilterID id: String, env: Environment) async -> HeadlessFocusSwitchOutcome {
+    public static func performSwitch(
+        toFilterID id: String, env: Environment, source: Source = .focus
+    ) async -> HeadlessFocusSwitchOutcome {
+        let requestedAt = env.now()
         env.log("focus-switch-begin", ["filterID": id])
         let decision = await withCrossProcessLock(at: env.focusSwitchLockURL) { () async -> SwitchDecision in
-            let decision = await runLocked(toFilterID: id, env: env)
+            let loaded = loadState(env: env)
+            let decision = await runLocked(toFilterID: id, env: env, source: source, now: requestedAt, loaded: loaded)
             // Record the diagnostic INSIDE the focus-switch lock so the LAST engine decision is also the last
             // diagnostic write: two concurrent intents serialize on the flock, so whichever runs last (and is
             // therefore authoritative on disk) is also the last to record. A trailing UNLOCKED write could
@@ -344,7 +375,12 @@ public enum HeadlessFocusFilterSwitchEngine {
                             targetFilterID: id,
                             at: diagnosticEvent.at,
                             reason: decision.reason,
-                            clearGeneration: diagnosticEvent.clearGeneration),
+                            clearGeneration: diagnosticEvent.clearGeneration,
+                            source: env.replayExpectedMarker == nil ? source.rawValue : "replay",
+                            requestedAt: requestedAt,
+                            previousFilterID: loaded.didReseed ? nil : loaded.library.activeFilterID,
+                            configurationGeneration: decision.committedGeneration
+                                ?? (loaded.didReseed ? nil : loaded.configuration.configurationGeneration)),
                         keepingLocalRecords: consented,
                         in: env.defaults
                     )
@@ -367,14 +403,11 @@ public enum HeadlessFocusFilterSwitchEngine {
 
     // MARK: - Core
 
-    private static func runLocked(toFilterID id: String, env: Environment) async -> SwitchDecision {
+    private static func runLocked(
+        toFilterID id: String, env: Environment, source: Source, now: Date,
+        loaded: (configuration: AppConfiguration, library: FilterLibrary, didReseed: Bool)
+    ) async -> SwitchDecision {
         let defaults = env.defaults
-        let now = env.now()
-
-        // Load (configuration, library, didReseed) from the App Group container — the engine's own
-        // working copies (no AppViewModel). A missing/corrupt/migration-needed library reseeds defaults
-        // and reports didReseed; the gate below refuses in that case.
-        let loaded = loadState(env: env)
         var configuration = loaded.configuration
         let library0 = loaded.library
 
@@ -415,6 +448,15 @@ public enum HeadlessFocusFilterSwitchEngine {
             return makeDecision(.disallowed, "disallowed-target-unavailable", env: env)
         }
 
+        // Check before BOTH marker paths. A stale already-active callback could otherwise
+        // overwrite a deferred Shortcut while its target is still being prepared.
+        if env.replayExpectedMarker == nil, source == .focus,
+           let data = try? Data(contentsOf: shortcutStamp(env)),
+           let time = Double(String(decoding: data, as: UTF8.self)),
+           coincidesWithShortcut(now, lastShortcut: Date(timeIntervalSinceReferenceDate: time)) {
+            return makeDecision(.disallowed, "disallowed-coincident-focus", env: env)
+        }
+
         // Already-active: the newest Focus intent's target is what's already on disk. RECORD it anyway
         // (overwriting any OLDER pending request to a different filter) so the foreground reconcile can't
         // switch AWAY from the now-desired filter, then nudge the foreground. Best-effort record (the
@@ -423,7 +465,7 @@ public enum HeadlessFocusFilterSwitchEngine {
         // silently yields to a newer intent's marker instead of erasing it.
         guard id != library.activeFilterID else {
             let decision = makeDecision(.alreadyActive, "already-active", env: env)
-            recordMarker(PendingFilterSwitchRequest(targetFilterID: id, requestedAt: now), env: env)
+            recordMarker(PendingFilterSwitchRequest(targetFilterID: id, requestedAt: now), env: env, source: source)
             env.postSignal(FocusFilterSwitchSignal.darwinNotificationName)
             return decision
         }
@@ -435,7 +477,7 @@ public enum HeadlessFocusFilterSwitchEngine {
         // aborts fail-closed and the newer marker survives for the next drain pass (distinct reason,
         // Release-diagnosable).
         let request = PendingFilterSwitchRequest(targetFilterID: id, requestedAt: now)
-        guard recordMarker(request, env: env) else {
+        guard recordMarker(request, env: env, source: source) else {
             let decision = makeDecision(
                 .disallowed,
                 env.replayExpectedMarker != nil ? "disallowed-replay-marker-changed" : "disallowed-record-failed",
@@ -578,7 +620,8 @@ public enum HeadlessFocusFilterSwitchEngine {
             // Darwin signal wakes its reconcile promptly to adopt the committed target and clear the marker.
             // (Under Phase 3 commits were inactive-only, so the next foreground activation reconciled; the
             // state-agnostic path needs the explicit wake.)
-            let decision = makeDecision(.committed, "committed", diagnosticEvent: committedEvent)
+            var decision = makeDecision(.committed, "committed", diagnosticEvent: committedEvent)
+            decision.committedGeneration = configuration.configurationGeneration
             env.postSignal(FocusFilterSwitchSignal.darwinNotificationName)
             // Tell the user the headless switch landed — "Switched to <name>" — but only when the app is
             // closed/backgrounded (the closure's gate); a foreground app shows the change in-UI, so a banner

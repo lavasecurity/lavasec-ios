@@ -284,19 +284,7 @@ final class RebootFirstUnlockGuardSourceTests: XCTestCase {
 
     func testAutomaticBackupIsSuppressedWhileLibraryOriginatesFromLaunchReseed() throws {
         let backup = try readSource(.backupController)
-        let schedule = try sourceBlock(
-            in: backup,
-            startingAt: "func scheduleAutomaticBackupAfterConfigurationChange() {",
-            endingBefore: "private func runScheduledAutomaticBackup("
-        )
-        let guardIdx = try XCTUnwrap(
-            schedule.range(of: "!hub.libraryOriginatesFromLaunchReseed else")?.lowerBound,
-            "The automatic-backup scheduler must refuse while the library originated from a launch reseed."
-        )
-        let resealIdx = try XCTUnwrap(schedule.range(of: "refreshLocalEncryptedBackupEnvelope()")?.lowerBound)
-        XCTAssertLessThan(guardIdx, resealIdx,
-                          "The reseed guard must run BEFORE the local re-seal — the re-seal alone poisons the envelope a later manual upload sends.")
-
+        XCTAssertFalse(backup.contains("scheduleAutomaticBackupAfterConfigurationChange"))
         // The suppression lifts exactly where the library becomes user-authoritative again —
         // the deliberate-migration reseed (1); a completed restore (TWO drop sites: the success
         // path and the post-pair-landed catch, Codex P2 round 5); and the explicit reseeds

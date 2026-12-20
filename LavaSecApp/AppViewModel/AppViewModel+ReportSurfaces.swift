@@ -85,7 +85,6 @@ extension AppViewModel {
         let previousHealth = tunnelHealth
         tunnelHealthReadGate.markRead(modifiedAt: modifiedAt)
         tunnelHealth = snapshot
-        scheduleProtectionNotificationIfNeeded()
 
         // The Live Activity / Dynamic Island transient states (reconnecting,
         // networkUnavailable, needsReconnect) are derived from tunnel health, not

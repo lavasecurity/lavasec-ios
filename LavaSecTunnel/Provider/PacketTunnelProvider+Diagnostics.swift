@@ -26,16 +26,17 @@ extension PacketTunnelProvider {
     func recordDiagnostic(
         domain: String,
         decision: FilterDecision,
+        decisionTime: Date,
+        reply: DNSReplyEvidence,
         failClosedReason: String? = nil,
         isReplayOfARecordedDecision: Bool = false
     ) {
-        // Stamp the event at the DECISION moment, not when this queued block later runs. A clear
+        // Callers stamp the decision before building or writing the packet. A clear
         // can advance the SQLite clear floor in between, so a queued pre-clear decision stamped
         // with a post-clear `Date()` would sit at `ts >= floor` and survive the clear/prune in
         // the depth store even though the JSON buffer is wiped — reappearing in Domain History
         // (PR #327 review). Using the decision time keeps the depth store on the same side of the
         // floor as the buffer.
-        let decisionTime = Date()
         dnsStateQueue.async { [weak self] in
             guard let self else {
                 return
@@ -147,7 +148,9 @@ extension PacketTunnelProvider {
                 domain: domain,
                 decision: decision,
                 keepFilteringCounts: configuration.keepFilteringCounts,
-                keepDomainHistory: configuration.keepDomainDiagnostics
+                keepDomainHistory: configuration.keepDomainDiagnostics,
+                decisionTime: decisionTime,
+                reply: reply
             )
             // Mirror the JSON events buffer's population into the SQLite depth store: same gate
             // (`keepDomainDiagnostics`) and same exclusion of fail-closed blocks (which are not
@@ -155,7 +158,7 @@ extension PacketTunnelProvider {
             // exactly as they are in the events buffer. Fire-and-forget so `dnsStateQueue` never
             // blocks on sqlite, best-effort so a log failure can't affect filtering (INV-DNS-1).
             if configuration.keepDomainDiagnostics, decision.reason != .protectionUnavailable {
-                self.dnsEventLog?.appendBestEffort(domain: domain, decision: decision, timestamp: decisionTime)
+                self.dnsEventLog?.appendBestEffort(domain: domain, decision: decision, timestamp: decisionTime, reply: reply)
             }
             // Suppressed fail-closed queries leave the store unchanged (record drops them from
             // history + counts), so don't re-dirty/re-persist the same diagnostics file ~every
@@ -364,16 +367,25 @@ extension PacketTunnelProvider {
         markHealthCountersUpdated()
     }
 
-    func recordUpstreamResult(_ result: DNSResolutionResult, clientDeadlineExpired: Bool = false) {
+    func recordUpstreamResult(_ result: DNSResolutionResult, clientDeadlineExpired: Bool,
+                              tunnelContext: TunnelDNSContext?) {
         // Backoff is fenced per-attempt inside updateResolverBackoff (task #56): a stale old-path rung
         // is dropped there, a new-path rung of the same ladder is kept. Health evidence still flows for
         // the whole result — a chained timeout is already routed to the outage supervisor, not the
         // physical reconnect coordinator, below.
+        // Score attempts by the path at send. The separate transport fence protects
+        // the lookup's health and service evidence. The driver checks the independent
+        // delivered-backup credit against its own outstanding DNS hold.
         updateResolverBackoff(from: result.attempts)
+        guard DNSServiceEvidence.admitsLookup(result.tierEvidence, admitted: tunnelContext,
+            current: chainedRuntime?.driver.dnsContext(provider: protectionStatusLifecycleID)) else { return }
         let now = Date()
         let tierEvidence = clientDeadlineExpired
             ? result.tierEvidence.map { $0.recordingClientDeadlineExpired() } : result.tierEvidence
-        recordResolverTierEvidence(tierEvidence, at: now)
+        let previousService = dnsServiceEvidence
+        let previousContext = tunnelAnswerContext
+        let wasOnProbation = tunnelAnswerProbationSince != nil
+        recordResolverTierEvidence(tierEvidence, at: now, selected: result.selectedResponseTier, tunnelContext: tunnelContext)
         health.networkKind = currentNetworkKind()
         // While chained, this resolution was carried through the tunnel to the conf's own
         // resolver, so its health is the outage supervisor's, not the physical-DNS reconnect
@@ -391,6 +403,8 @@ extension PacketTunnelProvider {
             clientDeadlineExpired: clientDeadlineExpired
         )
         applyResolverHealthEvent(.organicUpstreamCompleted(completion))
+        if previousService != dnsServiceEvidence || previousContext != tunnelAnswerContext
+            || wasOnProbation != (tunnelAnswerProbationSince != nil) { publishProtectionStatus() }
     }
 
     /// Retains numeric tier decisions independently of the verbose debug ring. The observation
@@ -500,13 +514,25 @@ extension PacketTunnelProvider {
     }
 
     func resetResolverTierEvidence() {
+        resetResolverTierEvidence(keepingTunnelAnswer: false)
+    }
+
+    func resetResolverTierEvidence(keepingTunnelAnswer: Bool) {
         dispatchPrecondition(condition: .onQueue(dnsStateQueue))
         resolverTierRecoveryRetry?.cancel()
         resolverTierRecoveryRetry = nil
+        if !keepingTunnelAnswer { dnsServiceEvidence = .checking }
         resolverTierHealth = ResolverTierHealth()
         latestResolverTierEvidence.removeAll(keepingCapacity: true)
-        resolverTierContextIdentity = nil
+        // Bind retained proof to the new tier context now. A subsequent empty or
+        // confirmation-only batch must not trigger another reset of this same scope.
+        resolverTierContextIdentity = keepingTunnelAnswer ? currentResolverTierContextIdentity() : nil
         resolverTierSnapshotIdentity = UUID().uuidString
+        // A retained T0 answer keeps its incident scope. Its decision is unchanged, so a new
+        // scope would only fence an in-flight check and republish an identical status on every
+        // repeated cellular callback. The path epochs still fence all physical work.
+        // pinned: ConnectivityRecoverySourceTests.testRetainedTunnelAnswerKeepsScopeAndRouteChangeResetsPacing
+        if !keepingTunnelAnswer { recoveryScopeID = UUID() }
         lastResolverTierRecoveryLogSignature = nil
         health.dnsTierHealth = []
     }
@@ -515,7 +541,7 @@ extension PacketTunnelProvider {
     // ladder, not a new selection. The private cache key never enters logs or pane snapshots.
     func currentResolverTierContextIdentity() -> String {
         let configured = currentResolverRuntimeConfiguration(ignoresDeviceDNSFallbackMode: true)
-        return "\(tunnelLifecycleGeneration)|\(tunnelDataPathLatchEpoch)|\(resolverBackoffPathEpoch)|\(configured.cacheIdentifier)"
+        return "\(tunnelLifecycleGeneration)|\(tunnelDataPathLatchEpoch)|\(resolverBackoffPathEpoch)|\(dnsFallbackPathEpoch)|\(configured.cacheIdentifier)"
     }
 
     // A single ordering source for send admission and observed replies, independent of wall
@@ -580,7 +606,9 @@ extension PacketTunnelProvider {
         return dnsStateQueue.sync(execute: observe)
     }
 
-    func recordResolverTierEvidence(_ observations: [ResolverTierEvidence], at now: Date) {
+    func recordResolverTierEvidence(_ observations: [ResolverTierEvidence], at now: Date,
+                                    selected: DNSResolverTier? = nil, probe: Bool = false,
+                                    confirmationOnly: Bool = false, tunnelContext: TunnelDNSContext? = nil) {
         dispatchPrecondition(condition: .onQueue(dnsStateQueue))
         guard tunnelLifecycleIsActive else { return }
         let context = currentResolverTierContextIdentity()
@@ -588,8 +616,17 @@ extension PacketTunnelProvider {
             resetResolverTierEvidence()
             resolverTierContextIdentity = context
         }
-        for evidence in observations {
-            guard resolverTierEvidenceIsCurrent(evidence) else { continue }
+        let current = observations.filter(resolverTierEvidenceIsCurrent)
+        if !confirmationOnly {
+            dnsServiceEvidence.observe(current, selected: selected, probe: probe)
+            if selected == .tierZero, current.contains(where: { $0.tier == .tierZero && $0.outcome == .served }) {
+                tunnelAnswerContext = tunnelContext
+                tunnelVerification.answered()
+                endTunnelAnswerProbation(outcome: "answered")
+            }
+        }
+        for leg in current {
+            let evidence = probe ? leg.recordingClientDeadlineExpired() : leg
             let observationSequence = nextResolverTierObservationSequence()
             let routeRepair = evidence.lostDestinationRoutes && deviceDNSTierRecaptureIsEligible(evidence)
             let action = resolverTierHealth.apply(evidence, at: now, observationSequence: observationSequence,
@@ -739,12 +776,11 @@ extension PacketTunnelProvider {
     /// that does not change the derived state stays quiet. dnsStateQueue-confined,
     /// like the `health` it reads (UR-6).
     func signalAppIfConnectivityStateChanged(now: Date = Date()) {
-        let assessment = ProtectionConnectivityPolicy.assessment(
-            isConnected: true,
-            health: health,
-            now: now
-        )
-        let connectivitySignalKeyValue = "\(assessment.severity.diagnosticLabel)|\(String(describing: assessment.primaryAction))|\(resolverTierRepairSignalKey())"
+        // Cheap invalidation only. Keep the engine queue and intent store off the
+        // per-packet path. The publication below decides severity and ownership.
+        let severity = ProtectionConnectivityPolicy.assessment(isConnected: true, health: health, now: now).severity
+        let connectivitySignalKeyValue = "\(dnsServiceEvidence)|\(health.networkPathIsSatisfied)|\(severity)"
+            + "|\(health.lastFailureReason ?? "")|\(resolverTierRepairSignalKey())"
         guard connectivitySignalKeyValue != lastSignaledConnectivityKey else {
             return
         }
@@ -785,30 +821,33 @@ extension PacketTunnelProvider {
                 guard let self else { return }
                 // Intent-owned pause commands can arrive without IPC. Refresh the provider's
                 // pause cache through its existing owner before describing the operational state.
-                self.refreshProtectionPauseStateOnly(reason: "status-heartbeat")
+                self.refreshProtectionPauseStateOnly(reason: "status-heartbeat", renewStatusLease: true)
                 self.sampleInternetPathHealthIfDue()
+                self.retryDeferredRecoveryIfNeeded()
+                self.requestChainedDNSCheckIfDue()
             }
         }
     }
 
     /// Writes only a small publication, on semantic changes or the heartbeat. No per-query disk churn.
-    func publishProtectionStatus(fromDriverTick: Bool = false) {
+    func publishProtectionStatus(fromDriverTick: Bool = false, renewLease: Bool = false) {
         let clock = ProtectionStatusPublicationClock.capture()
         if fromDriverTick, let previous = protectionStatusPublication,
            clock.continuousNanoseconds >= previous.continuousNanoseconds,
            clock.continuousNanoseconds - previous.continuousNanoseconds < 1_000_000_000 { return }
         let previous = protectionStatusLastWriteAttempt
-        guard let next = protectionStatusPublisher.observe(currentProtectionStatusEvidence(now: clock.date), clock: clock)
+        let evidence = currentProtectionStatusEvidence(now: clock.date)
+        guard let next = protectionStatusPublisher.observe(evidence, clock: clock,
+            inputs: recoveryInputs(now: clock.date))
         else { return }
         protectionStatusPublication = next
-        let changed = previous?.status != next.status || previous?.providerLifecycleID != next.providerLifecycleID
+        let changed = previous?.status != next.status || previous?.recovery != next.recovery
+            || previous?.providerLifecycleID != next.providerLifecycleID
             || previous?.sessionGeneration != next.sessionGeneration || previous?.transportGeneration != next.transportGeneration
             || previous?.verificationEpoch != next.verificationEpoch
-        let renewalDue = previous.map { $0.continuousNanoseconds }.map {
-            clock.continuousNanoseconds >= $0 && Double(clock.continuousNanoseconds - $0) / 1_000_000_000
-                >= ProtectionStatusPublication.heartbeatSeconds
-        } ?? true
-        if changed || renewalDue {
+        // A change just after a tick must not suppress the next heartbeat. That
+        // can nearly exhaust the lease and outlast a blocked-setup restart tap.
+        if changed || renewLease {
             // Bound retries even if storage refuses the write: no per-query I/O or Darwin-nudge storm.
             protectionStatusLastWriteAttempt = next
             if let url = LavaSecAppGroup.protectionStatusPublicationURL {
@@ -820,16 +859,31 @@ extension PacketTunnelProvider {
         }
         if previous?.status != next.status {
             appendNetworkActivity(event: .protectionStatusChanged(next.status), now: clock.date)
+            // The journal records that status changed, never why. The sixth export left about
+            // 30 of 65 changes to rechecking unattributed for that reason (lavasec-infra
+            // plans/2026-12-18-ios-connectivity-recovery-tree-hardening-plan.md, open question 11).
+            LavaSecDeviceDebugLog.append(component: "tunnel", event: "protection-status-changed", details: [
+                "status": next.status.diagnosticLabel,
+                "step": next.recovery?.stepLabel ?? "none",
+                "service": next.recovery?.serviceLabel ?? "none",
+                "runtimeCondition": evidence.runtimeCondition?.rawValue ?? "none",
+                "phase": evidence.startupPhase?.rawValue ?? "completed"
+            ])
         }
         // Persist before nudging: a foreground reader sees the same semantic publication as IPC.
         if changed { connectivitySignalNotifier.postNotification(named: TunnelHealthSignal.darwinNotificationName) }
+        if previous?.recovery?.owner != next.recovery?.owner,
+           previous?.recovery?.owner == .user || next.recovery?.owner == .user {
+            scheduleProtectionNotificationIfNeeded()
+        }
     }
 
     /// An IPC reader gets current operational observations with retained provider proof. This only
     /// advances the projection; it cannot write, probe, repair or execute the app reducer's effects.
     func sampleProtectionStatusPublication(evidence: ProtectionStatusEvidence? = nil) -> ProtectionStatusPublication? {
         let clock = ProtectionStatusPublicationClock.capture()
-        let next = protectionStatusPublisher.observe(evidence ?? currentProtectionStatusEvidence(now: clock.date), clock: clock)
+        let next = protectionStatusPublisher.observe(evidence ?? currentProtectionStatusEvidence(now: clock.date), clock: clock,
+            inputs: recoveryInputs(now: clock.date))
         protectionStatusPublication = next
         return next
     }

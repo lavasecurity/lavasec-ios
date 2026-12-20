@@ -52,10 +52,27 @@ final class ProtectionShortcutWiringSourceTests: XCTestCase {
         for forbidden in ["currentChainedHandshakeState(", "flush", "persist", "resume", "requestSnapshotReload("] {
             XCTAssertFalse(read.contains(forbidden), forbidden)
         }
-        XCTAssertTrue(read.contains("snapshotStatusEvidence()"))
-        XCTAssertTrue(read.contains("self.health"))
-        XCTAssertTrue(read.contains("cachedTemporaryProtectionPauseUntil"))
+        XCTAssertTrue(read.contains("self.currentProtectionStatusEvidence()"))
+        let facts = try sourceBlock(in: readPacketTunnelProviderSource(), startingAt: "func currentProtectionStatusEvidence(",
+            endingBefore: "func startProtectionStatusHeartbeat(")
+        XCTAssertTrue(facts.contains("snapshotStatusEvidence()"))
+        XCTAssertTrue(facts.contains("health: health"))
+        XCTAssertTrue(facts.contains("cachedTemporaryProtectionPauseUntil"))
         XCTAssertTrue(read.contains("sampleProtectionStatusPublication(evidence: evidence)"))
+    }
+
+    func testWakeRenewsEvenUnchangedPublicationOnBothResolverPaths() throws {
+        let source = sourceCodeOnly(try readSource(.packetTunnelProviderLifecycle))
+        let wake = try sourceBlock(in: source, startingAt: "override func wake()", endingBefore: "private static func stopReasonName(")
+        let driver = try XCTUnwrap(wake.range(of: "self.chainedRuntime?.driver.wake()"))
+        let deferred = try XCTUnwrap(wake.range(of: "defer {"))
+        let renew = try XCTUnwrap(wake.range(of: "self.publishProtectionStatus(renewLease: true)"))
+        let heartbeat = try XCTUnwrap(wake.range(of: "self.startProtectionStatusHeartbeat()"))
+        let preserve = try XCTUnwrap(wake.range(of: "DeviceDNSFallbackPolicy.shouldPreserveResolverRuntimeAcrossWake("))
+        XCTAssertLessThan(driver.lowerBound, deferred.lowerBound)
+        XCTAssertLessThan(deferred.lowerBound, renew.lowerBound)
+        XCTAssertLessThan(renew.lowerBound, heartbeat.lowerBound)
+        XCTAssertLessThan(heartbeat.lowerBound, preserve.lowerBound)
     }
 
     func testCanonicalPublicationPrecedesForegroundRenderingAndHealthNudges() throws {
@@ -94,7 +111,9 @@ final class ProtectionShortcutWiringSourceTests: XCTestCase {
         XCTAssertTrue(diagnostics.contains("SharedStateFileProtection.atomicControlPlaneWritingOptions"))
         XCTAssertTrue(diagnostics.contains("ProtectionStatusPublication.heartbeatSeconds"))
         XCTAssertTrue(diagnostics.contains("guard tunnelLifecycleIsActive else"))
-        XCTAssertTrue(diagnostics.contains("refreshProtectionPauseStateOnly(reason: \"status-heartbeat\")"))
+        XCTAssertTrue(diagnostics.contains("refreshProtectionPauseStateOnly(reason: \"status-heartbeat\", renewStatusLease: true)"))
+        XCTAssertTrue(try readPacketTunnelProviderSource().contains("publishProtectionStatus(renewLease: renewStatusLease)"))
+        XCTAssertTrue(diagnostics.contains("if changed || renewLease {"))
         XCTAssertTrue(lifecycle.contains("self?.protectionStatusHeartbeat.assumeIsolated { $0.stop() }"))
         XCTAssertTrue(lifecycle.contains("self.tunnelLifecycleIsActive = false"))
         XCTAssertTrue(lifecycle.contains("self.publishProtectionStatus()"))

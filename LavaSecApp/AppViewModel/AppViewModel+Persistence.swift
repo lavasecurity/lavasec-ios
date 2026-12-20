@@ -108,6 +108,8 @@ extension AppViewModel {
         // GC keeps this filter's compiled directory warm. The artifact publish happens
         // AFTER the config write (below) per the config-leads-pointer ordering; a token
         // recorded for an as-yet-unpublished dir simply forces a recompile on next use.
+        let endWrite = try ProtectionLifecycleExecution.beginSharedWrite()
+        defer { endWrite() }
         syncActiveFilterFromConfiguration()
         if didRewriteArtifacts {
             let token = FilterArtifactStore.versionedToken(for: snapshotToPersist)
@@ -136,13 +138,6 @@ extension AppViewModel {
         configuration = written.configuration
         library = written.library
         refreshFilterSwitchShortcutAfterPersist()
-        // Suppressed for the headless warm switch: that model skips loadAutomaticBackupPreference /
-        // loadEncryptedBackupState, so its isAutomaticBackupEnabled is the default false and touching the
-        // backup envelope here would mishandle it (same hazard as the launch-time persists). The
-        // foreground reconcile re-seals + schedules the upload for the committed change instead.
-        if schedulesAutomaticBackup {
-            backup.scheduleAutomaticBackupAfterConfigurationChange()
-        }
 
         // The artifact-publish outcome of the flip below. `.published` for a config-only persist (no flip,
         // so never superseded); the flip path overwrites it. Surfaced to the foreground switch caller so an
@@ -281,6 +276,8 @@ extension AppViewModel {
             throw LavaSecAppError.appGroupUnavailable
         }
 
+        let endWrite = try ProtectionLifecycleExecution.beginSharedWrite()
+        defer { endWrite() }
         syncActiveFilterFromConfiguration()
 
         // Bump the generation + write library (source of truth) then config, via the single shared
@@ -301,9 +298,6 @@ extension AppViewModel {
         configuration = written.configuration
         library = written.library
         refreshFilterSwitchShortcutAfterPersist()
-        if schedulesAutomaticBackup {
-            backup.scheduleAutomaticBackupAfterConfigurationChange()
-        }
     }
 
     /// Refresh the "Switch Filter" App Shortcut's filter parameter AFTER the library has reached disk
@@ -424,8 +418,7 @@ extension AppViewModel {
         customization.loadCustomizationPreferences()
         loadLavaGuardProgress()
         loadSudokuGameState()
-        backup.loadAutomaticBackupPreference()
-        backup.loadEncryptedBackupState()
+        LegacyAccountCleanup.retireSessions()
         protectedPreferenceRecovery.didLoad()
         refreshLavaGuardProgressFromDiagnostics()
         // Normal init reaches this before the manager's asynchronous status load.

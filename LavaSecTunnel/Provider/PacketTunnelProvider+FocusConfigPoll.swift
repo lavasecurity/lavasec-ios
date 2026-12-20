@@ -179,6 +179,7 @@ extension PacketTunnelProvider {
         // a no-op otherwise). `handleOutboundBatch` covers the instant case on the user's first
         // packet; this bounds the worst case to one poll interval.
         resumeChainedTunnelIfSuspended()
+        resumeAfterMissedWakeIfNeeded()
         // PRODUCTION, not QA-gated (unlike the liveness debug line above): mirror the chained
         // driver's counters into `health` so the app's DNS-health surfaces show the chained
         // numbers while chained instead of the stale physical ones (Slice 3). dnsStateQueue-

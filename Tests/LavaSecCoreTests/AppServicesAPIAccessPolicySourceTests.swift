@@ -8,7 +8,6 @@ final class AppServicesAPIAccessPolicySourceTests: XCTestCase {
         try assertBugReportPolicy()
         try assertLocalLogArchivePolicy()
         try assertRageShakePolicy()
-        try assertSupabasePolicy()
         try assertLegalNoticePolicy()
         try assertZeroKnowledgeEnvelopePolicy()
     }
@@ -75,11 +74,8 @@ final class AppServicesAPIAccessPolicySourceTests: XCTestCase {
         XCTAssertTrue(bugReport.contains("public struct BugReportBundle: Sendable"))
         XCTAssertTrue(bugReport.contains("public func makeRequestBody() -> [String: Any]"))
 
-        let auth = try readSource(.supabaseIDTokenAuth)
-        XCTAssertTrue(auth.contains("public struct SupabaseIDTokenAuthSession: Codable, Equatable, Sendable"))
-        XCTAssertTrue(auth.contains("public static func decodeSession(data: Data, response: URLResponse)"))
-
         let envelope = try readSource(.zeroKnowledgeBackupEnvelope)
+        XCTAssertTrue(envelope.contains("public struct PortableBackupFile: Sendable"))
         XCTAssertTrue(envelope.contains("public enum ZeroKnowledgeBackupKeySlotKind: String, Codable"))
         XCTAssertTrue(envelope.contains("public static let currentSchemaVersion = 1"))
         XCTAssertTrue(envelope.contains("public static let currentEnvelopeVersion = 1"))
@@ -215,6 +211,7 @@ final class AppServicesAPIAccessPolicySourceTests: XCTestCase {
             "package let lastFailClosedReason: String?",
             "package let lastFocusSwitch: FocusSwitchDiagnosticRecord?",
             "package let lastFocusFailure: FocusSwitchDiagnosticRecord?",
+            "package let recentFilterSwitches: [FocusSwitchDiagnosticRecord]",
             "package let selfReconnectGap: SelfReconnectGapRecord?",
             "package let hasRecentSelfReconnectGap: Bool",
             "package let recentIncidents: [IncidentLedgerRecord]",
@@ -234,8 +231,8 @@ final class AppServicesAPIAccessPolicySourceTests: XCTestCase {
         }
         XCTAssertEqual(
             explicitDeclarationCount(with: "package", in: incidentSummary),
-            35,
-            "the complete incident-summary graph must keep exactly 35 explicit package declarations"
+            36,
+            "the complete incident-summary graph must keep exactly 36 explicit package declarations"
         )
 
         let bundle = try sourceBlock(
@@ -288,28 +285,6 @@ final class AppServicesAPIAccessPolicySourceTests: XCTestCase {
             "package static func destination(for mode: RageShakeMode)",
             from: "public static func destination(for mode: RageShakeMode)",
             in: router
-        )
-    }
-
-    private func assertSupabasePolicy() throws {
-        let source = try readSource(.supabaseIDTokenAuth)
-        let error = try sourceBlock(
-            in: source,
-            startingAt: "enum SupabaseIDTokenAuthError: Error, Equatable, LocalizedError {",
-            endingBefore: "enum SupabaseIDTokenAuth {"
-        )
-        assertNarrowed(
-            "package enum SupabaseIDTokenAuthError: Error, Equatable, LocalizedError",
-            from: "public enum SupabaseIDTokenAuthError: Error, Equatable, LocalizedError",
-            in: source
-        )
-        for enumCase in ["case invalidEndpoint", "case invalidResponse", "case requestFailed("] {
-            XCTAssertTrue(error.contains(enumCase), "missing Supabase error case: \(enumCase)")
-        }
-        assertNarrowed(
-            "package var errorDescription: String?",
-            from: "public var errorDescription: String?",
-            in: error
         )
     }
 

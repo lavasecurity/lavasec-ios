@@ -72,9 +72,8 @@ final class FocusFilterSwitchWiringSourceTests: XCTestCase {
         XCTAssertTrue(block.contains("PendingFilterSwitchStore.isSupersededByForegroundSwitch(request, in: defaults)"),
                       "Reconcile must decide supersession through the shared predicate, not an inline rule.")
         let staleDropIdx = try XCTUnwrap(block.range(of: "PendingFilterSwitchStore.isSupersededByForegroundSwitch(request, in: defaults)")?.lowerBound)
-        XCTAssertTrue(block.contains("scheduleAutomaticBackupAfterConfigurationChange()"),
-                      "Reconcile must schedule the backup for a headless-committed (already-active) change.")
-        let alreadyActiveIdx = try XCTUnwrap(block.range(of: "scheduleAutomaticBackupAfterConfigurationChange()")?.lowerBound)
+        XCTAssertFalse(block.contains("scheduleAutomaticBackupAfterConfigurationChange()"))
+        let alreadyActiveIdx = try XCTUnwrap(block.range(of: "guard request.targetFilterID != library.activeFilterID else")?.lowerBound)
         let notifyIdx = try XCTUnwrap(block.range(of: "await notifyTunnelSnapshotUpdated()", range: alreadyActiveIdx..<block.endIndex)?.lowerBound)
         let alreadyActiveClearIdx = try XCTUnwrap(block.range(of: "PendingFilterSwitchStore.clearIfMatches(request, in: defaults", range: alreadyActiveIdx..<block.endIndex)?.lowerBound)
         XCTAssertLessThan(notifyIdx, alreadyActiveClearIdx,
@@ -286,7 +285,8 @@ final class FocusFilterSwitchWiringSourceTests: XCTestCase {
                         && envFactory.contains("feedback: OutcomeFeedback")
                         && envFactory.contains(") async -> HeadlessFocusSwitchOutcome"),
                       "FocusSwitchEnvironment must expose the single performSwitch entry, taking the per-caller OutcomeFeedback.")
-        XCTAssertTrue(envFactory.contains("HeadlessFocusFilterSwitchEngine.performSwitch(toFilterID: filterID, env: env)"),
+        XCTAssertTrue(envFactory.contains("source: feedback == .systemOwnedDialog ? .shortcut : .focus"))
+        XCTAssertTrue(envFactory.contains("HeadlessFocusFilterSwitchEngine.performSwitch(toFilterID: filterID, env: env,"),
                       "FocusSwitchEnvironment.performSwitch must drive the shared FilterPipeline engine.")
         XCTAssertTrue(envFactory.contains("LavaSecAppGroup.focusFilterSwitchLockFilename"),
                       "The environment must wire the dedicated focus-switch lock file.")

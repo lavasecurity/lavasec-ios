@@ -196,6 +196,10 @@ enum LavaSecAppGroup {
     static let selfReconnectGapStartedAtDefaultsKeyName = "tunnel.selfReconnectGapStartedAt"
     static let selfReconnectGapEndedAtDefaultsKeyName = "tunnel.selfReconnectGapEndedAt"
     static let selfReconnectGapCountDefaultsKeyName = "tunnel.selfReconnectGapCount"
+    // The last cancel any provider committed, for every restart and mode change, read and
+    // cleared by the next start to log how long no provider ran (`ProviderGapStamp`).
+    // Diagnostics only, written and read by the tunnel.
+    static let providerGapStampDefaultsKeyName = "tunnel.providerGapStamp"
     // Aliased to the LavaSecKit stores so the app, tunnel, intents, and the
     // stores can never drift on key strings.
     static let protectionActiveSessionIDDefaultsKey = ProtectionSessionStore.Keys.activeSessionID

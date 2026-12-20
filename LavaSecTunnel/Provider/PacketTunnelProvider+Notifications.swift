@@ -140,7 +140,7 @@ extension PacketTunnelProvider {
                 repair: FilterArtifactRepairStatusStore.load(at: repairURL),
                 failureStartedAt: filteringUnavailableNoticeStartedAt, now: now).intervention
         }
-        return .init(assessment: ProtectionConnectivityPolicy.assessment(isConnected: true, health: health, now: now),
+        return .init(assessment: recoveryDecision(now: now).assessment,
             health: health, filteringUnavailable: unavailable, filteringUnavailableSince: filteringUnavailableNoticeStartedAt,
             filteringIntervention: intervention)
     }
@@ -208,19 +208,16 @@ extension PacketTunnelProvider {
             return
         }
 
-        let connectivitySeverity = frozenHealthContext?.connectivitySeverity
-            ?? ProtectionConnectivityPolicy.assessment(
-                isConnected: true,
-                health: health,
-                now: now
-            ).severity
+        let decision = recoveryDecision(now: now)
+        if case .reconnectNeeded = event, decision.owner != .user { return }
+        // A recovery activity can precede the publication for the same transition.
+        let connectivitySeverity = frozenHealthContext?.connectivitySeverity ?? decision.severity
         let entry = NetworkActivityLogEntry(
             timestamp: now,
             event: event,
             lavaState: LavaStateSnapshot(
                 protectionStatus: protectionStatusPublication?.status.diagnosticLabel ?? "unavailable",
-                connectivityStatus: frozenHealthContext?.connectivitySeverity.diagnosticLabel
-                    ?? protectionStatusPublication?.status.diagnosticLabel ?? connectivitySeverity.diagnosticLabel,
+                connectivityStatus: connectivitySeverity.diagnosticLabel,
                 networkKind: frozenHealthContext?.networkKind ?? health.networkKind,
                 networkPathIsSatisfied: frozenHealthContext?.networkPathIsSatisfied
                     ?? health.networkPathIsSatisfied,

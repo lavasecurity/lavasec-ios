@@ -60,10 +60,10 @@ test('Language delegates its external action and accessory to the standard setti
   fireEvent.press(screen.getByRole('button',{name:'Change in the Settings app'}));expect(open).toHaveBeenCalledTimes(1);open.mockRestore();
 });
 test('Plus row follows entitlement changes without using account sign-in or adding a subtitle',()=>{
-  const value=(enabled:boolean,signedIn:boolean)=>({plus:{enabled},account:{signedIn}} as AppSnapshot);
-  const view=render(<Provider live={value(false,true)}><SettingsScreen/></Provider>);
+  const value=(enabled:boolean)=>({plus:{enabled}} as unknown as AppSnapshot);
+  const view=render(<Provider live={value(false)}><SettingsScreen/></Provider>);
   fireEvent.press(screen.getByRole('button',{name:'Get Lava Plus today'}));expect(mockNavigate).toHaveBeenLastCalledWith('Upgrade');
-  view.rerender(<Provider live={value(true,false)}><SettingsScreen/></Provider>);
+  view.rerender(<Provider live={value(true)}><SettingsScreen/></Provider>);
   expect(screen.queryByText('Get Lava Plus today')).toBeNull();
   const paid=screen.getByRole('button',{name:'Thank you for using Lava Plus'});fireEvent.press(paid);expect(mockNavigate).toHaveBeenLastCalledWith('Upgrade');
   expect(screen.UNSAFE_getAllByType(Row).find(row=>row.props.title==='Thank you for using Lava Plus')!.props.summary).toBeUndefined();

@@ -69,6 +69,29 @@ final class FocusSwitchDiagnosticsTests: XCTestCase {
         return defaults
     }
 
+    func testRecentHistoryIsBoundedConsentGatedAndClearedAcrossLateWrites() throws {
+        let name = "test.focus.diagnostics.\(#function)"
+        let defaults = try makeDefaults(name)
+        defer { defaults.removePersistentDomain(forName: name) }
+        let old = FocusSwitchDiagnosticRecord(outcome: "deferred", targetFilterID: "f1", at: Date())
+        FocusSwitchDiagnostics.record(old, keepingLocalRecords: false, in: defaults)
+        XCTAssertNil(defaults.data(forKey: FocusSwitchDiagnostics.historyKeyName))
+        for generation in 1...20 {
+            FocusSwitchDiagnostics.recordForegroundCommit(
+                targetFilterID: "f2", previousFilterID: "f1", generation: generation, manual: true,
+                event: FocusSwitchDiagnosticEvent(at: Date(), clearGeneration: 0),
+                keepingLocalRecords: true, in: defaults)
+        }
+        let history = FocusSwitchDiagnostics.recent(in: defaults)
+        XCTAssertEqual(history.compactMap(\.configurationGeneration), Array(5...20))
+        XCTAssertEqual(history.last?.source, "manual")
+        XCTAssertNil(FocusSwitchDiagnostics.last(in: defaults))
+        FocusSwitchDiagnostics.clear(in: defaults, orderingLockURL: orderingLockURL)
+        FocusSwitchDiagnostics.record(old, keepingLocalRecords: true, in: defaults)
+        XCTAssertTrue(FocusSwitchDiagnostics.recent(in: defaults).isEmpty)
+        XCTAssertNil(defaults.data(forKey: FocusSwitchDiagnostics.historyKeyName))
+    }
+
     func testEventCaptureFailsClosedBeforeReadingTheClockWhenTheOrderingLockCannotOpen() throws {
         let name = "test.focus.diagnostics.\(#function)"
         let defaults = try makeDefaults(name)

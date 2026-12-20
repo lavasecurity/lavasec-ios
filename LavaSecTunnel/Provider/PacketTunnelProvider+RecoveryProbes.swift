@@ -200,7 +200,7 @@ extension PacketTunnelProvider {
 
             // Re-confirm the primary is still wedged before disrupting the runtime.
             // THREE independent signals can mean "primary still wedged"; honour ANY:
-            //   * the assessment derived from `health` says `.reconnect` (DNS down), OR
+            //   * the raw resolver evidence needs an in-place probe, OR
             //   * the coordinator's reconnect episode (via currentDeviceResolverWedged)
             //     is still held — the masked-healthy DOWN wedge: a fallback-carried success
             //     clears health's failure counters so the assessment reads healthy, but the
@@ -220,7 +220,7 @@ extension PacketTunnelProvider {
                 health: self.health,
                 now: now
             )
-            let isDownWedge = assessment.primaryAction == .reconnect || self.currentDeviceResolverWedged()
+            let isDownWedge = assessment.needsResolverProbe || self.currentDeviceResolverWedged()
             // Read the covered-coverage bit from the explicit named predicate rather than
             // string-matching the full assessment's severity — same source of truth, no re-derivation.
             // isCoveredWedge (rejection-gated) still drives the recapture REASON + the churn-skip;

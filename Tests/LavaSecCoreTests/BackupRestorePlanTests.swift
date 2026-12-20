@@ -303,4 +303,19 @@ final class BackupRestorePlanTests: XCTestCase {
         XCTAssertEqual(summary.addedCustomBlocklists, [afterSource])
         XCTAssertTrue(summary.hasChanges)
     }
+
+    func testReviewValidatesInactiveCustomDNSAndRetainsValidDisabledRows() throws {
+        var incoming = AppConfiguration()
+        let active = DNSResolutionSelection(id: incoming.resolverPresetID)
+        let disabled = DNSResolutionSelection(id: DNSResolverPreset.customID,
+                                              primary: "1.1.1.1", isEnabled: false)
+        try incoming.applyDNSResolutionSelections([disabled, active], allowsCustom: false)
+        let plan = try prepare(incoming)
+        XCTAssertEqual(plan.configuration.dnsResolutionSelections, [disabled, active])
+        XCTAssertTrue(plan.requiresResolverConfirmation)
+        incoming.savedDNSResolutionSelections?[0].primary = "invalid dns value"
+        XCTAssertThrowsError(try prepare(incoming))
+        incoming.savedDNSResolutionSelections = [disabled, disabled, active]
+        XCTAssertThrowsError(try prepare(incoming))
+    }
 }

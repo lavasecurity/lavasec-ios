@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 import LavaSecKit
 
@@ -115,8 +116,11 @@ public struct LocalLogExportArchive: Equatable, Sendable {
     public let filename: String
     /// Complete ZIP archive bytes.
     public let data: Data
+    /// Debug-log entries in the archive. A size-bounded upload narrows the debug log only when
+    /// it holds more entries than the narrower window keeps.
+    public let deviceDebugLogEntryCount: Int
 
-    /// Builds a stored ZIP archive from current diagnostics, activity, progress, and metadata.
+    /// Builds a compressed ZIP archive from current diagnostics, activity, progress, and metadata.
     /// Debug-log and Domain History entries are archived as supplied; callers choose any required
     /// retention filtering first. `domainHistory` is drained one bounded page at a time so a large
     /// retained history never becomes resident here. A nil source omits the domain-history file;
@@ -149,7 +153,8 @@ public struct LocalLogExportArchive: Equatable, Sendable {
 
         return LocalLogExportArchive(
             filename: "lava-local-logs-\(timestamp.filename).zip",
-            data: try StoredZIPArchive.make(entries: files, modifiedAt: generatedAt, calendar: calendar)
+            data: try LogZIPArchive.make(entries: files, modifiedAt: generatedAt, calendar: calendar),
+            deviceDebugLogEntryCount: deviceDebugLog.count
         )
     }
 
@@ -164,7 +169,7 @@ public struct LocalLogExportArchive: Equatable, Sendable {
         generatedAt: Date,
         timestamp: ExportTimestamp,
         calendar: Calendar
-    ) -> [StoredZIPArchive.Entry] {
+    ) -> [LogZIPArchive.Entry] {
         let generatedAtString = isoString(from: generatedAt)
         var fallbackHistory = diagnostics.dnsFallbackHistory
         fallbackHistory.prune(now: generatedAt)
@@ -213,9 +218,9 @@ public struct LocalLogExportArchive: Equatable, Sendable {
         }
 
         var entries = files.map { name, data in
-            StoredZIPArchive.Entry(name: name, data: data)
+            LogZIPArchive.Entry(name: name, data: data)
         }
-        entries.append(StoredZIPArchive.Entry(
+        entries.append(LogZIPArchive.Entry(
             name: "manifest.json",
             data: manifestJSON(
                 generatedAt: generatedAtString,
@@ -259,14 +264,21 @@ public struct LocalLogExportArchive: Equatable, Sendable {
         // Stream page → CSV bytes so the full retained history never materializes here. This is
         // byte-identical to encoding one `[header] + rows` array through `csvData` (each row
         // joined by ",", rows joined by "\n", trailing "\n"), just without the resident array.
-        var data = csvRowData(["timestamp", "domain", "action", "reason"])
+        var data = csvRowData([
+            "timestamp", "domain", "action", "reason", "qtype", "reply_source", "rcode", "terminal_addresses", "packet_write"
+        ])
         source.drain { page in
             for event in page {
                 data.append(csvRowData([
                     isoString(from: event.timestamp),
                     event.domain,
                     event.decision.action.rawValue,
-                    event.decision.reason.rawValue
+                    event.decision.reason.rawValue,
+                    event.reply.map { String($0.queryType) } ?? "",
+                    event.reply?.source.rawValue ?? "",
+                    event.reply?.rcode.map { String($0) } ?? "",
+                    event.reply?.terminalAddresses.map { String($0) } ?? "",
+                    event.reply?.write.rawValue ?? ""
                 ]))
             }
         }
@@ -399,20 +411,34 @@ private struct ExportTimestamp {
     }
 }
 
-private enum StoredZIPArchive {
+private enum LogZIPArchive {
     struct Entry: Equatable {
         let name: String
         let data: Data
     }
 
+    // Apple's Compression .zlib encoder emits raw DEFLATE (negative window bits),
+    // exactly ZIP method 8. Collect only the encoded chunks, so a large history
+    // does not require another full-sized destination buffer.
+    private static func encode(_ data: Data) throws -> (method: UInt16, payload: Data) {
+        guard !data.isEmpty else { return (0, data) }
+        var compressed = Data()
+        let filter = try OutputFilter(.compress, using: .zlib) { chunk in
+            if let chunk { compressed.append(chunk) }
+        }
+        try filter.write(data)
+        try filter.finalize()
+        return compressed.count < data.count ? (8, compressed) : (0, data)
+    }
+
     static func make(entries: [Entry], modifiedAt: Date, calendar: Calendar) throws -> Data {
         var archive = Data()
         var centralDirectory = Data()
-        var localHeaderOffsets: [UInt32] = []
         let dosTimestamp = DOSTimestamp(date: modifiedAt, calendar: calendar)
 
         for entry in entries {
             guard let nameData = entry.name.data(using: .utf8),
+                  nameData.count <= UInt16.max,
                   archive.count <= UInt32.max,
                   entry.data.count <= UInt32.max
             else {
@@ -420,33 +446,36 @@ private enum StoredZIPArchive {
             }
 
             let offset = UInt32(archive.count)
-            localHeaderOffsets.append(offset)
+            // Compression is optional. Discard partial output on failure and
+            // store the original bytes, still subject to the final QA size cap.
+            let encoded = (try? encode(entry.data)) ?? (method: UInt16(0), payload: entry.data)
+            let compressedSize = UInt32(encoded.payload.count)
             let crc = CRC32.checksum(entry.data)
             let size = UInt32(entry.data.count)
 
             archive.appendLittleEndian(UInt32(0x04034B50))
             archive.appendLittleEndian(UInt16(20))
             archive.appendLittleEndian(UInt16(0))
-            archive.appendLittleEndian(UInt16(0))
+            archive.appendLittleEndian(encoded.method)
             archive.appendLittleEndian(dosTimestamp.time)
             archive.appendLittleEndian(dosTimestamp.date)
             archive.appendLittleEndian(crc)
-            archive.appendLittleEndian(size)
+            archive.appendLittleEndian(compressedSize)
             archive.appendLittleEndian(size)
             archive.appendLittleEndian(UInt16(nameData.count))
             archive.appendLittleEndian(UInt16(0))
             archive.append(nameData)
-            archive.append(entry.data)
+            archive.append(encoded.payload)
 
             centralDirectory.appendLittleEndian(UInt32(0x02014B50))
             centralDirectory.appendLittleEndian(UInt16(20))
             centralDirectory.appendLittleEndian(UInt16(20))
             centralDirectory.appendLittleEndian(UInt16(0))
-            centralDirectory.appendLittleEndian(UInt16(0))
+            centralDirectory.appendLittleEndian(encoded.method)
             centralDirectory.appendLittleEndian(dosTimestamp.time)
             centralDirectory.appendLittleEndian(dosTimestamp.date)
             centralDirectory.appendLittleEndian(crc)
-            centralDirectory.appendLittleEndian(size)
+            centralDirectory.appendLittleEndian(compressedSize)
             centralDirectory.appendLittleEndian(size)
             centralDirectory.appendLittleEndian(UInt16(nameData.count))
             centralDirectory.appendLittleEndian(UInt16(0))

@@ -181,7 +181,7 @@ public struct ChainedBootRecoveryPolicy: Sendable {
     /// Only the admitted, current, unexpired window may consume a result or grant restart.
     /// Slot drain is separate: an expired/old result cannot complete a newer logical read.
     public mutating func completeReadinessCheck(
-        _ context: Context, token: ReadToken, upstreamIsReady: Bool
+        _ context: Context, token: ReadToken, upstreamIsReady: Bool, commit: () -> Bool = { true }
     ) -> Bool {
         guard token == inFlightToken else { return false }
         guard validateOwnershipAndTime(context) else { _ = stop(); return false }
@@ -193,7 +193,9 @@ public struct ChainedBootRecoveryPolicy: Sendable {
             return false
         }
         guard intentAllowsRecovery(context) else { _ = stop(); return false }
-        if upstreamIsReady, context.networkIsSatisfied {
+        // A refused commit is another bounded readiness miss. Preserve the policy's
+        // original retry window and require fresh evidence on the next poll.
+        if upstreamIsReady, context.networkIsSatisfied, commit() {
             _ = stop()
             return true
         }

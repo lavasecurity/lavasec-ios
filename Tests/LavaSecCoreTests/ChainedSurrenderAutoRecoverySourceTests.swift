@@ -252,7 +252,7 @@ final class ChainedSurrenderAutoRecoverySourceTests: XCTestCase {
             "the recovery must call the store's decision with nowEpoch, threading the "
                 + "complete-only mode so a fresh startup surrender is not cleared")
         XCTAssertTrue(
-            recovery.contains("cancelTunnelWithError(nil)"),
+            recovery.contains("commitModeTransition(.restoreChain, generation: generation)"),
             "the recovery must restart so the latch re-selects chained")
         // The Keychain read+write must not run on the DNS-serving queue (INV-QUEUE-1).
         XCTAssertTrue(
@@ -265,7 +265,7 @@ final class ChainedSurrenderAutoRecoverySourceTests: XCTestCase {
         // the teardown (mirrors performGuardedSelfReconnectTeardown). There is NO reinstatement — a
         // lost fence simply does not cancel; the store surrender stays cleared and the next
         // satisfied path change finishes the recovery with a plain restart (round 10).
-        let cancelIndex = try XCTUnwrap(recovery.range(of: "cancelTunnelWithError(nil)")).lowerBound
+        let cancelIndex = try XCTUnwrap(recovery.range(of: "commitModeTransition(.restoreChain, generation: generation)")).lowerBound
         let beforeCancel = String(recovery[..<cancelIndex])
         let restartGate = try XCTUnwrap(
             beforeCancel.range(of: "guard outcome == .restart else"),
@@ -294,7 +294,8 @@ final class ChainedSurrenderAutoRecoverySourceTests: XCTestCase {
         // round 17).
         XCTAssertTrue(
             finalFence.contains("guard self.chainedRecoveryCancelIssuedGeneration != generation else")
-                && finalFence.contains("self.chainedRecoveryCancelIssuedGeneration = generation"),
+                && recovery[cancelIndex...].contains("self.chainedRecoveryCancelIssuedGeneration = generation")
+                && recovery.contains("if !committed && self.committedRecoveryGeneration != generation"),
             "the final cancel must record + gate on chainedRecoveryCancelIssuedGeneration so one "
                 + "generation is cancelled at most once")
         // Inside the turn, the lifecycle AND path are read DIRECTLY (we are on their confinement),
@@ -319,17 +320,17 @@ final class ChainedSurrenderAutoRecoverySourceTests: XCTestCase {
         // to unsatisfied must not spend an attempt + cancel into a dead path (Codex, PR #569).
         XCTAssertTrue(
             recovery.contains(
-                "isStillWanted: { self.chainedAutoRecoveryRemainsViable(generation: generation, pathEpoch: pathEpoch) }"),
+                "isStillWanted: { self.chainedAutoRecoveryRemainsViable(stamp) }"),
             "the recovery write must be fenced on the lifecycle AND a still-satisfied path")
         // Viability revalidates the freshest delivered path (like the self-reconnect teardown),
         // not just the lifecycle generation.
         let viable = try sourceBlock(
             in: source,
-            startingAt: "private func chainedAutoRecoveryRemainsViable(generation: UInt64, pathEpoch: UInt64) -> Bool {",
+            startingAt: "private func chainedAutoRecoveryRemainsViable(_ stamp: EvidenceStamp) -> Bool {",
             endingBefore: "func attemptChainedSurrenderAutoRecoveryIfNeeded(")
         XCTAssertTrue(
             viable.contains("latestMonitoredPathIsSatisfied")
-                && viable.contains("generation == tunnelLifecycleGeneration"),
+                && viable.contains("stamp.isCurrent(against: self.liveEvidenceStamp)"),
             "recovery viability must require BOTH the current lifecycle and a satisfied path")
         // Only a NETWORK-TRANSIENT surrender (budgetExhausted) is auto-recovered — a fault a path
         // change cannot clear (engine/contract/clock) must be left surrendered (Codex, PR #569).
@@ -390,6 +391,71 @@ final class ChainedSurrenderAutoRecoverySourceTests: XCTestCase {
         XCTAssertTrue(
             source.contains("self.latchedSurrenderIsRecoverable = surrenderIsRecoverable"),
             "and latched from that parameter, atomically with the refusal it qualifies")
+    }
+
+    /// Socket evidence comes before the store, which spends an epoch and clears the surrender
+    /// in one transaction. A decline must leave both as they were.
+    func testTheSocketIsProbedBeforeTheStoreSpendsAnEpoch() throws {
+        let source = try readPacketTunnelProviderSource()
+        let recovery = try sourceBlock(
+            in: source,
+            startingAt: "private func attemptChainedSurrenderAutoRecoveryIfNeeded(completeAbortedOnly: Bool = false) -> Bool {",
+            endingBefore: "func retryDeferredRecoveryIfNeeded()")
+        let hold = try XCTUnwrap(recovery.range(
+            of: "guard !chainedSocketReadinessRetry.holds(generation: generation, now: Self.chainedSocketRetryClock()) else {"))
+        XCTAssertEqual(
+            recovery.components(separatedBy: "chainedSocketReadinessRetry.noteDeferredAsk(generation: generation, completeAbortedOnly: completeAbortedOnly)").count, 3,
+            "an ask refused by the backoff or coalesced behind a running task must stay owed")
+        XCTAssertTrue(recovery.contains("if chainedAutoRecoveryInFlightGeneration == generation {\n            chainedSocketReadinessRetry.noteDeferredAsk("))
+        XCTAssertTrue(recovery.contains("let probeResetSerial = chainedSocketReadinessRetry.resetSerial\n"),
+            "the reset serial is read on the DNS queue before the probe leaves it")
+        let marker = try XCTUnwrap(recovery.range(of: "chainedAutoRecoveryInFlightGeneration = generation\n"))
+        let probe = try XCTUnwrap(recovery.range(of: "let readiness = self.probeChainedSocketReadiness(on: probeInterface)"))
+        let gate = try XCTUnwrap(recovery.range(
+            of: "guard self.noteChainedSocketReadiness(readiness, generation: generation,"))
+        XCTAssertTrue(recovery.contains("completeAbortedOnly: completeAbortedOnly, probedAtResetSerial: probeResetSerial) else { return }"))
+        let store = try XCTUnwrap(recovery.range(of: "store.recordSurrenderAutoRecovery("))
+        XCTAssertLessThan(hold.lowerBound, marker.lowerBound, "a held attempt must not claim the in-flight marker")
+        XCTAssertLessThan(marker.lowerBound, probe.lowerBound, "the probe runs under the coalescing marker")
+        XCTAssertLessThan(probe.lowerBound, gate.lowerBound)
+        XCTAssertLessThan(gate.lowerBound, store.lowerBound, "the store must not be read before the socket is known")
+
+        let note = try sourceBlock(
+            in: source,
+            startingAt: "private func noteChainedSocketReadiness(",
+            endingBefore: "/// Runs at a recovery task's completion")
+        let backoff = try XCTUnwrap(note.range(of: "self.chainedSocketReadinessRetry.noteProbeOutcome("))
+        let release = try XCTUnwrap(note.range(of: "clearChainedAutoRecoveryInFlight(generation: generation)"))
+        XCTAssertLessThan(backoff.lowerBound, release.lowerBound,
+            "the backoff is queued before the marker release, so the handoff pump it wakes sees the hold")
+        XCTAssertTrue(note.contains("guard permits else {"))
+        XCTAssertTrue(note.contains("completeAbortedOnly: completeAbortedOnly, probedAtResetSerial: probedAtResetSerial)"))
+        XCTAssertFalse(note.contains("chainedSocketReadinessRetry.reset()"),
+            "what an outcome leaves owed is the retry value's decision, not the provider's")
+
+        let probeBlock = try sourceBlock(
+            in: source,
+            startingAt: "private func probeChainedSocketReadiness(",
+            endingBefore: "private func noteChainedSocketReadiness(")
+        XCTAssertTrue(probeBlock.contains("dispatchPrecondition(condition: .notOnQueue(dnsStateQueue))"),
+            "the probe blocks its caller and must never run on the DNS queue (INV-QUEUE-1)")
+        XCTAssertFalse(probeBlock.contains("loadPrivateKey") || probeBlock.contains("evaluateChainedUpstreamReadiness"),
+            "opening a socket needs the endpoint, not the key")
+    }
+
+    /// A decline spends nothing, so it must leave a retry owner, and a real route change must
+    /// not wait for it.
+    func testADeclinedProbeIsRetriedFromTheHeartbeat() throws {
+        let source = try readPacketTunnelProviderSource()
+        let retry = try sourceBlock(
+            in: source,
+            startingAt: "func retryDeferredRecoveryIfNeeded() {",
+            endingBefore: "private static func chainedSocketRetryClock()")
+        XCTAssertTrue(retry.contains("} else if let completeAbortedOnly = chainedSocketReadinessRetry.dueRetryIsCompleteAbortedOnly("))
+        XCTAssertTrue(retry.contains("attemptChainedSurrenderAutoRecoveryIfNeeded(completeAbortedOnly: completeAbortedOnly)\n        }\n    }"),
+            "the retry must not widen a complete-only ask into a full recovery")
+        XCTAssertTrue(source.contains("if !PathScopedEvidence.socketReadinessRetry.survives(change) {\n"
+            + "                    self.chainedSocketReadinessRetry.reset()"))
     }
 
 }

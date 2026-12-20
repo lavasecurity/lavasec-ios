@@ -194,6 +194,10 @@ extension AppViewModel {
                 "compiledRuleCount": "\(compiledRuleCount)"
             ])
             #endif
+        } catch ProtectionLifecycleExecution.Failure.backgroundExecutionUnavailable {
+            // Retry the full preparation with a fresh generation check after suspension.
+            logVPNDebugEvent("launch-snapshot-reconcile-deferred")
+            scheduleFailClosedReconcileRetryIfNeeded()
         } catch is SharedFilterStatePersistence.StaleBaseGenerationError {
             // A generation bump may be a completed switch OR a library-only edit with
             // no replacement artifact/marker. Reload before any retry so both cases keep

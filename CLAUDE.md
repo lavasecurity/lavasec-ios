@@ -23,6 +23,10 @@ DNS resolution is layered into three tiers — T0 the chained upstream's own `DN
 resolver the user selected, T2 their selected fallback. That scaffold is canonical: express new
 resolver behaviour as a rule about a tier rather than a new policy type beside them, and read
 `docs/architecture/dns-tiers.md` before touching resolver selection, ordering, or egress.
+For connectivity, read `docs/architecture/connectivity-recovery.md`. Change diagnosis and
+recovery in `ConnectivityHealthSupervisor.decide` only. Extend the facts or specialist
+executors as needed. Keep all provider recovery cancellation in `commitRecovery` and
+all presentation and manual eligibility on the shared provider publication.
 Executable package tests live in `Tests/LavaSecCoreTests/`. `Shared/` files are
 compiled into multiple targets by pbxproj membership. The pbxproj is GENERATED: edit
 `project.yml` and run `xcodegen generate`, never the pbxproj itself

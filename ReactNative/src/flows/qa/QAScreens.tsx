@@ -55,7 +55,13 @@ export function QAScreen({state,port}:{state:QAState;port:QAPort}){
   return <QAPage port={port} spacing={22}>
     <Info title="Test Lava on this device" description="Prepare test settings, check app features, and run guided network checks." icon="checklist"/>
     {port.searchField?port.searchField(searchProps):<Search {...searchProps}/>}
-    {state.sections.map(section=><Section key={section.title} title={section.title}><Group dividerInset={50}>{section.rows.map(row=><QARowView key={row.id} row={row} port={port} onPress={()=>port.send({action:'row',row:row.id})}/>)}</Group></Section>)}
+    {state.sections.map(section=><Section key={section.title} title={section.title}><Group dividerInset={50}>{section.rows.map(row=>row.switchValue!==undefined
+      ? <View key={row.id} style={{padding:foundation.row.horizontalInset,gap:foundation.space.sm}}>
+          <FlowConsentToggle title={row.title} value={row.switchValue} disabled={row.disabled} testID={`qa.${row.id}`}
+            labelColor={port.labelColor??colors.primaryText} onChange={value=>port.send({action:'row',row:row.id,value})}/>
+          <Copy role="supporting" verbatim>{row.subtitle}</Copy>
+        </View>
+      : <QARowView key={row.id} row={row} port={port} onPress={()=>port.send({action:'row',row:row.id})}/>)}</Group></Section>)}
     {!state.sections.length&&!state.formsVisible&&<View style={styles.empty}><Copy role="row">No matching checks</Copy></View>}
     <View testID="qa.forms" style={state.formsVisible?undefined:{height:0,overflow:'hidden',opacity:0}} pointerEvents={state.formsVisible?'auto':'none'} accessibilityElementsHidden={!state.formsVisible}>
       <View style={{gap:22}}>

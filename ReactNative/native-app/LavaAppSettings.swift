@@ -321,9 +321,6 @@ extension LavaAppBridge {
             guard security.viewAuthenticationRevision == revision, !Task.isCancelled else { throw CommandError("Authentication cancelled.") }
             await security.setBiometricEnabled(enabled)
             guard security.isBiometricEnabled == enabled else { throw CommandError(security.statusMessage ?? "Authentication settings could not be updated.") }
-        case "backup.automatic":
-            guard model.account.isAccountSignedIn, model.backup.isEncryptedBackupConfigured else { throw CommandError("Sign in to change encrypted backup settings.") }
-            model.backup.setAutomaticBackupEnabled(try boolean())
         case "dnsPatchProvider": try await updateManagedDNSPatch(create: true, selectedProviderID: try string())
         case "dnsPatchSetup": try await updateManagedDNSPatch(create: true)
         case "dnsPatchCheck": await refreshManagedDNSPatch()

@@ -192,7 +192,7 @@ tests = r'''
             let s = Subject(); let result = await s.applyImportedShareableConfiguration(imported)
             expect(result.count == 7, "normal publication returns imported count")
             expect(s.writtenPairs == 1 && s.diskLibrary.filters["A"]!.value == 7, "normal publication saves once")
-            expect(s.catalogApplies == 1 && s.backup.schedules == 1 && s.notifications == 1 && s.restores == 1, "normal successful tail remains intact")
+            expect(s.catalogApplies == 1 && s.backup.schedules == 0 && s.notifications == 1 && s.restores == 1, "normal successful tail remains intact")
         }
         // 2. Focus writes B only after loading the already-imported saved library.
         do {

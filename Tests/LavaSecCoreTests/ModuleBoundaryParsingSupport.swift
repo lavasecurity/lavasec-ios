@@ -25,9 +25,7 @@ struct YAMLBoundaryParser {
         "LavaSecAppServices",
         "LavaSecCore",
     ]
-    private static let approvedRemotePackageProducts: [String: Set<String>] = [
-        "LavaSec": ["GoogleSignIn/GoogleSignIn"],
-    ]
+    private static let approvedRemotePackageProducts: [String: Set<String>] = [:]
     private static let approvedScalarOptions = [
         "defaultConfig": "Release",
         "developmentLanguage": "en",

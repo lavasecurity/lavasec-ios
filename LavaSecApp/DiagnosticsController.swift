@@ -318,6 +318,9 @@ final class DiagnosticsController: ObservableObject {
     /// to the user — e.g. a VoiceOver announcement — must gate on this result, not assume success.
     @discardableResult
     func clearDomainHistory() -> Bool {
+        #if LAVA_QA_TOOLS && LAVA_REACT_NATIVE
+        QADailyLogs.shared.discardPending()
+        #endif
         // One timestamp for both the store's applied-marker and the control request, so
         // the tunnel's force-apply gate reads `requestedAt > marker` = false (PST-1).
         let clearedAt = Date()
@@ -349,6 +352,9 @@ final class DiagnosticsController: ObservableObject {
     /// Returns whether the clear durably persisted (see `clearDomainHistory`).
     @discardableResult
     func clearLocalFilteringCounts() -> Bool {
+        #if LAVA_QA_TOOLS && LAVA_REACT_NATIVE
+        QADailyLogs.shared.discardPending()
+        #endif
         let clearedAt = Date()
         diagnostics.clearFilteringCounts(startedAt: clearedAt)
 
@@ -376,6 +382,9 @@ final class DiagnosticsController: ObservableObject {
     /// Returns whether the primary diagnostics clear durably persisted (see `clearDomainHistory`).
     @discardableResult
     func clearAllLocalLogs() -> Bool {
+        #if LAVA_QA_TOOLS && LAVA_REACT_NATIVE
+        QADailyLogs.shared.discardPending()
+        #endif
         let clearedAt = Date()
         diagnostics.clearFilteringCounts(startedAt: clearedAt)
         diagnostics.clearDomainHistory(clearedAt: clearedAt)
@@ -897,6 +906,15 @@ final class DiagnosticsController: ObservableObject {
         }
     }
 
+    #if LAVA_QA_TOOLS && LAVA_REACT_NATIVE
+    static func attestQAArchive(_ request: URLRequest, bodyHash: Data) async throws -> URLRequest {
+        let proof = try await acquireAppAttestation(bodyHash: bodyHash)
+        var signed = request
+        proof.apply(to: &signed)
+        return signed
+    }
+    #endif
+
     private static let appAttestChallengeTimeout: TimeInterval = 3
 
     // The App Attest challenge is a globally-shared, stateless HMAC token: the SAME worker
@@ -951,18 +969,16 @@ final class DiagnosticsController: ObservableObject {
 
     // MARK: - Device debug-log reads & diagnostics persistence plumbing
 
-    // The local export carries far more debug-log history than the Feedback
-    // report (which caps at 40 to bound its upload payload): the export is a
-    // local, user-controlled diagnostic file, so a deep trace is the point.
-    // Same redaction (BugReportDebugLogEntry keeps only allowlisted detail keys).
-    // Internal (not private): the hub's makeLocalLogExportArchive — the export
-    // assembly that stayed hub-side — calls it for the debug-log slice this
-    // controller owns.
-    func loadDeviceDebugLogEntriesForExport() -> [BugReportDebugLogEntry] {
-        BugReportDebugLogEntry.parseJSONLines(
-            concatenating: deviceDebugLogGenerations(),
-            limit: 5_000
-        )
+    // The local export carries every retained debug-log line: the current file and the one
+    // rotated generation, up to two 8 MB files. The Feedback report still caps at 40 to bound
+    // its upload payload. A fixed 5,000-entry export window covered about five hours of a
+    // 2.3.1 RC11 QA phone and cut off the incident it was exported for, while the device still
+    // held the earlier lines. This returns raw bytes only: the caller parses them off the main
+    // actor with the same redaction (BugReportDebugLogEntry keeps only allowlisted detail keys).
+    // Internal (not private): the hub's makeLocalLogExportArchive — the export assembly that
+    // stayed hub-side — calls it for the debug-log slice this controller owns.
+    func loadDeviceDebugLogGenerationsForExport() -> [Data] {
+        deviceDebugLogGenerations()
     }
 
     // The 8 MB rotation boundary can land between an incident and the report/export
@@ -1136,7 +1152,8 @@ final class DiagnosticsController: ObservableObject {
             id: stableEventID(forRowID: entry.id),
             timestamp: entry.timestamp,
             domain: entry.domain,
-            decision: entry.decision
+            decision: entry.decision,
+            reply: entry.reply
         )
     }
 

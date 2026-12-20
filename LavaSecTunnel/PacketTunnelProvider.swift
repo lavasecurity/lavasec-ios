@@ -441,6 +441,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     var resolverReplayClients: [PendingDNSResponse] = []
     var resolverReplayBytes = 0
     var resolverReplayScheduled = false
+    var resolverReplayWake: DispatchWorkItem?
+    var resolverReplayWakeDeadline: ContinuousClock.Instant?
+    var resolverReplayWindow = ResolverReplayWindow()
+    var lastAppliedRouteEpoch: Int?
     let inFlightQueryCoalescer = InFlightDNSQueryCoalescer<PendingDNSResponse>()
     // Transient-bootstrap wait STATE machine extracted to TransientBootstrapDNSWait
     // (Phase E2). The INV-DNS-2 bounds (64-deep / 4 s) and the generation/expired-
@@ -502,6 +506,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     var internetPathHealthMonitor = InternetPathHealthMonitor()
     var internetPathProbe: InternetPathProbe?
     var internetPathProbeInterface: NWInterface?
+    #if LAVA_QA_TOOLS
+    // Confined to dnsStateQueue. Never consumed by the health or routing policies.
+    var cellularComparison: QACellularRouteComparison?
+    var qaVerifiedFamily = "unknown"
+    var qaWakeTime: TimeInterval?
+    var qaPathTime: TimeInterval?
+    #endif
     // Only a real interface/status transition followed by a masked, exhausted reread
     // can make an earlier capture eligible for repair based on local route errors.
     var lastPhysicalDNSHandoffEpoch: Int?
@@ -935,6 +946,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// genuine startup surrender), and a later satisfied-update refusal retries the full recovery.
     var chainedRecoveryCapacityWaitingGeneration: UInt64?
     var chainedRecoveryCapacityWaitingCompleteAbortedOnly = false
+    /// Backoff after a surrender recovery was declined because the chain's socket would not
+    /// come up. dnsStateQueue-confined; the heartbeat retries it and a real route change resets it.
+    var chainedSocketReadinessRetry = ChainedSocketReadinessRetry()
     /// When the last settings post happened, on the MONOTONIC clock — never the wall clock.
     ///
     /// `nil` until the first post, which reads as an infinite elapsed interval — the first post of
@@ -1106,6 +1120,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     // the attempt history is persisted (the cancel kills this process) for the
     // cross-restart backoff in TunnelSelfReconnectPolicy.
     var hasRequestedSelfReconnect = false
+    var recoveryScopeID = UUID()
+    var tunnelAnswerContext: TunnelDNSContext?
+    // When a path callback left the T0 answer in use but unproven. The tree orders the check
+    // and bounds the wait; a T0 answer, an unanswered check or retirement clears it (INV-PATH-1).
+    var tunnelAnswerProbationSince: Date?
+    var tunnelVerification = TunnelDNSVerification()
+    var dnsServiceEvidence: DNSServiceEvidence = .checking {
+        didSet {
+            if oldValue != dnsServiceEvidence { recoveryScopeID = UUID() }
+            if !dnsServiceEvidence.isTunnelAnswer {
+                tunnelAnswerContext = nil
+                // A route change, reset or lifecycle end retired the answer with its probation.
+                // Log it so every begin line in an export has an end line.
+                if tunnelAnswerProbationSince != nil {
+                    tunnelAnswerProbationSince = nil
+                    LavaSecDeviceDebugLog.append(component: "tunnel", event: "tunnel-answer-probation",
+                        details: ["phase": "end", "outcome": "retired"])
+                }
+            }
+        }
+    }
+    var committedRecoveryGeneration: UInt64?
+    var pendingRecoveryTransition: ConnectivityRecovery.Transition?
+
     // Dedup state for the self-reconnect-suppressed device-log line. A persistent
     // wedge re-evaluates the policy on every failed query/tick, which previously
     // logged a suppressed line each time (hundreds per wedge), churning the size-

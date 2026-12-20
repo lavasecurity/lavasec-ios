@@ -581,7 +581,11 @@ public final class ChainedOutageDriver: @unchecked Sendable {
     /// `dnsStateQueue` asynchronously, per `INV-QUEUE-1`. Idempotent by design — a redundant
     /// assignment costs one no-op mirror pass, and the mirror persists only when a value moved.
     private var runner: ChainedSessionDriving? {
-        didSet { onRunnerChanged?() }
+        didSet {
+            // The new runner cannot inherit the old session before its generation advances.
+            setDNSIdentity(transport: nil)
+            onRunnerChanged?()
+        }
     }
     private var nextSerial: UInt64 = 0
     private var hasSurrendered = false
@@ -672,6 +676,9 @@ public final class ChainedOutageDriver: @unchecked Sendable {
     /// is the wrong lifetime for failure evidence, and the tick that pulls it stops during
     /// retry delays.
     private var firstUnansweredTunnelDNSAtSeconds: Int?
+    // Retries within one observation epoch must not accept an earlier worker's completion.
+    private var nextDNSCheckSerial: UInt64 = 0
+    private var claimedDNSCheck: UInt64?
     /// Distinct query names (opaque keys) seen failing in the current accumulation.
     ///
     /// The declaration requires at least two, and that floor is the founder's trap defence
@@ -716,7 +723,12 @@ public final class ChainedOutageDriver: @unchecked Sendable {
     /// "every producer defines the observation that disarms it". Survives path transitions
     /// while the outage is open — a roam does not make a dead resolver less dead — and
     /// clears with the outage, on a served answer, or on a paired wake's refund.
-    private var outageHeldByTunnelDNS = false
+    private var outageHeldByTunnelDNS = false {
+        didSet { if !outageHeldByTunnelDNS { dnsOutageOrigin = nil } }
+    }
+    // The declaring lookup can finish its physical backup after the driver has
+    // already retired its T0 runner. Only this hold can accept that final credit.
+    private var dnsOutageOrigin: (session: UInt64, transport: UInt64, epoch: UInt64)?
     /// When the user's current run of unanswered general (non-DNS) demand began — with no byte
     /// forwarded and no lapse in the asking since. `nil` when the user is not currently asking.
     ///
@@ -761,7 +773,28 @@ public final class ChainedOutageDriver: @unchecked Sendable {
     /// Bumped whenever a NEW runner (a new engine session) is adopted or rebuilt, so a data-path
     /// byte sample can be tagged with the session it came from. The engine's byte totals reset with
     /// the session, and differencing across that boundary would report a bogus window (Codex, PR #554).
-    private var sessionGeneration: UInt64 = 0
+    private var sessionGeneration: UInt64 = 0 {
+        didSet { setDNSIdentity(transport: runner?.sampleStatistics()?.transportGeneration) }
+    }
+
+    // Never synchronize the DNS state queue with the engine per query. Publish just the
+    // identity at its mutation sites. The lock never spans engine work or a callback.
+    private let dnsIdentityLock = NSLock()
+    private var dnsIdentity: (session: UInt64, transport: UInt64, epoch: UInt64)?
+
+    private func setDNSIdentity(transport: UInt64?) {
+        engineQueue.requireOnQueue()
+        dnsIdentityLock.withLock {
+            dnsIdentity = transport.map { (sessionGeneration, $0, verificationEpoch) }
+        }
+    }
+
+    /// The same live, queue-independent stamp at query admission and result delivery.
+    public func dnsContext(provider: String) -> TunnelDNSContext? {
+        let identity = dnsIdentityLock.withLock { dnsIdentity }
+        return TunnelDNSContext(provider: provider, session: identity?.session,
+                                transport: identity?.transport, epoch: identity?.epoch)
+    }
     /// Session ends that arrived while one was already being processed.
     ///
     /// A FIFO carrying the CAUSE, not a boolean. `perform` is reachable from inside two loops
@@ -1415,7 +1448,9 @@ public final class ChainedOutageDriver: @unchecked Sendable {
     private func invalidateVerificationEvidenceAfterDrain() {
         setupRequiresPostWakePeerEvidence = true
         verificationEpoch &+= 1
-        if let stats = runner?.sampleStatistics() {
+        let boundary = runner?.sampleStatistics()
+        setDNSIdentity(transport: boundary?.transportGeneration)
+        if let stats = boundary {
             verificationForwardingBaseline = (
                 sessionGeneration, stats.transportGeneration, stats.forwardedNonDNSByteCount)
             unavailableWakeBaselineSession = nil
@@ -1517,7 +1552,13 @@ public final class ChainedOutageDriver: @unchecked Sendable {
             return false
         }
 
-        switch runner.adoptChannel(replacement) {
+        let adoption = runner.adoptChannel(replacement)
+        // Inline channel completion can end the session inside adoptChannel. Its end
+        // handler already owns recovery. Do not publish or arm a timer for a dead runner.
+        guard self.runner === runner, !isRetired, !hasSurrendered else { return true }
+        // A stacked adoption may change one channel even if its sibling refuses.
+        setDNSIdentity(transport: runner.sampleStatistics()?.transportGeneration)
+        switch adoption {
         case .rebound:
             counters.rebindCount += 1
             // Fresh rebind: restore this confirmation's one-retry budget.
@@ -1665,7 +1706,7 @@ public final class ChainedOutageDriver: @unchecked Sendable {
     /// refunds no budget, ends no link outage, and sets no liveness credit. It says one thing —
     /// the user was not blackholed — and that is exactly the premise the tunnel-DNS hold rests on.
     /// pinned: ChainedOutageDriverTests.testARungRescueDisarmsTheTunnelDNSCauseWithoutClaimingTheTunnelWorks
-    public func reportTierOneRungRescue() {
+    public func reportTierOneRungRescue(ifCurrent context: TunnelDNSContext? = nil) {
         // Same producer-door contract as `reportTunnelDNSObservation`: callable from any queue,
         // enqueued rather than run, never load-bearing for the answer the caller already has.
         //
@@ -1678,7 +1719,15 @@ public final class ChainedOutageDriver: @unchecked Sendable {
         // happens (the ordering hazard `testAPreemptedProducerCannotReorderObservations` records).
         observationSubmission.lock()
         engineQueue.enqueue { [weak self] in
-            self?.handleTierOneRungRescueOnQueue()
+            guard let self else { return }
+            if let context, self.dnsContext(provider: context.provider) != context {
+                // A delivered physical answer can disarm the DNS hold that retired
+                // its own runner. It cannot certify the replacement or a link outage.
+                guard self.outageHeldByTunnelDNS, let origin = self.dnsOutageOrigin,
+                      context == TunnelDNSContext(provider: context.provider, session: origin.session,
+                                                  transport: origin.transport, epoch: origin.epoch) else { return }
+            }
+            self.handleTierOneRungRescueOnQueue()
         }
         observationSubmission.unlock()
     }
@@ -1782,6 +1831,47 @@ public final class ChainedOutageDriver: @unchecked Sendable {
                 observation, atSeconds: observedAtSeconds, epoch: epoch)
         }
         observationSubmission.unlock()
+    }
+
+    /// Authorizes one in-tunnel canary when real, diverse demand has stopped short of
+    /// the threshold. Time alone cannot declare an outage or supply the second name.
+    public func claimTunnelDNSCheck() -> UInt64? {
+        engineQueue.run {
+            guard !self.hasSurrendered, !self.isQuiesced, self.runner != nil,
+                  !self.supervisor.isTimingAnOutage, self.claimedDNSCheck == nil,
+                  self.tunnelDNSDeclarationCount < Self.maximumTunnelDNSOutagesPerLifecycle,
+                  self.unansweredTunnelDNSNameKeys.count >= 2,
+                  let first = self.firstUnansweredTunnelDNSAtSeconds,
+                  self.clock.nowSeconds() - first >= Self.tunnelDNSUnservedThresholdSeconds else { return nil }
+            self.nextDNSCheckSerial &+= 1
+            self.claimedDNSCheck = self.nextDNSCheckSerial
+            return self.nextDNSCheckSerial
+        }
+    }
+
+    /// Releases a rejected, expired or unobserved check without fabricating an outcome.
+    public func abandonTunnelDNSCheck(_ token: UInt64) {
+        engineQueue.enqueue { [weak self] in
+            guard let self, self.claimedDNSCheck == token else { return }
+            self.claimedDNSCheck = nil
+        }
+    }
+
+    /// Called from the resolver worker. A path change, rescue or reply retires the
+    /// window. Reuse a client key so the canary never contributes domain diversity.
+    @discardableResult
+    public func finishTunnelDNSCheck(_ token: UInt64, answered: Bool) -> Bool {
+        engineQueue.run {
+            // clearTunnelDNSAccumulationOnQueue retires this claim with its epoch.
+            guard self.claimedDNSCheck == token else { return false }
+            self.claimedDNSCheck = nil
+            guard !self.hasSurrendered, !self.isQuiesced, self.runner != nil,
+                  !self.supervisor.isTimingAnOutage,
+                  let key = self.unansweredTunnelDNSNameKeys.first else { return false }
+            self.handleTunnelDNSObservationOnQueue(answered ? .answered : .unanswered(nameKey: key),
+                atSeconds: self.clock.nowSeconds(), epoch: self.observationEpoch)
+            return true
+        }
     }
 
     private func handleTunnelDNSObservationOnQueue(
@@ -1901,6 +1991,7 @@ public final class ChainedOutageDriver: @unchecked Sendable {
             else { return }
             counters.tunnelDNSOutageCount += 1
             tunnelDNSDeclarationCount += 1
+            dnsOutageOrigin = dnsIdentityLock.withLock { dnsIdentity }
             outageHeldByTunnelDNS = true
             beginOutage(atSeconds: now)
         }
@@ -1985,14 +2076,27 @@ public final class ChainedOutageDriver: @unchecked Sendable {
         if isRetired || hasSurrendered { return .retired }
         if isSuspended { return .suspended }
         if isOffline { return .offline }
-        if isQuiesced || runner == nil || unavailableWakeBaselineSession == sessionGeneration || supervisor.isTimingAnOutage
-            || rebindConfirmation != nil || settledPathRecovery != nil { return .recovering }
-        if setupRequiresPostWakePeerEvidence { return .revalidating }
+        if isQuiesced || runner == nil || unavailableWakeBaselineSession == sessionGeneration
+            || supervisor.isTimingAnOutage { return .recovering }
+        // A pending rebind or settle window moves a live session onto the new path. It is not an
+        // outage until the outage clock runs, so it reports the same neutral condition as a wake
+        // awaiting peer evidence. Field evidence: three interface switches each answered tunnel DNS
+        // within 1.3 s with nothing unanswered, and each was published as VPN recovery
+        // (lavasec-infra plans/2026-12-18-ios-connectivity-recovery-tree-hardening-plan.md, defect 10).
+        // An unconfirmed rebind starts the outage clock and reports `.recovering` from then.
+        // pinned: ChainedOutageDriverTests.testPendingRebindOnLiveSessionRevalidatesUntilTheOutageClockRuns
+        if rebindConfirmation != nil || settledPathRecovery != nil || setupRequiresPostWakePeerEvidence {
+            return .revalidating
+        }
         return .normal
     }
 
     private func sampleStatisticsOnQueue() -> ChainedRunnerStatistics? {
-        guard var stats = runner?.sampleStatistics() else { return nil }
+        guard var stats = runner?.sampleStatistics() else {
+            setDNSIdentity(transport: nil)
+            return nil
+        }
+        setDNSIdentity(transport: stats.transportGeneration)
         stats.sessionGeneration = sessionGeneration
         stats.verificationEpoch = verificationEpoch
         stats.runtimeCondition = runtimeConditionOnQueue
@@ -2329,6 +2433,8 @@ public final class ChainedOutageDriver: @unchecked Sendable {
     private func clearTunnelDNSAccumulationOnQueue() {
         engineQueue.requireOnQueue()
         firstUnansweredTunnelDNSAtSeconds = nil
+        dnsOutageOrigin = nil
+        claimedDNSCheck = nil
         unansweredTunnelDNSNameKeys.removeAll()
         // Counted HERE, in the one function that retires, so the tally cannot drift from the
         // epoch it is counting. It is the observable for "exactly once per event" — a property

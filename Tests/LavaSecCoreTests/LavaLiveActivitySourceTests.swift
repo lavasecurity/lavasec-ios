@@ -674,7 +674,7 @@ final class LavaLiveActivitySourceTests: XCTestCase {
         // before the work begins. The claim returns the exact deadline it stored so
         // the slot can be released by compare-and-set (a stale restart can't clear a
         // newer tap's lease).
-        XCTAssertTrue(performBlock.contains("guard let claimedRestart = try await claimRestartInFlight(window: Self.restartingStaleWindow) else"))
+        XCTAssertTrue(performBlock.contains("guard let claimedRestart = try await claimRestartInFlight(window: Self.restartingStaleWindow, grant: grant) else"))
         XCTAssertFalse(
             performBlock.contains("let now = Date()"),
             "Production restart claims must sample time only after acquiring the cross-process lock."
@@ -683,7 +683,7 @@ final class LavaLiveActivitySourceTests: XCTestCase {
         let claimIdx = try XCTUnwrap(performBlock.range(of: "claimRestartInFlight(window:")?.lowerBound)
         let restartingIdx = try XCTUnwrap(performBlock.range(of: "protectionState: .restarting")?.lowerBound)
         let runIdx = try XCTUnwrap(
-            performBlock.range(of: "runTunnelRestart(lifecycleLease: claimedRestart.lifecycleLease)")?.lowerBound
+            performBlock.range(of: "runTunnelRestart(lifecycleLease: claimedRestart.lifecycleLease, grant: grant)")?.lowerBound
         )
         XCTAssertLessThan(claimIdx, restartingIdx, "The in-flight slot must be claimed before showing restarting.")
         XCTAssertLessThan(restartingIdx, runIdx, "Restarting feedback must show before the restart work starts.")
@@ -777,7 +777,7 @@ final class LavaLiveActivitySourceTests: XCTestCase {
 
         XCTAssertTrue(perform.contains("claimedRestart.lifecycleLease"))
         XCTAssertTrue(perform.contains("startProtectionLifecycleLeaseRenewal"))
-        XCTAssertTrue(perform.contains("runTunnelRestart(lifecycleLease: claimedRestart.lifecycleLease)"))
+        XCTAssertTrue(perform.contains("runTunnelRestart(lifecycleLease: claimedRestart.lifecycleLease, grant: grant)"))
         XCTAssertTrue(commandService.contains("ProtectionLifecycleLeaseStore("))
         XCTAssertTrue(commandService.contains("claimExplicitRestart("))
         XCTAssertTrue(commandService.contains("claimAutomaticRestore("))

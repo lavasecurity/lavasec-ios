@@ -108,15 +108,14 @@ struct LavaGuardProgress: Codable, Equatable { var total = 0 }
 struct SudokuGameState: Codable, Equatable { let board: Int }
 struct Configuration { var keepLavaGuardProgress = true }
 enum NEVPNStatus { case invalid, connected }
-@MainActor final class BackupSubject {
-    var preferenceLoads = 0, envelopeLoads = 0
-    func loadAutomaticBackupPreference() { preferenceLoads += 1 }
-    func loadEncryptedBackupState() { envelopeLoads += 1 }
+@MainActor enum LegacyAccountCleanup {
+    static var calls = 0
+    static func retireSessions() { calls += 1 }
 }
 @MainActor final class AppSubject {
     var isHeadless = false, sharedStateUnavailableAtLoad = false
     var protectedPreferenceRecovery = ProtectedPreferenceRecovery()
-    let defaults = TestDefaults(), customization = CustomizationSubject(), backup = BackupSubject()
+    let defaults = TestDefaults(), customization = CustomizationSubject()
     let lavaGuardProgressDefaultsKeyName = "progress", sudokuGameStateDefaultsKeyName = "sudoku"
     var configuration = Configuration(), lavaGuardProgress = LavaGuardProgress()
     var sudokuGameState: SudokuGameState?
@@ -152,7 +151,7 @@ tests = r'''
               && app.defaults.values["sudoku"] as? Data == boardData,
               "locked progress/game work preserves both saved records")
         app.loadProtectedPreferencesIfAvailable()
-        check(!app.protectedPreferenceRecovery.hasLoaded && app.backup.preferenceLoads == 0,
+        check(!app.protectedPreferenceRecovery.hasLoaded && LegacyAccountCleanup.calls == 0,
               "locked startup leaves preference recovery pending")
 
         let custom = CustomizationSubject(); custom.seed()
@@ -177,8 +176,8 @@ tests = r'''
               && app.sudokuGameState?.board == 73, "unlock rehydrates existing progress and game")
         check(app.customization.lavaGuardLook == .custom && app.customization.usesLiveActivities,
               "independent preference recovery runs even with readable control-plane state")
-        check(app.backup.preferenceLoads == 1 && app.backup.envelopeLoads == 1,
-              "unlock retries both backup startup projections")
+        check(LegacyAccountCleanup.calls == 1,
+              "session cleanup waits for protected data")
         check(app.activityReconciles == 1 && app.usageRefreshes == 1 && app.diagnosticRefreshes == 1,
               "unlock reconciles dependent effects only after the saved preferences load")
         app.lavaGuardProgress = LavaGuardProgress(total: 90)
@@ -196,7 +195,7 @@ tests = r'''
         headless.loadProtectedPreferencesIfAvailable()
         headless.persistLavaGuardProgress()
         check(headless.defaults.reads == 0 && headless.defaults.writes == 0
-              && headless.backup.preferenceLoads == 0 && headless.customization.defaults.writes == 0,
+              && LegacyAccountCleanup.calls == 1 && headless.customization.defaults.writes == 0,
               "headless refresh never loads or writes protected preferences")
         let disabled = AppSubject(); try disabled.seed(); disabled.configuration.keepLavaGuardProgress = false
         disabled.loadProtectedPreferencesIfAvailable()

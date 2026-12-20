@@ -85,7 +85,7 @@ extension PacketTunnelProvider {
             ),
             let noData = try? DNSMessage.emptyResponse(for: request.dnsPayload, question: question) {
             recordChainedAAAANoDataIfQA(domain: question.domain)
-            if let response = responseForPendingForward(noData, pending: pending).response {
+            responseForPendingForward(noData, pending: pending, origin: .suppressedAAAA) { response, _ in
                 writeDNSResponse(response, for: request, protocolNumber: protocolNumber.intValue)
             }
             return
@@ -176,7 +176,8 @@ extension PacketTunnelProvider {
 
             let now = Date()
             if let cachedResponse = self.dnsResponseCache.cachedResponse(for: cacheKey, query: dnsPayload, now: now) {
-                let cachedKind = DNSFallbackResponse.classify(cachedResponse, matching: dnsPayload).kind
+                let cached = DNSFallbackResponse.classify(cachedResponse, matching: dnsPayload)
+                let cachedKind = cached.kind
                 guard cachedKind != .malformed, cachedKind != .mismatched, cachedKind != .truncated else {
                     self.dnsResponseCache.removeAll()
                     self.writeServerFailures(for: [pending], reason: "cached-response-invalid")
@@ -189,14 +190,19 @@ extension PacketTunnelProvider {
                     self.writeServerFailures(for: [pending], reason: "cached-alias-response-invalid")
                     return
                 }
-                let answer = self.responseForPendingForward(cachedResponse, pending: pending,
-                                                            reachableAliasDomains: targets)
-                if let response = answer.response {
+                self.responseForPendingForward(cachedResponse, pending: pending, origin: .cache(cached),
+                                               reachableAliasDomains: targets) { response, _ in
                     self.writeDNSResponse(response, for: request, protocolNumber: protocolValue)
                 }
                 return
             }
 
+            // A disappeared path suspends even new misses. Cache hits and local
+            // filtering above remain available, with no wire work or failure charge.
+            guard self.latestMonitoredPathIsSatisfied else {
+                self.replayPendingAfterResolverChange([pending], reason: "network-offline")
+                return
+            }
             self.recordCacheMiss()
 
             let resolutionID: UInt64
@@ -239,6 +245,9 @@ extension PacketTunnelProvider {
         stripsIPv6Hint: Bool,
         diagnosticStartedAt: Date
     ) {
+        // Bind status credit before queueing. Never relabel an old T0 answer with a
+        // newer session just because the engine changed before client completion.
+        let tunnelContext = chainedRuntime?.driver.dnsContext(provider: protectionStatusLifecycleID)
         runBoundedResolverWork(
             retainedBytes: query.count + 256, deadline: lifetime.deadline,
             discard: { [weak self] in
@@ -291,7 +300,7 @@ extension PacketTunnelProvider {
             // `@Sendable` resolver completion, and `swift test` does not compile this target so
             // only the app build catches it.
             self.attemptForwardResolution(
-                remaining: Self.resolverRefusalRetryLimit,
+                remaining: Self.resolverRefusalRetryLimit, tunnelContext: tunnelContext,
                 cacheKey: cacheKey, resolutionID: resolutionID, lifetime: lifetime,
                 query: query,
                 resolverConfiguration: resolverConfiguration,
@@ -321,7 +330,7 @@ extension PacketTunnelProvider {
     /// SERVFAIL below, which #620's `upstream-produced-no-response` traces.
     /// pinned: PacketTunnelDNSRuntimeSourceTests.testThePreWireRetryIsBoundedAndDelayed
     private func attemptForwardResolution(
-        remaining: Int,
+        remaining: Int, tunnelContext: TunnelDNSContext?,
         cacheKey: DNSCacheKey, resolutionID: UInt64, lifetime: DNSResolutionLifetime,
         query: Data,
         resolverConfiguration: ResolverRuntimeConfiguration,
@@ -381,7 +390,7 @@ extension PacketTunnelProvider {
                         return
                     }
                     self.attemptForwardResolution(
-                        remaining: remaining - 1,
+                        remaining: remaining - 1, tunnelContext: tunnelContext,
                         cacheKey: cacheKey, resolutionID: resolutionID, lifetime: lifetime,
                         query: query,
                         resolverConfiguration: resolverConfiguration,
@@ -401,7 +410,7 @@ extension PacketTunnelProvider {
 
             self.dnsStateQueue.async { [weak self] in
                 self?.completeForward(
-                    cacheKey: cacheKey, resolutionID: resolutionID, lifetime: lifetime,
+                    tunnelContext: tunnelContext, cacheKey: cacheKey, resolutionID: resolutionID, lifetime: lifetime,
                     query: query,
                     resolverIdentifier: resolverConfiguration.cacheIdentifier,
                     resolverGeneration: resolverGeneration,
@@ -530,12 +539,13 @@ extension PacketTunnelProvider {
     ///   block answer. Defaults to `true`: every other write site is the only record its client
     ///   has, so a new caller must opt out rather than forget to opt in.
     /// pinned: PacketTunnelDNSRuntimeSourceTests.testTheWriteFunnelTracesADiscardedAnswer
+    @discardableResult
     func writeDNSResponse(
         _ dnsPayload: Data,
         for request: any DNSDatagramRequest,
         protocolNumber: Int,
         tracesDiscardedAnswer: Bool = true
-    ) {
+    ) -> DNSReplyEvidence.Write {
         guard let packet = request.response(dnsPayload: dnsPayload) else {
             // The family's `response` refuses exactly one thing: a datagram that will not fit
             // its 16-bit length field — a DNS message over 65507 bytes over IPv4 (total length)
@@ -556,7 +566,7 @@ extension PacketTunnelProvider {
                 recordUnansweredDNSQuery(
                     reason: "response-datagram-not-representable", query: request.dnsPayload)
             }
-            return
+            return .oversized
         }
 
         // THE WRITE CAN BE REFUSED, and the result is `@discardableResult` so ignoring it looks
@@ -572,6 +582,7 @@ extension PacketTunnelProvider {
             recordUnansweredDNSQuery(
                 reason: "packet-flow-refused-the-write", query: request.dnsPayload)
         }
+        return didWrite ? .accepted : .refused
     }
 
     /// - Parameter admittedAtEpoch: the session that ACCEPTED this work. Required, not
@@ -678,14 +689,15 @@ extension PacketTunnelProvider {
     /// Credits a served physical T1 rung only in the lifecycle and latch that admitted it.
     /// The validation and report share one DNS-state critical section; forwarded responses
     /// additionally pass completeForward's runtime and client-lifetime gates.
-    func reportTierOneRungRescue(forLifecycle generation: UInt64, latchEpoch: UInt64) {
+    func reportTierOneRungRescue(forLifecycle generation: UInt64, latchEpoch: UInt64,
+                                 tunnelContext: TunnelDNSContext? = nil) {
         let submit = {
             guard self.tunnelLifecycleIsActive,
                 generation == self.tunnelLifecycleGeneration,
                 latchEpoch == self.tunnelDataPathLatchEpoch,
                 let driver = self.chainedRuntime?.driver
             else { return }
-            driver.reportTierOneRungRescue()
+            driver.reportTierOneRungRescue(ifCurrent: tunnelContext)
         }
         if DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true {
             submit()

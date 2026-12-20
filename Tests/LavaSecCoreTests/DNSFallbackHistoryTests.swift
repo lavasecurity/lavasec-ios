@@ -101,7 +101,7 @@ final class DNSFallbackHistoryTests: XCTestCase {
         let archive = try LocalLogExportArchive.make(diagnostics: store,
             networkActivityLog: NetworkActivityLog(), lavaGuardProgress: LavaGuardProgress(),
             lavaGuardUnlocks: LavaGuardAchievementLedger(), generatedAt: now)
-        let text = String(decoding: archive.data, as: UTF8.self)
+        let text = try extractedLogText(archive.data)
         XCTAssertTrue(text.contains("dns-fallback-history-"))
         XCTAssertTrue(text.contains("noUsableEndpoint"))
         XCTAssertTrue(text.contains("captureProvenance"))

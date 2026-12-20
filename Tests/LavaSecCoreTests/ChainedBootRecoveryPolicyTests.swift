@@ -24,6 +24,21 @@ final class ChainedBootRecoveryPolicyTests: XCTestCase {
         return token
     }
 
+    func testRefusedCommitKeepsBootPollingAndRequiresFreshReadiness() throws {
+        var policy = try policy()
+        var current = context()
+        let first = try read(&policy, current)
+        XCTAssertFalse(policy.completeReadinessCheck(current, token: first, upstreamIsReady: true) { false })
+        XCTAssertTrue(policy.pollingIsNeeded)
+        XCTAssertFalse(policy.isFinished)
+        XCTAssertFalse(policy.completeReadinessCheck(current, token: first, upstreamIsReady: true))
+        current.now += ChainedBootRecoveryPolicy.pollInterval
+        let retry = try read(&policy, current)
+        XCTAssertNotEqual(first, retry)
+        XCTAssertTrue(policy.completeReadinessCheck(current, token: retry, upstreamIsReady: true) { true })
+        XCTAssertTrue(policy.isFinished)
+    }
+
     func testOnlyProtectedBootStorageRefusalsArmRecovery() {
         for refusal in [TunnelDataPathLatch.Refusal.configurationUnreadable,
                         .deviceStateUnavailable, .upstreamUnavailable] {

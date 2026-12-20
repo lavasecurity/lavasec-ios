@@ -68,7 +68,6 @@ final class ReviewReferenceContent: NSObject {
     @objc static func legalNotices() -> String {
         let content = Content(disclaimer: ThirdPartyLegalNotices.affiliationDisclaimer, sections: [
             Section(title: "DNS providers", notices: ThirdPartyLegalNotices.dnsResolverNotices),
-            Section(title: "Sign-in providers", notices: ThirdPartyLegalNotices.signInProviderNotices),
             Section(title: "Blocklist Licenses", notices: ThirdPartyLegalNotices.blocklistNotices),
             Section(title: "Bundled libraries", notices: ThirdPartyLegalNotices.bundledLibraryNotices),
         ])

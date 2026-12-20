@@ -693,15 +693,14 @@ final class NetworkActivityLogTests: XCTestCase {
         // before a full log could evict a live incoming event; (2) GATE the append on `isRetainable` so
         // a stale/future incoming can't enter the log or poison a live roll-up (Codex #370).
         for block in [appendBlock, tryAppendBlock] {
-            let firstPrune = try XCTUnwrap(block.range(of: "log.pruneExpired(now: now)"),
-                                           "each persistence append must enforce wall-clock retention")
             let theGate = try XCTUnwrap(block.range(of: "NetworkActivityLog.isRetainable(entry, now: now)"),
                                         "each persistence append must gate the incoming on isRetainable")
-            let theAppend = try XCTUnwrap(block.range(of: "log.append(entry)"))
-            XCTAssertLessThan(firstPrune.lowerBound, theAppend.lowerBound,
-                              "pruneExpired must run before log.append's count cap")
+            let theAppend = try XCTUnwrap(block.range(of: "appendJournalLine(entry, to: url, now: now)"))
             XCTAssertLessThan(theGate.lowerBound, theAppend.lowerBound,
                               "the retention gate must wrap the append")
+            // Writers append one line. Decoding the log on the write path is what INV-MEM-1 forbids.
+            XCTAssertFalse(block.contains("load(from:"))
+            XCTAssertFalse(block.contains("replay(at:"))
         }
         XCTAssertTrue(source.contains("flock(descriptor, LOCK_EX | LOCK_NB)"))
         XCTAssertTrue(source.contains("private static func withBoundedExclusiveFileLock"))
@@ -816,6 +815,177 @@ final class NetworkActivityLogTests: XCTestCase {
             Self.entry(at: 100, event: .userAction(.turnProtectionOn)), to: url)
         XCTAssertFalse(wrote, "a retention-gated incoming is not written, so the return is false")
         XCTAssertTrue(NetworkActivityLogPersistence.load(from: url).entries.isEmpty)
+    }
+
+    // MARK: - Append-only journal
+
+    private static func utcDayStamp(_ date: Date) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d%02d%02d", parts.year!, parts.month!, parts.day!)
+    }
+
+    private static func temporaryLogURL() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("net-activity-journal-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory.appendingPathComponent("network-activity.json")
+    }
+
+    func testReplayMatchesSequentialAppend() {
+        // Deterministic mix of repeats inside and outside the window, state changes and late arrivals.
+        var seed: UInt64 = 0x2545_F491_4F6C_DD1D
+        func next(_ bound: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Int((seed >> 33) % UInt64(bound))
+        }
+        let events: [NetworkActivityEvent] = [.protectionConnected, .userAction(.turnProtectionOn),
+                                              .userAction(.changeResolver)]
+        let states = [Self.lavaState(), Self.lavaState(connectivityStatus: "Recovering")]
+        var occurrences: [NetworkActivityLogEntry] = []
+        var clock = 1_000.0
+        for _ in 0..<400 {
+            clock += Double([5, 40, 119, 121, 300][next(5)])
+            let stamp = next(10) == 0 ? clock - 200 : clock
+            occurrences.append(Self.entry(at: stamp, event: events[next(3)], state: states[next(2)]))
+        }
+        var sequential = NetworkActivityLog()
+        for occurrence in occurrences { sequential.append(occurrence) }
+        let replayed = NetworkActivityLog.replaying(occurrences)
+        XCTAssertGreaterThan(sequential.entries.count, 50)
+        XCTAssertLessThan(sequential.entries.count, occurrences.count, "the fixture must exercise roll-up")
+        XCTAssertEqual(replayed.entries, sequential.entries)
+    }
+
+    private static func storedFiles(_ url: URL, suffix: String) throws -> [URL] {
+        let directory = url.deletingLastPathComponent()
+        return try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            .filter { $0.hasPrefix("network-activity.") && $0.hasSuffix(suffix) }
+            .sorted().map { directory.appendingPathComponent($0) }
+    }
+
+    func testJournalAppendNeverRewritesHistory() throws {
+        let url = try Self.temporaryLogURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let now = Date()
+        let compacted = Self.entry(timestamp: now.addingTimeInterval(-90), event: .protectionConnected)
+        try NetworkActivityLogPersistence.save(NetworkActivityLog(entries: [compacted]), to: url)
+        let slices = try Self.storedFiles(url, suffix: ".json").filter { $0 != url }
+        XCTAssertEqual(slices.count, 1)
+        let sliceBytes = try Data(contentsOf: slices[0])
+
+        for offset in [-60.0, -30.0, -10.0] {
+            XCTAssertTrue(NetworkActivityLogPersistence.tryAppend(
+                Self.entry(timestamp: now.addingTimeInterval(offset), event: .protectionConnected), to: url))
+        }
+
+        // The compacted slice is untouched; each event is one journal line (in its first-occurrence day).
+        XCTAssertEqual(try Data(contentsOf: slices[0]), sliceBytes)
+        let lines = try Self.storedFiles(url, suffix: ".jsonl")
+            .flatMap { try String(contentsOf: $0, encoding: .utf8).split(separator: "\n") }
+        XCTAssertEqual(lines.count, 3)
+        // Replay rolls the journal repeats onto the compacted row, as live appends would have.
+        let loaded = NetworkActivityLogPersistence.load(from: url)
+        XCTAssertEqual(loaded.entries.map(\.occurrenceCount), [4])
+        XCTAssertEqual(loaded.entries.first?.id, compacted.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "no pre-journal file is recreated")
+    }
+
+    func testWriterRetiresOnlyFullyExpiredDaysWithoutTheApp() throws {
+        let url = try Self.temporaryLogURL()
+        let directory = url.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date()
+        let window = TimeInterval(LocalLogRetention.fineGrainedDays) * 86_400
+        let expiredDay = now.addingTimeInterval(-window - 2 * 86_400)
+        // The day containing the cutoff still holds in-window rows and must survive the sweep.
+        let boundaryDay = now.addingTimeInterval(-window)
+        let keptDay = now.addingTimeInterval(-86_400)
+        // Written while the clock ran a month ahead, then corrected.
+        let futureDay = now.addingTimeInterval(30 * 86_400)
+        let expired = ["network-activity.\(Self.utcDayStamp(expiredDay)).json",
+                       "network-activity.\(Self.utcDayStamp(expiredDay)).jsonl",
+                       "network-activity.\(Self.utcDayStamp(futureDay)).json",
+                       "network-activity.\(Self.utcDayStamp(futureDay)).jsonl"]
+        let kept = ["network-activity.\(Self.utcDayStamp(boundaryDay)).json",
+                    "network-activity.\(Self.utcDayStamp(boundaryDay)).jsonl",
+                    "network-activity.\(Self.utcDayStamp(keptDay)).json",
+                    "network-activity.\(Self.utcDayStamp(keptDay)).jsonl"]
+        for name in expired + kept { try Data("{}".utf8).write(to: directory.appendingPathComponent(name)) }
+        // The pre-journal file is pruned per row: expired rows go, in-window rows stay.
+        let fresh = Self.entry(timestamp: now.addingTimeInterval(-3_600), event: .userAction(.changeResolver))
+        let legacy = NetworkActivityLog(entries: [
+            fresh, Self.entry(timestamp: expiredDay, event: .userAction(.turnProtectionOn))
+        ])
+        try NetworkActivityLogPersistence.makeJSONEncoder().encode(legacy).write(to: url)
+
+        XCTAssertTrue(NetworkActivityLogPersistence.tryAppend(
+            Self.entry(timestamp: now, event: .protectionConnected), to: url))
+
+        for name in expired {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(name).path), name)
+        }
+        for name in kept {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent(name).path), name)
+        }
+        let rewritten = try NetworkActivityLogPersistence.makeJSONDecoder()
+            .decode(NetworkActivityLog.self, from: Data(contentsOf: url))
+        XCTAssertEqual(rewritten.entries.map(\.id), [fresh.id])
+    }
+
+    func testReadCompactsPreJournalFileIntoDaySlicesAndSurvivesTornWrites() throws {
+        let url = try Self.temporaryLogURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let now = Date()
+        let legacy = NetworkActivityLog(entries: [
+            Self.entry(timestamp: now.addingTimeInterval(-2 * 86_400), event: .userAction(.turnProtectionOn)),
+            Self.entry(timestamp: now.addingTimeInterval(-600), event: .userAction(.changeResolver))
+        ])
+        try NetworkActivityLogPersistence.makeJSONEncoder().encode(legacy).write(to: url)
+        let written = now.addingTimeInterval(-5)
+        XCTAssertTrue(NetworkActivityLogPersistence.tryAppend(
+            Self.entry(timestamp: written, event: .protectionConnected), to: url))
+        // Simulate a write that died mid-line, then a normal append to the same day.
+        let journal = try XCTUnwrap(Self.storedFiles(url, suffix: ".jsonl").first)
+        let handle = try FileHandle(forWritingTo: journal)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(#"{"event":{"protect"#.utf8))
+        try handle.close()
+        XCTAssertTrue(NetworkActivityLogPersistence.tryAppend(
+            Self.entry(timestamp: written.addingTimeInterval(1), event: .userAction(.reconnectProtection)), to: url))
+
+        let revision = NetworkActivityLogPersistence.modificationDate(at: url)
+        let pruned = NetworkActivityLogPersistence.loadPruned(at: url, now: now)
+
+        XCTAssertEqual(pruned.log.entries.count, 4, "the fragment is skipped and the next event survives")
+        XCTAssertNotNil(pruned.modifiedAt)
+        XCTAssertNotEqual(pruned.modifiedAt, revision, "compaction is a new revision for the read gate")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "migration retires the pre-journal file")
+        XCTAssertEqual(try Self.storedFiles(url, suffix: ".jsonl"), [], "compaction empties the journal")
+        let cache = NetworkActivityLogPersistence.SliceCache()
+        XCTAssertEqual(NetworkActivityLogPersistence.load(from: url, cache: cache).entries, pruned.log.entries)
+        XCTAssertEqual(NetworkActivityLogPersistence.load(from: url, cache: cache).entries, pruned.log.entries)
+        NetworkActivityLogPersistence.clear(at: url)
+        XCTAssertEqual(try Self.storedFiles(url, suffix: ".json") + Self.storedFiles(url, suffix: ".jsonl"), [],
+                       "clear removes every slice and journal day")
+    }
+
+    func testRevisionChangesOnEveryAppendEvenWhenTheClockStepsBack() throws {
+        let url = try Self.temporaryLogURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let now = Date()
+        XCTAssertNil(NetworkActivityLogPersistence.modificationDate(at: url))
+        XCTAssertTrue(NetworkActivityLogPersistence.tryAppend(Self.entry(timestamp: now, event: .protectionConnected), to: url))
+        let journal = try XCTUnwrap(Self.storedFiles(url, suffix: ".jsonl").first)
+        let future = now.addingTimeInterval(3_600)
+        try FileManager.default.setAttributes([.modificationDate: future], ofItemAtPath: journal.path)
+        let before = NetworkActivityLogPersistence.modificationDate(at: url)
+        XCTAssertTrue(NetworkActivityLogPersistence.tryAppend(
+            Self.entry(timestamp: now.addingTimeInterval(1), event: .userAction(.changeResolver)), to: url))
+        // The append landed with an earlier mtime than the one recorded; the size still moves the revision.
+        try FileManager.default.setAttributes([.modificationDate: future], ofItemAtPath: journal.path)
+        XCTAssertNotEqual(NetworkActivityLogPersistence.modificationDate(at: url), before)
     }
 
     private static func entry(

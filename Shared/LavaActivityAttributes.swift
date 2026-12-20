@@ -110,8 +110,8 @@ struct LavaActivityAttributes: ActivityAttributes {
     // suspended: whether protection is engaged (`on`) or the user paused it
     // (`paused`). Ambient connectivity status is deliberately not modeled — it
     // can't be kept fresh on a push-only surface, and Lava is fail-closed, so a
-    // reconnect wobble never exposes traffic. Recovery is offered as an always-
-    // available Restart action instead of a reactive (and stale-prone) alarm.
+    // reconnect wobble never exposes traffic. Restart requires a fresh provider
+    // grant at render time and again when executing the intent.
     //
     // `restarting` is the one transient exception, and a deliberate one: it is set
     // and cleared entirely within a single user-initiated Restart command that runs
