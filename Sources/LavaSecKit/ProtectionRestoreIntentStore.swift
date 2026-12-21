@@ -45,6 +45,16 @@ public enum ProtectionRestoreIntentStore {
                 false
             }
         }
+
+        /// A foreground explicit choice can replace unchanged OFF. Reject an intervening
+        /// durable change, unreadable intent or corruption. Legacy installs use live intent.
+        public func agreesWithExplicitIntent(_ enabled: Bool) -> Bool {
+            switch self {
+            case .stored(let stored): stored == enabled
+            case .absent: true
+            case .corrupt, .unreadable: false
+            }
+        }
     }
 
     /// Thrown when an existing durable intent cannot be read and therefore must not be replaced.

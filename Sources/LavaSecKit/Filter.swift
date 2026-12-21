@@ -265,6 +265,12 @@ public struct FilterLibrary: Codable, Equatable, Sendable {
         filters.first { $0.id == id }
     }
 
+    /// App Intents may resolve a batch in a different order from the picker.
+    /// Keep repeated IDs and skip deleted ones without substituting a default.
+    public func filters(for identifiers: [String]) -> [Filter] {
+        identifiers.compactMap { filter(id: $0) }
+    }
+
     public func index(of id: String) -> Int? {
         filters.firstIndex { $0.id == id }
     }

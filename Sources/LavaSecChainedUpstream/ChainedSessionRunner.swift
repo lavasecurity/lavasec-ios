@@ -801,10 +801,13 @@ public final class ChainedSessionRunner: @unchecked Sendable {
     /// read there is no cost worth buying the argument with, so the guard goes where it cannot be
     /// bypassed: immediately before every engine entry point that uses session keys.
     ///
-    /// `forceHandshake` is deliberately NOT guarded, and it is the one exclusion that is not
-    /// arbitrary: `format_handshake_initiation` is the single engine entry point that DOES consult
-    /// `is_expired()`, clearing the timers itself when it fires (`mod.rs:442`). Guarding it would
-    /// be a second opinion on the one question the engine already answers.
+    /// `forceHandshake` is guarded too, for a different reason than the key-using entry points.
+    /// `format_handshake_initiation` consults `is_expired()` itself (`mod.rs:442`), so expiry is
+    /// not the gap. The gap is the STAMP: a new handshake's start is recorded from the engine's
+    /// cached `TimeCurrent` (`timer_tick`, `timers.rs:125`), which only `update_timers` refreshes.
+    /// A handshake forced after a stall is therefore stamped at the last pass before the stall,
+    /// and the next pass reads it as `REKEY_ATTEMPT_TIME` old and ends a session that was never
+    /// asked to prove itself. See ``forceHandshake()``.
     ///
     /// ## What the residual window is, exactly
     ///
@@ -966,9 +969,25 @@ public final class ChainedSessionRunner: @unchecked Sendable {
     }
 
     /// Emits a handshake initiation so the session comes up without waiting for traffic.
+    ///
+    /// The engine's timers are caught up FIRST. The engine stamps a new handshake's start from
+    /// the time cached by its last `update_timers`, not from the clock. After a suspension that
+    /// cached time predates the sleep, so the wake's forced handshake was recorded as started
+    /// before the device slept, and the first pass after it reported `ConnectionExpired` once
+    /// the sleep reached `REKEY_ATTEMPT_TIME` (90 s). Field evidence: 144 of 144 chained
+    /// suspensions of 90 s or longer ended the session this way and none of 745 shorter ones did
+    /// (lavasec-infra plans/2026-12-18-ios-connectivity-recovery-tree-hardening-plan.md, defect 1).
+    /// A catch-up pass that itself ends the session has already reported the end.
+    /// pinned: ChainedSessionRunnerTests.testAForcedHandshakeAfterAStallAsksTheTimersFirst
     public func forceHandshake() {
         onQueue {
             guard !isShutDown, !hasEnded else { return }
+            guard engineTimersAreFreshOnQueue() else { return }
+            // NO SEND-BOUND RE-CHECK after the consult, unlike the key-using call sites. This
+            // initiation was never bounded, and it is the obliging send that re-arms the owner's
+            // silence clock after a wake (Codex, PR #483). Skipping it at the bound would leave
+            // that clock unarmed against an unreachable peer. The cost is at most one control
+            // datagram past the bound per forced handshake, when the catch-up pass emitted.
             let outcome = Result { try session.forceHandshake(into: &buffers.toNetwork) }
                 .mapError { $0 as? WireGuardEngineError ?? .invalidArgument }
             perform(ChainedDataPathPolicy.action(for: outcome), origin: .obliging)

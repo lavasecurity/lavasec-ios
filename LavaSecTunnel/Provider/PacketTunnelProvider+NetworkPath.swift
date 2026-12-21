@@ -83,6 +83,7 @@ extension PacketTunnelProvider {
             self.lastPhysicalDNSHandoffEpoch = nil
             self.exhaustedMaskedDNSHandoffEpoch = nil
             self.resolverTierObservedPathKind = nil
+            self.lastAppliedRouteEpoch = nil
             self.lastObservedPathKind = nil
             self.lastObservedPathIsSatisfied = nil
             // F2: the physical interface index is observed-path state too. A stale index from
@@ -115,22 +116,59 @@ extension PacketTunnelProvider {
             // Fence query ownership immediately. Reclassify after the deferred path update
             // has applied its settings, so the old resolution cannot acquire a successor waiter.
             let displacedClients = self.inFlightQueryCoalescer.drainAll()
-            let previousRouteEpoch = self.resolverBackoffPathEpoch
+            // One classification for every consumer below. Each asks the registry how long its
+            // evidence may live, so no site derives its own idea of "the same network".
+            // pinned: PathScopedEvidenceSourceTests.testThePathCallbackHandlesExactlyTheRegisteredEvidence
+            let change = PathCallbackChange(
+                previousKind: self.resolverTierObservedPathKind, nextKind: update.kind,
+                previousSatisfied: self.latestMonitoredPathIsSatisfied, nextSatisfied: update.isSatisfied,
+                previousIndex: self.latestPhysicalInterfaceIndex, nextIndex: nextPhysicalIndex)
             self.dnsFallbackPathEpoch += 1
-            if self.resolverTierObservedPathKind != update.kind
-                || self.latestMonitoredPathIsSatisfied != update.isSatisfied
-                || self.latestPhysicalInterfaceIndex != nextPhysicalIndex {
+            self.resolverReplayWindow.observe()
+            self.resolverReplayWake?.cancel()
+            self.resolverReplayWake = nil
+            self.resolverReplayWakeDeadline = nil
+            // INV-STATUS-1. Keep only an already answered T0 on a repeated cellular
+            // observation. The tree rechecks the answering transport on every read.
+            // Retire grants, failed legs, captures and in-flight probes unconditionally.
+            // pinned: ConnectivityRecoveryTests.testCellularCallbackKeepsOnlySameTransportTunnelAnswers
+            let binding = Self.eligibleChainedInterface(on: path)
+            let sameBinding = binding != nil && binding == self.chainedRuntime?.interfaceStash.latest()
+            let keepAnswer = self.tunnelAnswerContext != nil && self.dnsServiceEvidence.survivesPathCallback(
+                previous: self.resolverTierObservedPathKind, next: update.kind,
+                previousIndex: self.latestPhysicalInterfaceIndex, nextIndex: nextPhysicalIndex,
+                continuouslySatisfied: self.latestMonitoredPathIsSatisfied && update.isSatisfied,
+                sameBinding: sameBinding)
+            // INV-PATH-1. A repeated Wi-Fi or wired observation proves nothing, yet it is usually
+            // the same network. The answer stays in use, unproven, while the tree orders one
+            // bounded check. The first such callback starts the bound; later ones never extend it.
+            // pinned: PathScopedEvidenceSourceTests.testAnUnprovenAnswerIsBoundedFromItsFirstCallback
+            let onProbation = !keepAnswer && self.tunnelAnswerContext != nil
+                && self.dnsServiceEvidence.staysOnProbation(after: change, sameBinding: sameBinding)
+            self.resetResolverTierEvidence(keepingTunnelAnswer: keepAnswer || onProbation)
+            if onProbation, self.tunnelAnswerProbationSince == nil {
+                self.tunnelAnswerProbationSince = Date()
+                LavaSecDeviceDebugLog.append(component: "tunnel", event: "tunnel-answer-probation",
+                    details: ["phase": "begin"])
+            }
+            self.invalidateInFlightSmokeProbes()
+            if !PathScopedEvidence.routeBackoff.survives(change) {
                 // Fence old-path evidence HERE, not in the deferred health transition. A
                 // queued old timeout must not authorize recapture on a newly delivered link.
                 // Same-kind interface changes matter even when the aggregate path stays healthy.
                 self.lastPhysicalDNSHandoffEpoch = isInitialDNSCaptureObservation ? nil : self.dnsFallbackPathEpoch
                 self.exhaustedMaskedDNSHandoffEpoch = nil
                 self.resolverBackoffPathEpoch += 1
-                self.resetResolverTierEvidence()
                 self.resolverBackoffStateQueue.sync { self.resolverBackoffPolicy.reset() }
+                // Idle T0 pacing earned on the previous route must not delay proof on this one.
+                self.tunnelVerification.routeChanged()
+            } else if update.isSatisfied {
+                // Preserve compatible transports and backoff. Coalesce fresh checks.
+                self.resolverProbeCoalescer.noteUnsettled()
             }
             self.deviceDNSCaptureProvenance.observePath(
                 epoch: self.dnsFallbackPathEpoch,
+                routeEpoch: self.resolverBackoffPathEpoch,
                 isInitialObservation: isInitialDNSCaptureObservation,
                 isSatisfied: update.isSatisfied)
             self.resolverTierObservedPathKind = update.kind
@@ -151,12 +189,26 @@ extension PacketTunnelProvider {
             self.latestPhysicalInterfaceIndex = nextPhysicalIndex
             self.internetPathProbe?.cancel()
             self.internetPathProbe = nil
+            #if LAVA_QA_TOOLS
+            self.qaPathTime = ProcessInfo.processInfo.systemUptime
+            if !update.isSatisfied || self.internetPathProbeInterface != Self.routedInterface(on: path) {
+                self.cellularComparison?.cancel()
+            }
+            #endif
             self.internetPathProbeInterface = Self.routedInterface(on: path)
             if self.dnsHealthAuthority().physicalInterfaceHealthProbesMayRun {
+                // Only cellular keeps its verification, as only cellular keeps a T0 answer above.
+                let keepsVerification = PathScopedEvidence.internetVerification.survives(change)
                 self.internetPathHealthMonitor.reset(pathEpoch: UInt64(self.dnsFallbackPathEpoch),
-                    preserveFailureBackoff: previousRouteEpoch == self.resolverBackoffPathEpoch)
+                    preserveFailureBackoff: PathScopedEvidence.internetFailureBackoff.survives(change),
+                    keepingVerificationAt: keepsVerification ? Date() : nil)
+                // Anything but a repeat on one cellular route may be a new network: probe it at once.
+                if !PathScopedEvidence.socketReadinessRetry.survives(change) {
+                    self.chainedSocketReadinessRetry.reset()
+                }
             } else {
                 self.internetPathHealthMonitor.stop()
+                self.chainedSocketReadinessRetry.reset()
             }
             self.health.internetPath = self.internetPathHealthMonitor.snapshot
             // The chained runtime's path feed lives HERE, the one hook holding the full
@@ -170,7 +222,15 @@ extension PacketTunnelProvider {
                     self.recordUnansweredDNSBatch(reason: "replay-stale-lifecycle", pendingResponses: displacedClients)
                     return
                 }
+                // The newest observation owns route application. Never let an older
+                // deferred callback restore health or replay through a later outage.
+                guard self.chainedBootRecoveryPathObservation == bootObservation else {
+                    self.replayPendingAfterResolverChange(displacedClients, reason: "superseded-path")
+                    return
+                }
                 self.handleNetworkPathUpdate(update)
+                self.publishProtectionStatus()
+                self.scheduleResolverClientReplaysIfNeeded()
                 self.replayPendingAfterResolverChange(displacedClients, reason: "network-path-changed")
                 self.sampleInternetPathHealthIfDue()
                 self.chainedBootRecoveryPathGate.observeHealth(generation: lifecycleGeneration,
@@ -193,23 +253,29 @@ extension PacketTunnelProvider {
               Self.eligibleChainedInterface(first: interface) != nil,
               let token = internetPathHealthMonitor.begin(now: Double(ProtectionStatusPublicationClock.capture().continuousNanoseconds) / 1_000_000_000,
                   permitsPhysicalProbe: true) else { return }
-        let generation = tunnelLifecycleGeneration
-        internetPathProbe = InternetPathProbe(interface: interface) { [weak self] verified in
+        // The probe answers off-queue. Its result belongs to the lifecycle and delivered path
+        // it was started on; the monitor's token then fences a superseded probe on that path.
+        // pinned: EvidenceStampSourceTests.testTheInternetCheckResultIsFencedOnItsStamp
+        let stamp = liveEvidenceStamp
+        internetPathProbe = InternetPathProbe(interface: interface) { [weak self] verified, verifiedPath in
             guard let self else { return }
             self.dnsStateQueue.async { [weak self] in
-                guard let self, self.isCurrentTunnelLifecycle(generation),
+                guard let self, stamp.isCurrent(against: self.liveEvidenceStamp),
                       self.dnsHealthAuthority().physicalInterfaceHealthProbesMayRun else { return }
                 guard self.internetPathHealthMonitor.complete(token, verified: verified,
                     now: Double(ProtectionStatusPublicationClock.capture().continuousNanoseconds) / 1_000_000_000,
                     date: Date()) else { return }
                 self.internetPathProbe = nil
+                #if LAVA_QA_TOOLS
+                self.qaVerifiedFamily = QACellularRouteComparison.family(verifiedPath)
+                #endif
                 self.health.internetPath = self.internetPathHealthMonitor.snapshot
                 self.health.updatedAt = Date()
                 self.persistHealthIfNeeded(force: true)
                 self.publishProtectionStatus()
                 self.connectivitySignalNotifier.postNotification(named: TunnelHealthSignal.darwinNotificationName)
                 LavaSecDeviceDebugLog.append(component: "tunnel", event: "internet-path-check", details: [
-                    "state": verified ? "verified" : "unverified", "pathEpoch": "\(self.dnsFallbackPathEpoch)"
+                    "state": verified ? "verified" : "unverified", "pathEpoch": "\(stamp.pathEpoch)"
                 ])
                 // Steady healthy samples must not refill the rolling recovery loop. Only new
                 // positive evidence (new path, initial check, or unverified → verified) retries.
@@ -228,6 +294,13 @@ extension PacketTunnelProvider {
     }
 
     func stopInternetPathHealth() {
+        #if LAVA_QA_TOOLS
+        cellularComparison?.cancel()
+        cellularComparison = nil
+        qaVerifiedFamily = "unknown"
+        qaWakeTime = nil
+        qaPathTime = nil
+        #endif
         internetPathProbe?.cancel()
         internetPathProbe = nil
         internetPathProbeInterface = nil
@@ -324,7 +397,9 @@ extension PacketTunnelProvider {
         let previousKind = lastObservedPathKind
         let previousIsSatisfied = lastObservedPathIsSatisfied
         let isInitialPathUpdate = previousKind == nil && previousIsSatisfied == nil
-        let didMeaningfullyChange = previousKind != update.kind || previousIsSatisfied != update.isSatisfied
+        let routeChanged = !isInitialPathUpdate && lastAppliedRouteEpoch != lastPhysicalDNSHandoffEpoch
+        lastAppliedRouteEpoch = lastPhysicalDNSHandoffEpoch
+        let didMeaningfullyChange = previousKind != update.kind || previousIsSatisfied != update.isSatisfied || routeChanged
         if !isInitialPathUpdate, didMeaningfullyChange { nudgeDNSPatchPreparationAfterPathChange() }
         let now = Date()
 
@@ -343,7 +418,8 @@ extension PacketTunnelProvider {
                 kind: update.kind,
                 isSatisfied: update.isSatisfied,
                 observedAt: now,
-                chainedTunnelledDNSCarryUnchanged: chainedCarryUnchanged
+                chainedTunnelledDNSCarryUnchanged: chainedCarryUnchanged,
+                physicalInterfaceChanged: routeChanged
             ),
             hooks: ResolverHealthEffectHooks(
                 beforeResolverRuntimeReset: {
@@ -395,7 +471,19 @@ extension PacketTunnelProvider {
         // A later satisfied update runs the full recovery. Placed ahead of the reapply because it may
         // restart the tunnel outright.
         if update.isSatisfied {
-            if attemptChainedSurrenderAutoRecoveryIfNeeded(completeAbortedOnly: isInitialPathUpdate) {
+            if pendingRecoveryTransition == .surrender {
+                commitModeTransition(.surrender, generation: tunnelLifecycleGeneration)
+            }
+            // A repeated cellular callback carries its internet verification, so it would pass the
+            // recovery gate every few seconds; the monitor meters those to one offer a minute. A
+            // held callback still pumps, so a pending handoff is never dropped.
+            // pinned: InternetPathHealthSourceTests.testACarriedCellularCallbackOffersRecoveryThroughTheMeter
+            let recoveryOfferHeld = latchedDataPathRefusal == .chainedSurrendered
+                && !internetPathHealthMonitor.pathCallbackMayOfferRecovery(
+                    now: Double(ProtectionStatusPublicationClock.capture().continuousNanoseconds) / 1_000_000_000)
+            if recoveryOfferHeld {
+                pumpChainedHandoffRecoveryIfIdle()
+            } else if attemptChainedSurrenderAutoRecoveryIfNeeded(completeAbortedOnly: isInitialPathUpdate) {
                 // ADMITTED: the attempt IS this lifecycle's handoff completion (it will read the cleared
                 // store and restart). Claim a retained signal so the attempt's OWN marker release does
                 // not re-pump a DUPLICATE complete-only task that races to cancel the same lifecycle
@@ -461,19 +549,22 @@ extension PacketTunnelProvider {
     /// The path term guards a satisfied→unsatisfied FLAP landing while the async Keychain work is
     /// pending — the same generation, so the lifecycle fence alone would still permit a cancel into
     /// a dead path (Codex, PR #569); the self-reconnect teardown revalidates the same stamp.
-    private func chainedAutoRecoveryRemainsViable(generation: UInt64, pathEpoch: UInt64) -> Bool {
-        if DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true {
-            return generation == tunnelLifecycleGeneration && tunnelLifecycleIsActive && tunnelStartupDidComplete
-                && ChainedSurrenderAutoRecoveryPolicy.hasVerifiedInternet(health.internetPath,
-                    pathEpoch: pathEpoch, pathIsSatisfied: latestMonitoredPathIsSatisfied, now: Date())
-                && UInt64(dnsFallbackPathEpoch) == pathEpoch
+    private func chainedAutoRecoveryRemainsViable(_ stamp: EvidenceStamp) -> Bool {
+        let viable: () -> Bool = {
+            stamp.isCurrent(against: self.liveEvidenceStamp)
+                && self.tunnelLifecycleIsActive && self.tunnelStartupDidComplete
+                && ChainedSurrenderAutoRecoveryPolicy.hasVerifiedInternet(self.health.internetPath,
+                    pathEpoch: stamp.pathEpoch, pathIsSatisfied: self.latestMonitoredPathIsSatisfied, now: Date())
         }
-        return dnsStateQueue.sync {
-            generation == tunnelLifecycleGeneration && tunnelLifecycleIsActive && tunnelStartupDidComplete
-                && ChainedSurrenderAutoRecoveryPolicy.hasVerifiedInternet(health.internetPath,
-                    pathEpoch: pathEpoch, pathIsSatisfied: latestMonitoredPathIsSatisfied, now: Date())
-                && UInt64(dnsFallbackPathEpoch) == pathEpoch
-        }
+        if DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true { return viable() }
+        return dnsStateQueue.sync(execute: viable)
+    }
+
+    /// The lifecycle and delivered path as they stand now. dnsStateQueue-confined, like both
+    /// counters. Capture it where queue-hopping work starts and compare where that work acts.
+    /// pinned: EvidenceStampSourceTests.testTheRecoveryTaskFencesOnOneStamp
+    var liveEvidenceStamp: EvidenceStamp {
+        EvidenceStamp(lifecycle: tunnelLifecycleGeneration, pathEpoch: UInt64(dnsFallbackPathEpoch))
     }
 
     /// - Parameter completeAbortedOnly: when true (a new lifecycle's initial satisfied update),
@@ -513,9 +604,15 @@ extension PacketTunnelProvider {
         // Captured on the DNS queue: the restart must fence to THIS lifecycle so a slow Keychain
         // op that outlives it cannot tear down a newer, healthy session (Codex, PR #569); it also
         // keys the coalescing marker below.
-        let generation = tunnelLifecycleGeneration
-        let pathEpoch = UInt64(dnsFallbackPathEpoch)
-        guard chainedAutoRecoveryRemainsViable(generation: generation, pathEpoch: pathEpoch) else { return false }
+        let stamp = liveEvidenceStamp
+        let generation = stamp.lifecycle
+        // A recent probe found the chain's socket unready on this route. Wait out its backoff
+        // instead of opening another socket on every trigger; the heartbeat retries when due.
+        guard !chainedSocketReadinessRetry.holds(generation: generation, now: Self.chainedSocketRetryClock()) else {
+            chainedSocketReadinessRetry.noteDeferredAsk(generation: generation, completeAbortedOnly: completeAbortedOnly)
+            return false
+        }
+        guard chainedAutoRecoveryRemainsViable(stamp) else { return false }
         // Coalesce: at most ONE CONCURRENTLY IN-FLIGHT recovery task per lifecycle (the marker is held
         // from here until the task's completion clears it), or a flapping surrendered network would
         // pile up blocked global tasks on a wedged Keychain until the NE is jetsammed (INV-MEM-1,
@@ -527,6 +624,11 @@ extension PacketTunnelProvider {
         // the async cancel lands, so a same-generation task CAN be admitted sequentially — the final
         // cancel's per-generation idempotence (chainedRecoveryCancelIssuedGeneration) is what prevents
         // that from double-cancelling (adversarial panel, PR #569 round 17).
+        // The task in flight may be probing a route since left, or in a narrower mode. This ask
+        // stays owed until a probe of the current route answers one at least as wide.
+        if chainedAutoRecoveryInFlightGeneration == generation {
+            chainedSocketReadinessRetry.noteDeferredAsk(generation: generation, completeAbortedOnly: completeAbortedOnly)
+        }
         guard chainedAutoRecoveryInFlightGeneration != generation else { return false }
         // PROCESS-WIDE ceiling across ALL generations (INV-MEM-1). The per-generation marker above lets
         // each new lifecycle admit its own recovery even while an OLD generation's task is wedged in an
@@ -544,9 +646,18 @@ extension PacketTunnelProvider {
         guard let store = chainedDeviceEligibilityStore() else { return false }
         chainedAutoRecoveryInFlightGeneration = generation
         chainedRecoveryInFlightTaskCount += 1
+        let probeInterface = internetPathProbeInterface
+        let probeResetSerial = chainedSocketReadinessRetry.resetSerial
         // The Keychain read+write and the restart never touch the DNS queue (INV-QUEUE-1).
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
+            // Socket evidence BEFORE the store spends an epoch or clears the surrender: a verified
+            // HTTPS check does not show the chain's bound UDP socket can become ready, and a
+            // restart into one that cannot holds the full-tunnel routes until it surrenders again.
+            // pinned: ChainedSurrenderAutoRecoverySourceTests.testTheSocketIsProbedBeforeTheStoreSpendsAnEpoch
+            let readiness = self.probeChainedSocketReadiness(on: probeInterface)
+            guard self.noteChainedSocketReadiness(readiness, generation: generation,
+                completeAbortedOnly: completeAbortedOnly, probedAtResetSerial: probeResetSerial) else { return }
             // The whole decision (already-cleared bypass → reason gate → cap → clear) lives in the
             // store, in ONE read, so the cap can never pre-empt the already-cleared plain restart
             // (the aborted-final-recovery case), and the write is fenced on the originating
@@ -563,7 +674,7 @@ extension PacketTunnelProvider {
                         ChainedReconnectPolicy.Surrender(rawValue: $0)?.isResolvableByNetworkChange
                             ?? false
                     },
-                    isStillWanted: { self.chainedAutoRecoveryRemainsViable(generation: generation, pathEpoch: pathEpoch) })
+                    isStillWanted: { self.chainedAutoRecoveryRemainsViable(stamp) })
             } catch {
                 self.clearChainedAutoRecoveryInFlight(generation: generation)
                 LavaSecDeviceDebugLog.append(
@@ -611,7 +722,7 @@ extension PacketTunnelProvider {
                     self.tunnelLifecycleGeneration == generation,
                     self.latchedDataPathRefusalGeneration == generation,
                     self.latestMonitoredPathIsSatisfied,
-                    self.chainedAutoRecoveryRemainsViable(generation: generation, pathEpoch: pathEpoch)
+                    self.chainedAutoRecoveryRemainsViable(stamp)
                 else {
                     LavaSecDeviceDebugLog.append(
                         component: "tunnel", event: "chained-surrender-autorecovery-skipped",
@@ -623,10 +734,10 @@ extension PacketTunnelProvider {
                     // stationary path. Retain a durable pending signal and pump it when the in-flight
                     // marker is next free — EVENT-DRIVEN, so it waits for the racing read to actually
                     // finish rather than a fixed timer that an unbounded SecItem read can outlast
-                    // (Codex, PR #569 round 15). A SAME-generation flap (path unsatisfied) needs no
-                    // handoff: this lifecycle is still live; its next satisfied path update finishes it.
+                    // (Codex, PR #569 round 15). Same-generation deferrals also retain
+                    // the signal since a busy mutation fence need not change the path.
+                    self.chainedHandoffRecoveryPending = true
                     if self.tunnelLifecycleGeneration != generation {
-                        self.chainedHandoffRecoveryPending = true
                         self.pumpChainedHandoffRecoveryIfIdle()
                     }
                     return
@@ -644,16 +755,96 @@ extension PacketTunnelProvider {
                         details: ["reason": "cancel-already-issued"])
                     return
                 }
-                self.chainedRecoveryCancelIssuedGeneration = generation
-                LavaSecDeviceDebugLog.append(
-                    component: "tunnel", event: "chained-surrender-autorecovery", details: [:])
-                // Logged BEFORE the cancel, which tears this process down (the surrender path's
-                // CON-1 reasoning): the OS restarts the tunnel and the latch re-selects chained.
-                self.cancelTunnelWithError(nil)
+                let committed = self.commitModeTransition(.restoreChain, generation: generation) {
+                    self.chainedRecoveryCancelIssuedGeneration = generation
+                    LavaSecDeviceDebugLog.append(
+                        component: "tunnel", event: "chained-surrender-autorecovery", details: [:])
+                }
+                if !committed && self.committedRecoveryGeneration != generation {
+                    // The store may already have consumed the surrender. Re-read it in
+                    // complete-only mode after the current pause or lifecycle mutation.
+                    self.chainedHandoffRecoveryPending = true
+                }
             }
         }
         // Admitted: the marker is claimed and the global task dispatched. The caller may now treat a
         // retained handoff signal as consumed by THIS task.
+        return true
+    }
+
+    func retryDeferredRecoveryIfNeeded() {
+        dispatchPrecondition(condition: .onQueue(dnsStateQueue))
+        guard tunnelLifecycleIsActive, committedRecoveryGeneration != tunnelLifecycleGeneration,
+              latestMonitoredPathIsSatisfied else { return }
+        if pendingRecoveryTransition == .surrender {
+            commitModeTransition(.surrender, generation: tunnelLifecycleGeneration)
+        } else if chainedHandoffRecoveryPending {
+            guard recoveryDecision(now: Date(), proposed: .restoreChain).step == .changeMode(.restoreChain) else { return }
+            pumpChainedHandoffRecoveryIfIdle()
+        } else if let completeAbortedOnly = chainedSocketReadinessRetry.dueRetryIsCompleteAbortedOnly(
+            generation: tunnelLifecycleGeneration, now: Self.chainedSocketRetryClock()) {
+            // The retry owner for an ask the socket probe deferred. The ask stays owed until a
+            // probe answers it, so one refused here by a cheap guard is asked again next beat,
+            // and it runs in the mode that is owed, never a wider one.
+            // pinned: ChainedSurrenderAutoRecoverySourceTests.testADeclinedProbeIsRetriedFromTheHeartbeat
+            attemptChainedSurrenderAutoRecoveryIfNeeded(completeAbortedOnly: completeAbortedOnly)
+        }
+    }
+
+    private static func chainedSocketRetryClock() -> TimeInterval {
+        Double(ProtectionStatusPublicationClock.capture().continuousNanoseconds) / 1_000_000_000
+    }
+
+    /// Opens the chain's own socket on the routed interface and reports whether it readied.
+    /// Blocks for up to `ChainedSocketReadinessProbe.boundSeconds`; never call it on dnsStateQueue.
+    private func probeChainedSocketReadiness(on interface: NWInterface?) -> ChainedSocketReadinessProbe.Outcome {
+        dispatchPrecondition(condition: .notOnQueue(dnsStateQueue))
+        guard let interface, let binding = Self.eligibleChainedInterface(first: interface) else {
+            return .notProbed(reason: "no-eligible-interface")
+        }
+        // The configuration half only. The private key is not needed to open a socket.
+        guard let container = LavaSecAppGroup.containerURL,
+            let group = LavaSecAppGroup.chainedUpstreamKeychainAccessGroup,
+            let stored = try? ChainedUpstreamKeychainStore(
+                containerURL: container, identity: LavaSecAppGroup.chainedUpstreamStoreIdentity,
+                keyItems: ChainedUpstreamKeychainKeyItemStore(accessGroup: group)).loadConfiguration(),
+            let endpoint = ChainedSocketReadinessProbe.transportEndpoint(for: stored.0)
+        else { return .notProbed(reason: "no-endpoint") }
+        return ChainedSocketReadinessProbe.run(endpoint: endpoint, binding: binding, liveInterfaces: [interface])
+    }
+
+    /// Records a probe outcome and says whether the recovery may go on to the store.
+    ///
+    /// A decline releases the in-flight marker and leaves the DNS-only tunnel and the recovery
+    /// budget as they were. The outcome is queued ahead of the marker release, so a handoff pump
+    /// that the release wakes already sees the backoff. `ChainedSocketReadinessRetry` decides
+    /// what is still owed, including for a probe that could not run or that outlived its route.
+    private func noteChainedSocketReadiness(
+        _ readiness: ChainedSocketReadinessProbe.Outcome, generation: UInt64,
+        completeAbortedOnly: Bool, probedAtResetSerial: UInt64
+    ) -> Bool {
+        switch readiness {
+        case .ready:
+            LavaSecDeviceDebugLog.append(component: "tunnel", event: "chained-socket-readiness", details: ["state": "ready"])
+        case .notReady(let lastState):
+            LavaSecDeviceDebugLog.append(component: "tunnel", event: "chained-socket-readiness", details: ["state": lastState])
+        case .notProbed(let reason):
+            LavaSecDeviceDebugLog.append(component: "tunnel", event: "chained-socket-readiness", details: ["reason": reason])
+        }
+        let permits = readiness.permitsRecovery
+        dnsStateQueue.async { [weak self] in
+            guard let self, self.tunnelLifecycleGeneration == generation else { return }
+            self.chainedSocketReadinessRetry.noteProbeOutcome(
+                permitsRecovery: permits, generation: generation, now: Self.chainedSocketRetryClock(),
+                completeAbortedOnly: completeAbortedOnly, probedAtResetSerial: probedAtResetSerial)
+        }
+        guard permits else {
+            clearChainedAutoRecoveryInFlight(generation: generation)
+            LavaSecDeviceDebugLog.append(
+                component: "tunnel", event: "chained-surrender-autorecovery-skipped",
+                details: ["reason": "socket-not-ready"])
+            return false
+        }
         return true
     }
 
@@ -740,8 +931,10 @@ extension PacketTunnelProvider {
         guard tunnelLifecycleIsActive,
             latchedDataPathRefusalGeneration == tunnelLifecycleGeneration
         else { return }
-        chainedHandoffRecoveryPending = false
-        attemptChainedSurrenderAutoRecoveryIfNeeded(completeAbortedOnly: true)
+        if latchedDataPathRefusal != .chainedSurrendered || committedRecoveryGeneration == tunnelLifecycleGeneration
+            || attemptChainedSurrenderAutoRecoveryIfNeeded(completeAbortedOnly: true) {
+            chainedHandoffRecoveryPending = false
+        }
     }
 
     /// Post a path change when a snapshot adoption LOOSENED filtering, so apps holding long-lived
@@ -987,3 +1180,177 @@ extension PacketTunnelProvider {
         }
     }
 }
+
+#if LAVA_QA_TOOLS
+extension PacketTunnelProvider {
+    // Only the first sustained mismatch in a startup may spend this diagnostic budget.
+    // A verified HTTPS response is evidence for comparison only (INV-DNS-7).
+    func compareCellularRoutes(interface: NWInterface, path: NWPath?, contract: DNSPatchContract, attempt: UInt64) {
+        dispatchPrecondition(condition: .onQueue(dnsStateQueue))
+        let date = Date()
+        guard cellularComparison == nil, resolverSleepBeganAt == nil,
+              dnsHealthAuthority().physicalInterfaceHealthProbesMayRun,
+              interface.type == .cellular, internetPathProbeInterface == interface,
+              let snapshot = internetPathHealthMonitor.snapshot,
+              snapshot.pathEpoch == liveEvidenceStamp.pathEpoch, snapshot.isVerified(now: date),
+              let checked = snapshot.checkedAt, date.timeIntervalSince(checked) <= 15 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let comparison = QACellularRouteComparison(queue: dnsStateQueue, interface: interface, contract: contract)
+        cellularComparison = comparison
+        LavaSecDeviceDebugLog.append(component: "tunnel", event: "qa-cellular-route-timeout", details: [
+            "attempt": "\(attempt)", "pathEpoch": "\(dnsFallbackPathEpoch)", "httpsFamily": qaVerifiedFamily,
+            "wakeAgeMs": qaWakeTime.map { String(Int((now - $0) * 1000)) } ?? "unknown",
+            "pathAgeMs": qaPathTime.map { String(Int((now - $0) * 1000)) } ?? "unknown"
+        ])
+        comparison.start(original: path)
+    }
+}
+
+// Queue-confined to the provider's dnsStateQueue. No provider reference, route callback,
+// packet send, or status writer. UDP ready only describes local endpoint evaluation.
+// The TCP control can handshake with the configured resolver but sends no application data.
+final class QACellularRouteComparison: @unchecked Sendable {
+    private let queue: DispatchQueue
+    private let interface: NWInterface
+    private let contract: DNSPatchContract
+    private let monitor = NWPathMonitor(requiredInterfaceType: .cellular)
+    private var sockets: [String: NWConnection] = [:]
+    private var waiting = Set<String>()
+    private var preparing = Set<String>()
+    private var stopped = false
+    private var freshPending = true
+    private var synthesisPending = true
+    private let startTime = ProcessInfo.processInfo.systemUptime
+
+    init(queue: DispatchQueue, interface: NWInterface, contract: DNSPatchContract) {
+        self.queue = queue
+        self.interface = interface
+        self.contract = contract
+    }
+
+    func start(original: NWPath?) {
+        guard let literal = contract.serverAddresses.first(where: { IPv4Address($0) != nil }) else { return }
+        record("original-v4-udp", "waiting-posix-50", original)
+        probe("v4-udp", literal, interface)
+        probe("v4-tcp", literal, interface, tcp: true)
+        probe("hostname-udp", contract.serverName, interface)
+        if let v6 = contract.serverAddresses.first(where: { IPv6Address($0) != nil }) {
+            probe("v6-udp", v6, interface)
+        } else { record("v6-udp", "unconfigured", nil) }
+
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self, !stopped, freshPending else { return }
+            freshPending = false
+            monitor.cancel()
+            guard path.status == .satisfied, let fresh = path.availableInterfaces.first(where: { $0.type == .cellular }) else {
+                record("fresh-monitor", "inactive", path)
+                return
+            }
+            // Never move a diagnostic onto a second cellular subscription.
+            guard fresh == interface else { record("fresh-monitor", "changed", path); return }
+            record("fresh-monitor", "same", path)
+            probe("fresh-v4-udp", literal, fresh)
+        }
+        monitor.start(queue: queue)
+        // getaddrinfo cannot be pinned to a specific interface. Treat its result only as
+        // a candidate and constrain the separate UDP evaluation to the original link.
+        DispatchQueue.global(qos: .utility).async { [weak self, queue, contract] in
+            let translated = Self.synthesizedAddress(literal, contract: contract)
+            queue.async { [weak self] in
+                guard let self, !stopped else { return }
+                synthesisPending = false
+                guard let translated else { record("synthesized-udp", "no-candidate", nil); return }
+                probe("synthesized-udp", translated, interface)
+            }
+        }
+        queue.asyncAfter(deadline: .now() + 4) { [weak self] in self?.cancel(reason: "deadline") }
+    }
+
+    func cancel(reason: String = "cancelled") {
+        guard !stopped else { return }
+        stopped = true
+        if freshPending { record("fresh-monitor", reason, nil) }
+        if synthesisPending { record("synthesized-udp", reason, nil) }
+        monitor.cancel()
+        for (kind, socket) in sockets {
+            record(kind, reason, socket.currentPath)
+            socket.cancel()
+        }
+        sockets.removeAll()
+    }
+
+    private func probe(_ kind: String, _ host: String, _ binding: NWInterface, tcp: Bool = false) {
+        let parameters = tcp ? NWParameters.tcp : NWParameters.udp
+        parameters.requiredInterface = binding
+        let socket = NWConnection(host: NWEndpoint.Host(host), port: contract.serverURL == nil ? 853 : 443, using: parameters)
+        sockets[kind] = socket
+        socket.stateUpdateHandler = { [weak self, weak socket] state in
+            guard let self, !stopped, let socket, sockets[kind] === socket else { return }
+            switch state {
+            case .preparing:
+                if preparing.insert(kind).inserted { record(kind, "preparing", socket.currentPath) }
+                return
+            case .waiting(let error):
+                if waiting.insert(kind).inserted { record(kind, "waiting-" + Self.code(error), socket.currentPath) }
+                return
+            case .ready: record(kind, "ready", socket.currentPath)
+            case .failed(let error): record(kind, "failed-" + Self.code(error), socket.currentPath)
+            default: return
+            }
+            sockets[kind] = nil
+            socket.cancel()
+        }
+        socket.start(queue: queue)
+    }
+
+    private static func synthesizedAddress(_ literal: String, contract: DNSPatchContract) -> String? {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_DGRAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(literal, nil, &hints, &result) == 0, let first = result else { return nil }
+        defer { freeaddrinfo(first) }
+        var cursor = result
+        while let item = cursor?.pointee {
+            cursor = item.ai_next
+            guard item.ai_family == AF_INET6 else { continue }
+            var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(item.ai_addr, item.ai_addrlen, &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0,
+                  let address = buffer.withUnsafeBufferPointer({ $0.baseAddress.flatMap { String(validatingCString: $0) } }),
+                  contract.admitsObservedEndpoint(address),
+                  !contract.serverAddresses.contains(where: { ResolverAddressIdentity.denotesSameAddress($0, address) }) else { continue }
+            return address
+        }
+        return nil
+    }
+
+    static func family(_ path: NWPath?) -> String {
+        guard case .hostPort(let host, _) = path?.remoteEndpoint else { return "unknown" }
+        switch host {
+        case .ipv4: return "ipv4"
+        case .ipv6: return "ipv6"
+        default: return "unknown"
+        }
+    }
+
+    private static func code(_ error: NWError) -> String {
+        switch error {
+        case .posix(let value): "posix-\(value.rawValue)"
+        case .dns(let value): "dns-\(value)"
+        case .tls(let value): "tls-\(value)"
+        default: "other"
+        }
+    }
+
+    private func record(_ kind: String, _ state: String, _ path: NWPath?) {
+        let elapsed = Int((ProcessInfo.processInfo.systemUptime - startTime) * 1000)
+        LavaSecDeviceDebugLog.append(component: "tunnel", event: "qa-cellular-route-sample", details: [
+            "routeCase": kind, "state": state, "elapsedMs": "\(elapsed)", "effectiveFamily": Self.family(path),
+            "supportsV4": path.map { String($0.supportsIPv4) } ?? "unknown",
+            "supportsV6": path.map { String($0.supportsIPv6) } ?? "unknown",
+            "usesCellular": path.map { String($0.usesInterfaceType(.cellular)) } ?? "unknown",
+            "pathReason": path.map { $0.status == .unsatisfied ? String(describing: $0.unsatisfiedReason) : String(describing: $0.status) } ?? "unknown"
+        ])
+    }
+}
+#endif

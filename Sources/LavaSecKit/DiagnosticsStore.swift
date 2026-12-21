@@ -13,6 +13,56 @@ public enum LocalLogRetention {
     public static var fineGrainedWindow: TimeInterval { TimeInterval(fineGrainedDays) * 86_400 }
 }
 
+/// Local Domain History evidence for one client. No addresses, packet bytes or alias names.
+/// An accepted packet write says nothing about subsequent HTTP requests or app receipt.
+public struct DNSReplyEvidence: Codable, Hashable, Sendable {
+    /// Where the final reply came from, after filtering each waiting client.
+    public enum Source: String, Codable, Sendable {
+        /// A live response from the configured DNS ladder.
+        case upstream
+        /// A previously validated response from the cache.
+        case cache
+        /// Intentional local NODATA on a tunnel that drops IPv6.
+        case suppressedAAAA
+        /// A locally synthesized SERVFAIL.
+        case localFailure
+        /// A local filter decision replaced any upstream answer.
+        case block
+    }
+
+    /// Outcome of building and submitting the datagram to the packet flow.
+    public enum Write: String, Codable, Sendable {
+        /// The packet flow accepted the datagram.
+        case accepted
+        /// The packet flow returned false.
+        case refused
+        /// The datagram could not fit its IP length field.
+        case oversized
+        /// No payload could be constructed for this client.
+        case notBuilt
+    }
+
+    /// Numeric client question type, including unknown types.
+    public let queryType: UInt16
+    /// Final reply origin.
+    public let source: Source
+    /// Full EDNS code when known, including authoritative negatives and resolver errors.
+    public let rcode: UInt16?
+    /// Validated terminal addresses for A/AAAA only. Zero is distinct from unknown.
+    public let terminalAddresses: UInt16?
+    /// Packet flow submission result.
+    public let write: Write
+
+    /// Constructs a bounded observation without retaining the DNS message.
+    public init(queryType: UInt16, source: Source, rcode: UInt16?, terminalAddresses: UInt16?, write: Write) {
+        self.queryType = queryType
+        self.source = source
+        self.rcode = rcode
+        self.terminalAddresses = terminalAddresses
+        self.write = write
+    }
+}
+
 /// A locally recorded DNS query and its filtering decision.
 public struct DNSQueryEvent: Identifiable, Hashable, Codable, Sendable {
     /// The stable identifier of the query event.
@@ -23,14 +73,18 @@ public struct DNSQueryEvent: Identifiable, Hashable, Codable, Sendable {
     public let domain: String
     /// The filtering decision made for the query.
     public let decision: FilterDecision
+    /// Absent for legacy events and decisions without a measured reply.
+    public let reply: DNSReplyEvidence?
 
     /// Creates a DNS query event, normalizing the supplied domain when possible.
     public init(
         id: UUID = UUID(),
         timestamp: Date = Date(),
         domain: String,
-        decision: FilterDecision
+        decision: FilterDecision,
+        reply: DNSReplyEvidence? = nil
     ) {
+        self.reply = reply
         self.id = id
         self.timestamp = timestamp
         self.domain = (try? DomainName.normalize(domain)) ?? domain.lowercased()
@@ -686,7 +740,9 @@ public struct DiagnosticsStore: Codable, Sendable {
         domain: String,
         decision: FilterDecision,
         keepFilteringCounts: Bool = true,
-        keepDomainHistory: Bool
+        keepDomainHistory: Bool,
+        decisionTime: Date = Date(),
+        reply: DNSReplyEvidence? = nil
     ) -> Bool {
         // Fail-closed blocks ("protection could not resolve this safely" — every domain is
         // blocked while no usable snapshot is resident) are NOT curated matches and are not
@@ -724,7 +780,13 @@ public struct DiagnosticsStore: Codable, Sendable {
             return keepFilteringCounts
         }
 
-        events.append(DNSQueryEvent(domain: domain, decision: decision))
+        // The write can finish after a clear. Keep the fallback ring and Top Domains
+        // on the same side of the millisecond boundary as the SQLite history.
+        if let cleared = lastAppliedDomainHistoryClearAt,
+           DNSEventLog.clearFloorMilliseconds(for: decisionTime) <= DNSEventLog.clearFloorMilliseconds(for: cleared) {
+            return keepFilteringCounts
+        }
+        events.append(DNSQueryEvent(timestamp: decisionTime, domain: domain, decision: decision, reply: reply))
 
         if events.count > maxEvents {
             events.removeFirst(events.count - maxEvents)

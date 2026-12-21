@@ -9,18 +9,27 @@ final class BackupRestoreSession: ObservableObject {
     @Published private var recoveryInput = BackupRecoveryPhraseInput()
     var recoveryPhrasePaste: String { recoveryInput.pastedPhrase }
     var recoveryWords: [String] { recoveryInput.words }
-    @Published private(set) var mode: BackupRestoreMode = .deviceKey
+    @Published private(set) var mode: BackupRestoreMode = .recoveryCode
     @Published private(set) var restoreStatus: RestoreStatus = .choosing
     @Published private(set) var isRestoring = false
     @Published private(set) var review: BackupRestoreReview?
     @Published private(set) var resolverChangeConfirmed = false
     private let backup: BackupController
+    private let file: PortableBackupFile
     private let viewModel: AppViewModel
+    let methods: [BackupRestoreMode]
+    // A passkey sheet can finish before Lava becomes active again. Keep the result for
+    // this visit, while credential entry and announcements still need an authorized read.
+    // The bridge withholds the whole projection until the read fence passes again.
+    // pinned: AccountBackupSessionSourceTests.testNativeSessionsFenceAsyncCompletionsAndDiscardExactPreparedReview
+    private let isCurrentVisit: () -> Bool
     private let isCurrent: () -> Bool
     private var restoreTask: Task<Void, Never>?
     private var retired = false
-    init(backup: BackupController, viewModel: AppViewModel, isCurrent: @escaping () -> Bool) {
-        self.backup = backup; self.viewModel = viewModel; self.isCurrent = isCurrent
+    init(backup: BackupController, viewModel: AppViewModel, file: PortableBackupFile, isCurrentVisit: @escaping () -> Bool, isCurrent: @escaping () -> Bool) {
+        self.backup = backup; self.viewModel = viewModel; self.file = file; self.isCurrentVisit = isCurrentVisit; self.isCurrent = isCurrent
+        methods = file.passkey == nil ? [.recoveryCode] : [.passkey, .recoveryCode]
+        mode = methods[0]
     }
     var restoreSecret: String {
         guard mode == .recoveryCode else { return "" }
@@ -28,7 +37,7 @@ final class BackupRestoreSession: ObservableObject {
     }
     var canContinue: Bool { !isRestoring && (review.map { !$0.plan.requiresResolverConfirmation || resolverChangeConfirmed } ?? (!mode.isUnavailable && (!mode.requiresTypedSecret || !restoreSecret.isEmpty))) }
     func retire() { guard !retired else { return }; retired = true; restoreTask?.cancel(); if let review { backup.discardPreparedBackupRestore(id: review.id) }; review = nil; clearSecret() }
-    func setMode(_ value: BackupRestoreMode) { guard !isRestoring, review == nil else { return }; mode = value; restoreStatus = .choosing }
+    func setMode(_ value: BackupRestoreMode) { guard methods.contains(value), !isRestoring, review == nil else { return }; mode = value; restoreStatus = .choosing }
     func setResolverConfirmed(_ value: Bool) { guard !isRestoring, review != nil else { return }; resolverChangeConfirmed = value }
     func setPastedPhrase(_ value: String) { guard !isRestoring, mode == .recoveryCode, isCurrent() else { return }; recoveryInput.setPastedPhrase(value) }
     func setWord(_ value: String, at index: Int) { guard !isRestoring, mode == .recoveryCode, isCurrent() else { return }; recoveryInput.setWord(value, at: index) }
@@ -40,11 +49,16 @@ final class BackupRestoreSession: ObservableObject {
         restoreTask = Task { [weak self] in
             guard let self else { return }; defer { if !retired { isRestoring = false } }
             do {
-                let prepared = try await backup.prepareEncryptedBackupRestore(secret: unlockSecret, mode: unlockMode)
-                guard !Task.isCancelled, !retired, isCurrent() else { backup.discardPreparedBackupRestore(id: prepared.id); throw CancellationError() }
+                let prepared = try await backup.prepareEncryptedBackupRestore(file: file, secret: unlockSecret, mode: unlockMode)
+                guard !Task.isCancelled, !retired, isCurrentVisit() else { backup.discardPreparedBackupRestore(id: prepared.id); throw CancellationError() }
                 review = prepared; clearSecret(); resolverChangeConfirmed = false; restoreStatus = .reviewing
-                LavaAccessibilityAnnouncer.announce(RestoreStatus.reviewing.title.lavaLocalized)
-            } catch { guard !retired, isCurrent() else { return }; if error is CancellationError { restoreStatus = .cancelled } else { reportRestoreFailure(error) } }
+                if isCurrent() { LavaAccessibilityAnnouncer.announce(RestoreStatus.reviewing.title.lavaLocalized) }
+            } catch {
+                guard !retired else { return }
+                if error is CancellationError || !isCurrentVisit() { restoreStatus = .cancelled }
+                else if isCurrent() { reportRestoreFailure(error) }
+                else { restoreStatus = Self.failureStatus(for: error) }
+            }
         }
     }
     func confirmRestore() {
@@ -56,14 +70,15 @@ final class BackupRestoreSession: ObservableObject {
             do {
                 let completion = try await backup.confirmPreparedBackupRestore(id: review.id, resolverChangeConfirmed: resolverChangeConfirmed)
                 backup.discardPreparedBackupRestore(id: review.id)
-                guard !Task.isCancelled, !retired, isCurrent() else { LavaFeedbackCoordinator.shared.finish("backup.restore", feedbackID, .failed, cancelled: true); return }
+                guard !retired else { LavaFeedbackCoordinator.shared.finish("backup.restore", feedbackID, .failed, cancelled: true); return }
                 self.review = nil; restoreStatus = completion == .complete ? .success : .restoredNeedsAttention
                 LavaFeedbackCoordinator.shared.finish("backup.restore", feedbackID, completion == .complete ? .succeeded : .attentionRequired)
-                LavaAccessibilityAnnouncer.announce(restoreStatus.title.lavaLocalized + " " + restoreStatus.detail.lavaLocalized)
+                if isCurrent() { LavaAccessibilityAnnouncer.announce(restoreStatus.title.lavaLocalized + " " + restoreStatus.detail.lavaLocalized) }
             } catch {
                 backup.discardPreparedBackupRestore(id: review.id)
-                guard !retired, isCurrent() else { LavaFeedbackCoordinator.shared.finish("backup.restore", feedbackID, .failed, cancelled: true); return }
-                self.review = nil; reportRestoreFailure(error)
+                guard !retired else { LavaFeedbackCoordinator.shared.finish("backup.restore", feedbackID, .failed, cancelled: true); return }
+                self.review = nil
+                if isCurrent() { reportRestoreFailure(error) } else { restoreStatus = Self.failureStatus(for: error) }
                 let cancelled: Bool; if case .cancelled = Self.failureStatus(for: error) { cancelled = true } else { cancelled = false }
                 LavaFeedbackCoordinator.shared.finish("backup.restore", feedbackID, .failed, cancelled: cancelled)
             }
@@ -90,6 +105,17 @@ final class BackupRestoreSession: ObservableObject {
         func resolver(_ config: AppConfiguration, fallback: Bool = false) -> String { fallback ? LavaStrings.resolverName(config.fallbackResolverPreset, customName: config.fallbackCustomResolverName) : LavaStrings.resolverName(config.resolverPreset, customName: config.customResolverName) }
         let a = plan.previousConfiguration, b = plan.configuration
         var rows = [row("Protection on this device", state(a.protectionEnabled), state(b.protectionEnabled)), row("Primary DNS", resolver(a), resolver(b)), row("Fallback DNS", resolver(a, fallback: true), resolver(b, fallback: true)), row("Fallback to Device DNS", state(a.fallbackToDeviceDNS), state(b.fallbackToDeviceDNS)), row("Fallback to alternative DNS", state(a.usesEncryptedDeviceDNSFallback), state(b.usesEncryptedDeviceDNSFallback)), row("Saved custom DNS", savedCustomDNS(a), savedCustomDNS(b)), row("Filtering Counts", state(a.keepFilteringCounts), state(b.keepFilteringCounts)), row("Domain diagnostics", state(a.keepDomainDiagnostics), state(b.keepDomainDiagnostics)), row("Network Activity", state(a.keepNetworkActivity), state(b.keepNetworkActivity)), row("Lava Guard progress", state(a.keepLavaGuardProgress), state(b.keepLavaGuardProgress)), row("Unlocked Lava Guards", unlocks(a.lavaGuardUnlocks), unlocks(b.lavaGuardUnlocks)), row("Active filter", plan.previousLibrary.activeFilter.name, plan.library.activeFilter.name)]
+        if a.dnsResolutionSelections.contains(where: { !$0.isEnabled }) || b.dnsResolutionSelections.contains(where: { !$0.isEnabled }) {
+            func tiers(_ configuration: AppConfiguration) -> String {
+                configuration.dnsResolutionSelections.enumerated().map { index, selection in
+                    let name = selection.resolver.map { LavaStrings.resolverName($0, customName: selection.name) } ?? selection.id
+                    let addresses = selection.id == DNSResolverPreset.customID ? [selection.primary, selection.secondary] : []
+                    return (["T\(index + 1)", state(selection.isEnabled), name] + addresses)
+                        .filter { !$0.isEmpty }.joined(separator: " · ")
+                }.joined(separator: "\n")
+            }
+            rows.append(row("DNS", tiers(a), tiers(b)))
+        }
         rows.append(row("Filters", orderedFilters(plan.previousLibrary), orderedFilters(plan.library)))
         var sections: [[String: Any]] = [["id": "settings", "rows": rows, "notes": [[String: String]]()]]
         for (index, change) in plan.filterChanges.enumerated() {
@@ -128,34 +154,9 @@ enum RestoreStatus: Equatable {
     var tone: String { switch self { case .failed, .restoredNeedsAttention: "warning"; case .cancelled: "neutral"; default: "green" } }
 }
 enum BackupRestoreMode: String, CaseIterable, Equatable {
-    case deviceKey
     case passkey
     case recoveryCode
-
-    var title: String {
-        switch self {
-        case .deviceKey:
-            "This Device"
-        case .passkey:
-            "Passkey"
-        case .recoveryCode:
-            "Recovery"
-        }
-    }
-
-    var requiresTypedSecret: Bool {
-        switch self {
-        case .deviceKey, .passkey:
-            false
-        case .recoveryCode:
-            true
-        }
-    }
-
-    var isUnavailable: Bool {
-        switch self {
-        case .deviceKey, .passkey, .recoveryCode:
-            false
-        }
-    }
+    var title: String { self == .passkey ? "Passkey" : "Recovery" }
+    var requiresTypedSecret: Bool { self == .recoveryCode }
+    var isUnavailable: Bool { false }
 }

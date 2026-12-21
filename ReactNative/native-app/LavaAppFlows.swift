@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
 import LavaSecKit
+import LavaSecAppServices
 import LavaSecPresentation
 
 /// Immutable bundled text is read once, rather than on every native publication.
@@ -31,6 +32,7 @@ enum LavaAppSheetSizing {
 struct LavaAppNativeFlow: Identifiable {
     var id = UUID()
     let name: String
+    var backupFile: PortableBackupFile? = nil
     var wireGuardIndex = 0
     var wireGuardGeneration: UInt64? = nil
     var wireGuardDraftID: String? = nil
@@ -89,7 +91,7 @@ extension LavaAppBridge {
         if flow.isImport {
             guard let state = importProjection(flow) else { return nil }; result["import"] = state
         }
-        if ["account", "backupSetup", "backupRestore"].contains(flow.name) {
+        if ["backupSetup", "backupRestore"].contains(flow.name) {
             guard let state = accountBackupProjection(flow) else { return nil }; result["accountBackup"] = state
         }
         if flow.name == "licenses" {
@@ -118,7 +120,7 @@ extension LavaAppBridge {
         }
         if action == "foreground.dismiss" {
             guard !flow.isImport else { throw CommandError("Read access changed.") }
-            if ["account", "backupSetup", "backupRestore"].contains(flow.name) {
+            if ["backupSetup", "backupRestore"].contains(flow.name) {
                 return try await accountBackupCommand(["id": flow.id.uuidString, "command": ["action": "close"]])
             }
             if flow.name == "vpnConfiguration" {
@@ -153,7 +155,7 @@ extension LavaAppBridge {
         // Library entry and every editing command retain their stronger scope.
         if action == "foreground.enter", flow.isImport {
             try await authorize(.appUnlock, "Unlock Lava")
-        } else if action == "foreground.enter", ["account", "backupSetup", "backupRestore", "phoneQA"].contains(flow.name) {
+        } else if action == "foreground.enter", ["backupSetup", "backupRestore", "phoneQA"].contains(flow.name) {
             try await authorize(.appSettings, "Open Lava settings")
         } else if action == "foreground.enter", ["passcode", "phoneQASheet"].contains(flow.name) {
             try await authorize(.appUnlock, "Unlock Lava")
@@ -254,7 +256,7 @@ extension LavaAppBridge {
 }
 
 extension LavaAppNativeFlow {
-    var usesReactPresentation: Bool { ["createFilter", "renameFilter", "deleteFilters", "automation", "licenses", "feedback", "vpnConfiguration", "account", "backupSetup", "backupRestore", "passcode", "import", "importCode", "importScan", "deepLinkImport", "phoneQA", "phoneQASheet"].contains(name) }
+    var usesReactPresentation: Bool { ["createFilter", "renameFilter", "deleteFilters", "automation", "licenses", "feedback", "vpnConfiguration", "backupSetup", "backupRestore", "passcode", "import", "importCode", "importScan", "deepLinkImport", "phoneQA", "phoneQASheet"].contains(name) }
 }
 
 /// Native system and security flows retain their established presentation,

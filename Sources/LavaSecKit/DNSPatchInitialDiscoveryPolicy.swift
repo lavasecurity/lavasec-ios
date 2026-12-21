@@ -39,6 +39,7 @@ public struct DNSPatchInitialDiscoveryPolicy: Sendable {
     }
 
     private var states: [Interface: State] = [.wifi: .awaitingPath, .cellular: .awaitingPath]
+    private var admitted: Set<Interface> = []
     private var nextToken: UInt64 = 0
     private var isFinished = false
 
@@ -50,6 +51,7 @@ public struct DNSPatchInitialDiscoveryPolicy: Sendable {
     @discardableResult
     public mutating func pathObserved(_ interface: Interface, isSatisfied: Bool) -> Action {
         guard !isFinished else { return .none }
+        admitted.remove(interface)
         if !isSatisfied {
             states[interface] = .settled
             return completeIfSettled()
@@ -67,13 +69,31 @@ public struct DNSPatchInitialDiscoveryPolicy: Sendable {
         guard !isFinished, states[interface] == .evaluating(token) else { return .none }
         guard endpointIsAdmitted else { return finish(.failed(.evaluationFailed)) }
         states[interface] = .settled
+        admitted.insert(interface)
         return completeIfSettled()
     }
 
     /// Ends the entire initial budget, including monitor silence and pending evaluations.
-    public mutating func deadlineDidExpire() -> Action {
+    ///
+    /// `networkDown` names the interfaces whose evaluation is, at this instant, waiting on the
+    /// system's own "network is down" error. Such an interface carries no packets, so it has no
+    /// translated destination to miss, and it settles like an inactive one, but only when
+    /// another interface already produced an admitted endpoint. The owner keeps its observer
+    /// alive so the endpoint is still delivered when the interface comes up. Every other
+    /// pending state, a silent monitor included, still fails.
+    ///
+    /// Field evidence: with Wi-Fi ready and cellular down, 20 of 20 evaluations timed out and
+    /// startup stayed blocked for 138 s and 436 s (lavasec-infra
+    /// plans/2026-12-18-ios-connectivity-recovery-tree-hardening-plan.md, defect 12).
+    /// pinned: DNSPatchInitialDiscoveryPolicyTests.testADownInterfaceSettlesAtTheDeadlineOnlyBesideAnAdmittedOne
+    public mutating func deadlineDidExpire(networkDown: Set<Interface> = []) -> Action {
         guard !isFinished else { return .none }
-        return finish(.failed(.timedOut))
+        let pending = states.filter { $0.value != .settled }
+        let onlyDownInterfacesRemain = !pending.isEmpty && pending.allSatisfy { entry in
+            if case .evaluating = entry.value { return networkDown.contains(entry.key) }
+            return false
+        }
+        return finish(onlyDownInterfacesRemain && !admitted.isEmpty ? .succeeded : .failed(.timedOut))
     }
 
     /// Cancels once; later connection, monitor and deadline results have no authority.
@@ -90,6 +110,7 @@ public struct DNSPatchInitialDiscoveryPolicy: Sendable {
     private mutating func finish(_ completion: Completion) -> Action {
         isFinished = true
         states.removeAll()
+        admitted.removeAll()
         return .complete(completion)
     }
 }

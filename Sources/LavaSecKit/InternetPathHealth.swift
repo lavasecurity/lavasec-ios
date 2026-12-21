@@ -43,15 +43,36 @@ public struct InternetPathHealthMonitor: Sendable {
     private var nextDue: TimeInterval = 0
     private var lastStarted: TimeInterval?
     private var failures = 0
+    private var verificationIsCarried = false
+    private var lastCarriedRecoveryOffer: TimeInterval?
 
     /// Creates an inactive monitor.
     public init() {}
 
     /// Invalidates old-path work without resetting the five-second admission floor.
-    public mutating func reset(pathEpoch: UInt64, preserveFailureBackoff: Bool = false) {
+    ///
+    /// `keepingVerificationAt` is for a repeated callback on one unchanged cellular route. An
+    /// unexpired verification is then carried to the new epoch with its original check time,
+    /// instead of returning to `checking`. Cellular monitoring repeats every few seconds on one
+    /// live bearer, and each reset wrote an "internet-unverified" status and then a re-verification
+    /// that asked for a surrender recovery: 236 epochs in 17.8 minutes against ten real path
+    /// changes in the 2026-12-19 field export (lavasec-infra
+    /// plans/2026-12-18-ios-connectivity-recovery-tree-hardening-plan.md, defect 3). The carried
+    /// result still expires on its own clock, is not new verification, and in-flight work is
+    /// still fenced. Wi-Fi never passes a date here: it can roam on one interface index.
+    /// pinned: InternetPathHealthTests.testRepeatedCellularCallbackCarriesVerificationWithoutNewEvidence
+    public mutating func reset(pathEpoch: UInt64, preserveFailureBackoff: Bool = false,
+                               keepingVerificationAt now: Date? = nil) {
         hasNewVerification = false
         serial &+= 1
         inFlight = nil
+        if let now, let current = snapshot, current.isVerified(now: now) {
+            snapshot = .init(state: .verified, pathEpoch: pathEpoch, checkedAt: current.checkedAt)
+            verificationIsCarried = true
+            return
+        }
+        verificationIsCarried = false
+        lastCarriedRecoveryOffer = nil
         if !preserveFailureBackoff || failures == 0 {
             failures = 0
             nextDue = 0
@@ -65,6 +86,24 @@ public struct InternetPathHealthMonitor: Sendable {
         serial &+= 1
         inFlight = nil
         snapshot = nil
+        verificationIsCarried = false
+        lastCarriedRecoveryOffer = nil
+    }
+
+    /// Whether this satisfied path callback may ask for a surrender recovery.
+    ///
+    /// A callback that reset to `checking` always may: the recovery gate then waits for a real
+    /// check. A callback that carried its verification passes that gate at once, so without a
+    /// meter every repeated cellular callback would start a recovery task and its Keychain read.
+    /// Carried callbacks therefore offer one recovery a minute, which is what lets a surrender
+    /// on a busy cellular route still retry once the rolling cap frees a slot. Ask only while a
+    /// surrender stands, or the first offer is spent before it is needed.
+    /// pinned: InternetPathHealthTests.testCarriedCallbacksOfferRecoveryOncePerMinute
+    public mutating func pathCallbackMayOfferRecovery(now: TimeInterval) -> Bool {
+        guard verificationIsCarried else { return true }
+        if let last = lastCarriedRecoveryOffer, now - last < 60 { return false }
+        lastCarriedRecoveryOffer = now
+        return true
     }
 
     /// Admits one sample when ownership, concurrency and monotonic cadence permit.

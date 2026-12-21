@@ -340,6 +340,14 @@ extension AppViewModel {
             if stampsForegroundSwitch {
                 PendingFilterSwitchStore.recordForegroundSwitch(at: switchInitiatedAt, in: LavaSecAppGroup.sharedDefaults)
             }
+            if let diagnosticEvent {
+                Self.withFocusDiagnosticsConsent { consented in
+                    FocusSwitchDiagnostics.recordForegroundCommit(
+                        targetFilterID: id, previousFilterID: previousActiveID,
+                        generation: configuration.configurationGeneration, manual: stampsForegroundSwitch,
+                        event: diagnosticEvent, keepingLocalRecords: consented, in: LavaSecAppGroup.sharedDefaults)
+                }
+            }
             switch publication {
             case .compiled(let prepared):
                 applyCatalogSyncResult(prepared.catalogResult)

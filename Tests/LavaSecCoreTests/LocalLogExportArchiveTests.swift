@@ -4,6 +4,41 @@ import XCTest
 @testable import LavaSecKit
 
 final class LocalLogExportArchiveTests: XCTestCase {
+    func testDomainHistorySeparatesAllowedFromResolverResultsAndLegacyUnknowns() throws {
+        let now = Date()
+        let event = DNSQueryEvent(timestamp: now, domain: "feed.example", decision: .defaultAllow)
+        let json = try JSONEncoder().encode(event)
+        var row = try XCTUnwrap(JSONSerialization.jsonObject(with: json) as? [String: Any])
+        row["reply"] = ["queryType": 1, "source": "upstream", "rcode": 2, "write": "accepted"]
+        let failed = try JSONDecoder().decode(DNSQueryEvent.self, from: JSONSerialization.data(withJSONObject: row))
+        let archive = try LocalLogExportArchive.make(
+            diagnostics: DiagnosticsStore(startedAt: now), domainHistory: .events([event, failed]),
+            networkActivityLog: NetworkActivityLog(), lavaGuardProgress: LavaGuardProgress(),
+            lavaGuardUnlocks: LavaGuardAchievementLedger(), generatedAt: now)
+        let csv = try unzipLogs(archive.data, arguments: ["-p"], member: "domain-history-*.csv")
+        XCTAssertTrue(csv.contains("timestamp,domain,action,reason,qtype,reply_source,rcode,terminal_addresses,packet_write"))
+        XCTAssertTrue(csv.contains("feed.example,allow,defaultAllow,,,,,\n"))
+        XCTAssertTrue(csv.contains("feed.example,allow,defaultAllow,1,upstream,2,,accepted\n"))
+    }
+
+    func testFullExportCompressesHistoryAboveUploadLimitWithoutDroppingRows() throws {
+        let now = Date()
+        let domain = Array(repeating: String(repeating: "a", count: 55), count: 4).joined(separator: ".")
+        let event = DNSQueryEvent(timestamp: now, domain: domain, decision: .defaultAllow)
+        let rows = 20_000
+        let archive = try LocalLogExportArchive.make(
+            diagnostics: DiagnosticsStore(startedAt: now),
+            domainHistory: .events(Array(repeating: event, count: rows)),
+            networkActivityLog: NetworkActivityLog(), lavaGuardProgress: LavaGuardProgress(),
+            lavaGuardUnlocks: LavaGuardAchievementLedger(), generatedAt: now)
+        let limit = 4 * 1024 * 1024
+        XCTAssertGreaterThan(domain.utf8.count * rows, limit)
+        XCTAssertLessThan(archive.data.count, limit)
+        let csv = try unzipLogs(archive.data, arguments: ["-p"], member: "domain-history-*.csv")
+        XCTAssertEqual(csv.split(separator: "\n").count, rows + 1)
+        XCTAssertTrue(csv.contains(domain))
+    }
+
     func testDefaultExportOmitsHistoryEvenWhenDiagnosticsHasQueryEvents() throws {
         let now = Date()
         var diagnostics = DiagnosticsStore(startedAt: now)
@@ -13,7 +48,7 @@ final class LocalLogExportArchiveTests: XCTestCase {
             diagnostics: diagnostics, networkActivityLog: NetworkActivityLog(),
             lavaGuardProgress: LavaGuardProgress(), lavaGuardUnlocks: LavaGuardAchievementLedger(),
             generatedAt: now)
-        let text = String(decoding: archive.data, as: UTF8.self)
+        let text = try extractedLogText(archive.data)
         XCTAssertFalse(text.contains("domain-history-"))
         XCTAssertFalse(text.contains("sensitive-query.example"))
         XCTAssertTrue(text.contains("filtering-counts-"))
@@ -78,7 +113,7 @@ final class LocalLogExportArchiveTests: XCTestCase {
         XCTAssertEqual(archive.filename, "lava-local-logs-2026-06-12-1718.zip")
         XCTAssertTrue(archive.data.starts(with: Data([0x50, 0x4B, 0x03, 0x04])))
 
-        let archiveText = String(decoding: archive.data, as: UTF8.self)
+        let archiveText = try extractedLogText(archive.data)
         XCTAssertTrue(archiveText.contains("filtering-counts-2026-06-12-1718.csv"))
         XCTAssertTrue(archiveText.contains("domain-history-2026-06-12-1718.csv"))
         XCTAssertTrue(archiveText.contains("network-activity-2026-06-12-1718.csv"))
@@ -126,7 +161,7 @@ final class LocalLogExportArchiveTests: XCTestCase {
             calendar: calendar
         )
 
-        let archiveText = String(decoding: archive.data, as: UTF8.self)
+        let archiveText = try extractedLogText(archive.data)
         XCTAssertTrue(archiveText.contains("depth-allowed.example"))
         XCTAssertTrue(archiveText.contains("depth-blocked.example"))
         XCTAssertFalse(archiveText.contains("ring-only.example"))
@@ -214,7 +249,7 @@ final class LocalLogExportArchiveTests: XCTestCase {
             calendar: calendar
         )
 
-        let archiveText = String(decoding: archive.data, as: UTF8.self)
+        let archiveText = try extractedLogText(archive.data)
         XCTAssertTrue(archiveText.contains("device-debug-log-2026-06-18-1412.jsonl"))
         XCTAssertTrue(archiveText.contains("self-reconnect-suppressed"))
         XCTAssertTrue(archiveText.contains("device-dns-captured"))
@@ -242,7 +277,7 @@ final class LocalLogExportArchiveTests: XCTestCase {
             calendar: calendar
         )
 
-        XCTAssertFalse(String(decoding: archive.data, as: UTF8.self).contains("device-debug-log-"))
+        XCTAssertFalse(try extractedLogText(archive.data).contains("device-debug-log-"))
     }
 
     func testManifestDeclaresFormatV2AndCarriesBuildProvenance() throws {
@@ -268,7 +303,7 @@ final class LocalLogExportArchiveTests: XCTestCase {
             calendar: calendar
         )
 
-        let archiveText = String(decoding: archive.data, as: UTF8.self)
+        let archiveText = try extractedLogText(archive.data)
         XCTAssertTrue(archiveText.contains("lava-local-logs-zip-v2"))
         XCTAssertTrue(archiveText.contains("app_version"))
         XCTAssertTrue(archiveText.contains("1781939878"))
@@ -301,7 +336,7 @@ final class LocalLogExportArchiveTests: XCTestCase {
             calendar: calendar
         )
 
-        let archiveText = String(decoding: archive.data, as: UTF8.self)
+        let archiveText = try extractedLogText(archive.data)
         XCTAssertTrue(archiveText.contains("lava-local-logs-zip-v2"))
         XCTAssertTrue(archiveText.contains("app_version"))
         XCTAssertFalse(archiveText.contains("source_revision")) // empty -> omitted
@@ -331,7 +366,7 @@ final class LocalLogExportArchiveTests: XCTestCase {
             calendar: calendar
         )
 
-        let archiveText = String(decoding: archive.data, as: UTF8.self)
+        let archiveText = try extractedLogText(archive.data)
         XCTAssertTrue(archiveText.contains("startTunnel-begin"))
         XCTAssertTrue(archiveText.contains("appVersion"))
         XCTAssertTrue(archiveText.contains("1781939878"))
@@ -365,5 +400,28 @@ final class LocalLogExportArchiveTests: XCTestCase {
         components.hour = hour
         components.minute = minute
         return components.date ?? Date(timeIntervalSince1970: 0)
+    }
+}
+
+/// Use the system ZIP reader to validate headers and CRCs independently of the writer.
+/// Searching compressed bytes would silently pass negative privacy assertions.
+func extractedLogText(_ data: Data) throws -> String {
+    try unzipLogs(data, arguments: ["-Z1"]) + "\n" + unzipLogs(data, arguments: ["-p"])
+}
+
+private func unzipLogs(_ data: Data, arguments: [String], member: String? = nil) throws -> String {
+    try withTemporaryDirectory(prefix: "log-export") { directory in
+        let url = directory.appendingPathComponent("export.zip")
+        try data.write(to: url)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        process.arguments = arguments + [url.path] + (member.map { [$0] } ?? [])
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        let output = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        return String(decoding: output, as: UTF8.self)
     }
 }

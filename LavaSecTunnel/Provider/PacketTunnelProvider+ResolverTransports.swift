@@ -659,6 +659,13 @@ extension PacketTunnelProvider {
         // the pre-warms it kicks; the capture happens here, not on the far side of the
         // bootstrap service's queue hop (PR #524).
         prewarmResolverBootstrapIfNeeded(admittedAtEpoch: currentResolverAdmissionEpoch())
-        scheduleResolverSmokeProbeIfNeeded(reason: "network-settled")
+        // Recapture above may have rotated the scope. Use the same fresh decision
+        // as the heartbeat for both verification and driver-owned outage checks.
+        if chainedRuntime != nil {
+            publishProtectionStatus()
+            requestChainedDNSCheckIfDue()
+        } else {
+            scheduleResolverSmokeProbeIfNeeded(reason: "network-settled")
+        }
     }
 }

@@ -67,14 +67,7 @@ enum ProtectionPauseDuration: CaseIterable, Identifiable {
 // diagnostics/bug-report peel — the controller owns the send state machine and
 // the attested submit end to end.
 
-// LavaSecurityPlusEntitlementSyncClient (+ its request/error types) moved to
-// LavaSecurityPlusController.swift with the Phase D2 billing peel — the controller
-// owns the server entitlement sync end to end.
-
-// EncryptedBackupState lives in LavaSecAppServices (EncryptedBackupState.swift); the whole
-// encrypted-backup feature (EncryptedBackupError, passkey setup, upload/restore, the
-// automatic-backup debounce) now lives in BackupController.swift (Phase D1 backup peel) —
-// this hub keeps only the BackupHubBridging conformance in AppViewModel+HubBridges.swift.
+// BackupController owns encrypted file operations through BackupHubBridging.
 
 @MainActor
 final class FilterPreparationProgressPresenter {
@@ -358,28 +351,8 @@ final class AppViewModel: ObservableObject {
     // plane is already readable. Recover these independently of the shared-state flag.
     // pinned: ProtectedPreferenceRecoverySourceTests.testLaunchUnlockAndForegroundUseTheSameRecovery
     var protectedPreferenceRecovery = ProtectedPreferenceRecovery()
-    // True while the in-memory library ORIGINATED from a launch-time reseed over an absent,
-    // corrupt, or unreadable store. A seeded library is then recovery scaffolding, not user
-    // intent, so BackupController suppresses the debounced automatic backup and its
-    // pre-upload local re-seal while this is set — auto-uploading a reseed would overwrite
-    // the user's last good server backup with a wipe (incident plan latent-3), while the
-    // stale local envelope keeps preserving that last good state for a manual upload.
-    // Deliberately NOT set when the reseed replaces a readable, invariant-valid old-schema /
-    // lost-write-race library, NOR for the pre-library build's legacy upgrade (absent
-    // library beside a readable, decoded config): both are the designed upgrade migration,
-    // and suppressing there froze every later edit out of the envelope for users onboarding
-    // never reruns for (Codex P2 rounds 2 + 7 on #376). PERSISTED
-    // recovery reseeds (absent/corrupt) also stamp a durable marker so the suppression
-    // survives relaunches — the reseed lands on disk as a valid current-schema library the
-    // next launch would otherwise happily accept and lift (Codex P1). Cleared when the
-    // library becomes user-authoritative again: a completed backup restore, the explicit
-    // restore-to-default, the onboarding seed, or — for the never-persisted unreadable
-    // placeholder — the recovery reload accepting the user's real file. Staying suppressed
-    // until one of those explicit recoveries is the deliberate stance: the remote envelope
-    // holds the user's last good library, and only a user action may supersede it. Manual
-    // Back Up Now stays available and uploads the PRESERVED (pre-reseed) envelope, which is
-    // exactly what it should preserve. Distinct from didReseedFilterLibraryOnLastLoad, whose
-    // background-publish semantics must not change with these clears.
+    // Track launch-time recovery seeds until an authoritative library is restored.
+    // Retain the durable marker for compatibility with earlier builds.
     var libraryOriginatesFromLaunchReseed = false
     // Durable companion to libraryOriginatesFromLaunchReseed (Codex P1 on #376): a CORRUPT
     // (or absent) store's reseed is PERSISTED as a valid current-schema library, so on the
@@ -764,15 +737,9 @@ final class AppViewModel: ObservableObject {
     @Published var compiledRuleCount = 0
     @Published var protectedRuleCount = 0
     @Published var compiledBlocklistRuleCount = 0
-    // The backup @Published state (encryptedBackupState, isBackingUpNow,
-    // isBackupMaintenanceInProgress, isAutomaticBackupEnabled) lives on `backup`
-    // (BackupController), which views observe as its own environment object.
     // The LavaSecurity+ billing @Published state (offers, product-load / entitlement-check /
     // purchase flags, expiry, paywall messages) lives on `plus` (LavaSecurityPlusController)
     // since the Phase D2 billing peel — same pattern.
-    // The account @Published state (auth state, per-provider sign-in progress, status
-    // messages, deletion progress) lives on `account` (AccountController) since the
-    // Phase D3 account peel — same pattern.
     // The diagnostics @Published state (the DiagnosticsStore, the rage-shake
     // destination/confirmation, the bug-report draft + send state) lives on `reports`
     // (DiagnosticsController) since the Phase D4 diagnostics/bug-report peel — same
@@ -884,8 +851,8 @@ final class AppViewModel: ObservableObject {
     private var protectionActionPresentation = ProtectionActionPresentation()
     lazy var protectionActionOrchestrator = ProtectionActionOrchestrator { [weak self] kind in
         guard let self else { return }
-        let currentTitle = self.protectionButtonTitle
-        self.protectionActionPresentation.update(action: kind, currentTitle: currentTitle,
+        let currentActions = self.guardStatusPresentation.actions
+        self.protectionActionPresentation.update(action: kind, currentActions: currentActions,
             currentStatus: self.protectionStatus)
         self.isConfiguringVPN = kind != nil
     }
@@ -955,36 +922,7 @@ final class AppViewModel: ObservableObject {
     // one-method bridge. Lazy construction wires the weak bridge after self is initialized;
     // headless background-refresh instances use the same ownership path.
     private(set) lazy var catalog = CatalogController(hub: self)
-    // The account/sign-in feature (the Apple/Google sign-in flows, sign-out, deletion,
-    // the account presentation state, and ownership of AccountAuthService — the ONE
-    // canonical Supabase identity) lives in AccountController (Phase D3, same plan).
-    // Cross-feature reactions stay hub-orchestrated through the AccountHubBridging
-    // conformance in AppViewModel+HubBridges.swift, and the backup/plus bridges reach the
-    // session by delegating through this controller. Lazy so `self` is fully
-    // initialized when the bridge is wired; on the HEADLESS instances (background
-    // catalog refresh) nothing touches it — the pre-peel hub constructed
-    // AccountAuthService eagerly in init, but that init is a pure keychain-session
-    // read, so deferring construction to first use changes no behavior there.
-    private(set) lazy var account = AccountController(hub: self)
-    // The encrypted-backup feature (envelope persistence, crypto orchestration, passkey
-    // setup, upload/restore, the automatic-backup debounce) lives in BackupController
-    // (Phase D1, lavasec-infra plans/2026-07-07-ios-modularization-scaffolding-plan.md).
-    // The hub stays the owner of the library / replacement gate — the controller reaches
-    // them, and the AccountController-owned session (Phase D3), only through the
-    // BackupHubBridging conformance in AppViewModel+HubBridges.swift. Lazy so `self` is fully
-    // initialized when the bridge is wired; on the HEADLESS instances (background catalog
-    // refresh) nothing touches it — those paths never persist shared state — matching the
-    // pre-peel always-present-but-never-loaded backup fields.
-    private(set) lazy var backup = BackupController(
-        hub: self,
-        supabaseConfiguration: account.supabaseConfiguration
-    )
-    // The LavaSecurity+ billing/paywall feature (the local LavaSecurityPlusStore's
-    // product + entitlement boundary, purchase/restore, the server entitlement sync)
-    // lives in LavaSecurityPlusController (Phase D2, same plan). The hub stays the
-    // owner of the configuration/paid flag and the Supabase session — the controller
-    // reaches them only through the LavaSecurityPlusHubBridging conformance in
-    // AppViewModel+HubBridges.swift. Lazy so `self` is fully initialized when the bridge is
+    private(set) lazy var backup = BackupController(hub: self)
     // wired; on the HEADLESS instances (background catalog refresh) nothing touches
     // it — `plus.startLavaSecurityPlusStore()` is gated behind `!headless` below, so
     // the entitlement listener (→ persistConfigurationOnly) never installs there.
@@ -1041,6 +979,8 @@ final class AppViewModel: ObservableObject {
     // with the store's refresh lifecycle (Phase D4 peel).
     var tunnelHealthReadGate = FileModificationReadGate()
     var networkActivityLogReadGate = FileModificationReadGate()
+    // Compacted network-activity slices decoded once per revision; refreshes re-decode only the journal.
+    let networkActivitySliceCache = NetworkActivityLogPersistence.SliceCache()
 
     @Published var sourceStates: [String: SourceSyncState] = [
         DefaultCatalog.blockListProjectBasic.id: .pendingSourceUpdate,
@@ -1141,9 +1081,6 @@ final class AppViewModel: ObservableObject {
                 Task { @MainActor in
                     self?.reloadSharedStateIfBlockedByDataProtection()
                     self?.loadProtectedPreferencesIfAvailable()
-                    if UIApplication.shared.isProtectedDataAvailable {
-                        self?.backup.refreshUnavailableBackupStateAfterUnlock()
-                    }
                     // Also lift an upgrade-transition suppression freeze now that the legacy
                     // marker is readable (Codex P1 on #385); an accepted library never sets
                     // sharedStateUnavailableAtLoad, so the reload above is a no-op for it.
@@ -1374,13 +1311,7 @@ final class AppViewModel: ObservableObject {
 
     var protectionStatus: ProtectionStatus {
         let status: ProtectionStatus
-        if let status = canonicalProviderStatus {
-            // The separately persisted fallback refusal still outranks a positive operational publication.
-            if chainedStartupFailureNotice != nil, status != .connected(.networkUnavailable), status != .internetUnverified, !status.isPendingNetworkSetup, status != .turningOn {
-                return .chainingFailed
-            }
-            return status
-        }
+        if let status = canonicalProviderStatus { return status }
         status = ProtectionStatus.resolve(
             lifecycle: vpnStatus.protectionLifecycleStatus,
             pauseUntil: temporaryProtectionPauseUntil,
@@ -1399,7 +1330,8 @@ final class AppViewModel: ObservableObject {
             connectivity: chainedProjection.ownsHealth
                 ? chainedProjection.connectivity : protectionConnectivityAssessment.severity
         )
-        return protectionActionPresentation.status(whileObserving: status)
+        // A stale snapshot cannot authorize a repair while the provider lease is absent.
+        return protectionActionPresentation.status(whileObserving: status.recommendsReconnect ? .rechecking : status)
     }
 
     var protectionTitle: String {
@@ -1409,31 +1341,7 @@ final class AppViewModel: ObservableObject {
     var guardStatusPresentation: GuardStatusPresentation {
         let status = protectionStatus
         return GuardStatusPresentation(status: status,
-            hasErrorNotice: visibleGuardPanelNotice(for: status)?.isError ?? false,
-            offersDeviceDNSRecapture: offersManualDeviceDNSTierRecapture)
-    }
-
-    private var offersManualDeviceDNSTierRecapture: Bool {
-        guard let profile = tunnelManager?.protocolConfiguration as? NETunnelProviderProtocol,
-              !profile.includeAllNetworks, tunnelHealth.networkPathIsSatisfied,
-              tunnelHealth.dnsTierHealth.contains(where: {
-                  $0.resolverKind == .device && $0.recoveryStatus == .throttled
-              }) else { return false }
-        let physicalEgressPermitted: Bool
-        if configuration.chainedUpstreamEnabled {
-            physicalEgressPermitted = configuration.chainedTierOneFallbackEnabled
-                && storedChainedRoutingPolicyForEnforcement == .splitTunnel
-        } else {
-            physicalEgressPermitted = true
-        }
-        return tunnelHealth.dnsTierHealth.contains { tier in
-            tier.permitsManualDeviceDNSRecapture(
-                in: configuration, healthUpdatedAt: tunnelHealth.updatedAt,
-                connectedAt: tunnelManager?.connection.connectedDate,
-                isConnected: vpnStatus == .connected && tunnelManager?.connection.status == .connected,
-                guardEnabled: userProtectionIntent.isEnabled,
-                physicalEgressPermitted: physicalEgressPermitted)
-        }
+            hasErrorNotice: visibleGuardPanelNotice(for: status)?.isError ?? false)
     }
 
     private func visibleGuardPanelNotice(for status: ProtectionStatus) -> (message: String, isError: Bool)? {
@@ -1460,7 +1368,7 @@ final class AppViewModel: ObservableObject {
         case .vpnUnconfirmed:
             return Self.chainedForwardingUnconfirmedMessage
         case .chainingFailed:
-            return Self.chainedStartupFailureMessage
+            return "VPN forwarding stopped"
         case .connected(let severity):
             return ProtectionConnectivityPresentation.subtitle(for: severity)
         case .networkSetupPending:
@@ -1468,7 +1376,7 @@ final class AppViewModel: ObservableObject {
         case .networkSetupBlocked:
             return "Network setup is blocked. Lava is checking for recovery automatically."
         case .rechecking:
-            return "Lava is checking protection after waking."
+            return "Waiting for a network response."
         case .turningOn:
             return "Starting local filtering."
         case .turningOff:
@@ -1486,11 +1394,14 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    // Keep the label, layout and tone together until release. A health update must
+    // never pair a pending Turn off pill with a second Turn off underneath it.
+    var protectionActions: GuardStatusPresentation.Actions {
+        protectionActionPresentation.pendingActions ?? guardStatusPresentation.actions
+    }
+
     var protectionButtonTitle: String {
-        // Tunnel status can change before the owning action finishes. Keep the
-        // accepted action's label until its real release, including failure/cancellation.
-        if let pendingTitle = protectionActionPresentation.pendingTitle { return pendingTitle }
-        switch guardStatusPresentation.primaryAction {
+        switch protectionActions.primary {
         case .resume: return "Resume now"
         case .reconnect: return "Reconnect"
         case .turnOff: return "Turn off"
@@ -1536,7 +1447,7 @@ final class AppViewModel: ObservableObject {
     }
 
     var protectionActionTone: String {
-        guardStatusPresentation.actionTone.rawValue
+        protectionActions.tone.rawValue
     }
 
     var protectionButtonTint: Color {
@@ -1627,7 +1538,7 @@ final class AppViewModel: ObservableObject {
         vpnStatus == .connected ? .healthy : .inactive
     }
 
-    var protectionConnectivityAssessment: ProtectionConnectivityAssessment {
+    var protectionConnectivityAssessment: ResolverHealthAssessment {
         ProtectionConnectivityPolicy.assessment(
             isConnected: vpnStatus == .connected,
             health: tunnelHealth
@@ -1891,10 +1802,6 @@ final class AppViewModel: ObservableObject {
     var planStatusText: String {
         configuration.hasLavaSecurityPlus ? "Lava Security Plus" : "Free plan"
     }
-
-    // The account presentation state (status/detail text, connection + per-provider
-    // progress flags, sign-in action titles) lives on `account` (AccountController)
-    // since the Phase D3 account peel — views observe it as its own environment object.
 
     var dnsResolverSummaryText: String {
         let preset = configuration.resolverPreset

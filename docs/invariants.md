@@ -152,6 +152,12 @@ callbacks, so stopped providers cannot create or accept new smoke evidence.
   `PacketTunnelDNSRuntimeSourceTests.testResolverHealthContextWritersRouteDistinctEventsWithExactFencing` /
   `PacketTunnelDNSRuntimeSourceTests.testResolverHealthReducerOwnedWritersHaveNoProviderBypasses`.
 
+The [connectivity recovery decision](architecture/connectivity-recovery.md) has one owner.
+Only `ConnectivityHealthSupervisor.decide` selects a step. `commitRecovery` validates it
+on the DNS state queue before cancellation. The publication carries the same decision
+to the app, widgets, intents and notifications. A functioning rescue precludes a disruptive
+DNS restart. `ConnectivityRecoveryTests` and `ConnectivityRecoverySourceTests` cover this boundary.
+
 Canonical tier evidence is owned by `ResolverTierHealth`, separately from the aggregate
 service projection. Raw T0/T1/T2 legs are stamped before merging; another tier's rescue
 cannot clear failure evidence. Current lifecycle/latch/path admission precedes reduction.
@@ -358,9 +364,22 @@ and ordinary settings refresh requests require a serialized follow-up install. A
 while discovery is collecting is absorbed by the initial atomic snapshot; it cannot post
 settings before discovery. Startup readiness first requires an
 explicit initial result for both Wi-Fi and cellular: inactive paths settle without
-an endpoint, while active paths require an admitted endpoint. One overall five-second
-deadline also bounds missing initial monitor callbacks. Failure or expiry fails startup;
+an endpoint, while active paths require an admitted endpoint, with the one exception
+below. One overall five-second
+deadline also bounds missing initial monitor callbacks. Failure fails startup, and so does
+expiry except in that one case;
 empty observations and a silent timeout never approve unknown translated capture.
+The exception: an expiry settles instead of failing when every interface still pending is, at the deadline,
+waiting on the system's own network-down error (`ENETDOWN`), and another interface has
+already produced an admitted endpoint. An interface in that state carries no packets, so it
+has no translated destination in use; it is treated like an inactive path. Its unsent
+connection is kept as the observer, so the endpoint is delivered and installed through the
+ordinary follow-up install when the interface comes up, exactly as for a path that was
+inactive at startup. A silent monitor, any other wait, or no admitted endpoint still fails.
+On IPv6-only cellular a sustained IPv4 ENETDOWN may settle on the same profile's
+exact native IPv6 address after independent same-interface evaluation. Both literals
+remain claimed. The original observer stays live for delayed translations. No other
+interface, address, error or silent timeout authorizes this native-address alternative.
 Admitted endpoints are delivered before settlement, and readiness waits for their
 routes to be installed. Literal duplicates and equivalent IPv6 spellings add no post.
 Stop, failure and lifecycle changes discard the pending drain; a retained discovery-wait
@@ -485,7 +504,11 @@ is what keeps `ChainedSurrenderAutoRecovery` reachable, since it only runs from 
 latch resolved `.chainedSurrendered`. App and provider use `ChainedSurrenderReason` to classify
 that exception consistently. Only `chained-recovery-ready:budgetExhausted`, written after
 confirmed suppression persistence, authorizes recovery; legacy or unconfirmed surrender markers
-remain terminal. A confirmed recoverable marker cannot disable the app's On-Demand mirror or
+remain terminal. Before the store spends an epoch, the recovery opens the chain's own bound UDP
+socket on the routed interface and sends nothing (`ChainedSocketReadinessProbe`). A socket that is
+not ready inside three seconds declines the recovery and leaves the surrender and the budget as
+they were; the status heartbeat retries after one to five minutes, and a route change retries at
+once (`ChainedSocketReadinessRetry`). A confirmed recoverable marker cannot disable the app's On-Demand mirror or
 armed profile. Terminal reconciliation revalidates marker generation, user intent, and live status
 under the lifecycle fence before destructive actions.
 
@@ -1254,25 +1277,21 @@ reboot-before-first-unlock launch (2026-07-14 incident; lavasec-infra
 `plans/2026-07-14-reboot-first-unlock-data-reset-incident-plan.md`): the launch reseed
 stamped seeded defaults at a winning monotonic generation over the user's locked files.
 Guards are layered — reader classification, launch-load persist gating + funnel refusal
-with post-unlock reload, the shared writer's refuse-to-replace-unreadable fence, and the
-automatic-backup suppression that keeps a reseed from propagating to the server copy.
+with post-unlock reload, and the shared writer's refuse-to-replace-unreadable fence.
 Phase 2 (INV-PERSIST-2) removes the common pre-unlock unreadability for control-plane
 files; these guards remain the backstop for the privacy stores (still Class C) and for
 transient I/O unreadability.
 Class-C preference loading is independently deferred until protected data and the real
 shared configuration are available; a readable Class-None control plane does not authorize
 loading or writing fallback customization, progress or saved-game values. First-unlock
-and foreground recovery load the snapshot once before dependent effects/writes. Automatic
-backup suspends on unreadable Keychain evidence without persisting Off over saved consent;
-its unavailable-state retry restores the existing choice without scheduling an upload.
+and foreground recovery load the snapshot once before dependent effects/writes.
+The file exporter rejects a snapshot while shared state is unavailable.
 - Home: `Sources/LavaSecKit/SharedStateFileReader.swift` (classifier);
   `SharedFilterStatePersistence.writeConfigurationAndLibrary` (writer fence);
   `AppViewModel.loadPersistedConfiguration` / `loadOrMigrateFilterLibrary` /
-  `reloadSharedStateIfBlockedByDataProtection` (load gating + recovery);
-  `BackupController.scheduleAutomaticBackupAfterConfigurationChange` (blast radius).
+  `reloadSharedStateIfBlockedByDataProtection` (load gating + recovery).
 - Home (protected preferences): `ProtectedPreferenceRecovery`,
-  `AppViewModel.loadProtectedPreferencesIfAvailable`, `CustomizationController.loadCustomizationPreferences`,
-  and `BackupController.loadAutomaticBackupPreference` / `refreshUnavailableBackupStateAfterUnlock`.
+  `AppViewModel.loadProtectedPreferencesIfAvailable`, and `CustomizationController.loadCustomizationPreferences`.
 - Home (tunnel half): `LavaSecTunnel/Provider/PacketTunnelProvider+FilterDecision.swift` —
   `loadConfigurationClassified` (fail-closed bootstrap + reload abort + nil refresh
   marker on unreadable) and `LavaSecTunnel/Provider/PacketTunnelProvider+ProtectionPause.swift` —
@@ -1281,15 +1300,11 @@ its unavailable-state retry restores the existing choice without scheduling an u
   chmod-based unreadable fixture), `SharedFilterStatePersistenceTests`
   (`testWriteRefusesToReplaceExistingUnreadable*` — executable writer fence),
   `RebootFirstUnlockGuardSourceTests` (pins the load gating, funnel refusal, recovery
-  wiring, and backup suppression), and `TunnelPreUnlockGuardSourceTests` (pins the
-  tunnel's fail-closed bootstrap, refresh retry, reload abort, and canary-gated suite
-  writes).
-- Enforced (protected preferences): `ProtectedPreferenceRecoveryTests` (executable
-  availability/load-once policy), `ProtectedPreferenceRecoverySourceTests` (platform
-  lifecycle/effect wiring), `Tests/NativeProtectedPreferenceRecoveryTests.py` (production
-  loaders and writers with isolated locked/unlocked storage), and
-  `Tests/NativeBackupDeletionCompatibilityTests.py` (consent survives unavailable Keychain,
-  recovery respects explicit Off and completed deletion).
+  wiring), and `TunnelPreUnlockGuardSourceTests` (pins fail-closed bootstrap,
+  refresh retry, reload abort and canary-gated suite writes).
+- Enforced (protected preferences): `ProtectedPreferenceRecoveryTests`,
+  `ProtectedPreferenceRecoverySourceTests` and `Tests/NativeProtectedPreferenceRecoveryTests.py`
+  exercise the availability policy and isolated locked/unlocked storage.
 
 ### INV-PERSIST-2 — Control-plane files carry NSFileProtectionNone; privacy stores stay Class C
 
@@ -1312,7 +1327,8 @@ lavasec-infra `plans/2026-07-14-reboot-first-unlock-data-reset-incident-plan.md`
 provider credentials. Those values share the deliberate Class-None boot-availability trade;
 they are not moved into the app-only passcode keychain by UI authentication.
 The
-PRIVACY stores — `dns-events.sqlite`, `diagnostics.json`, `network-activity-log.json`,
+PRIVACY stores — `dns-events.sqlite`, `diagnostics.json`, `network-activity-log.json` and its
+per-day `network-activity-log.YYYYMMDD.json`/`.jsonl` slices and journal,
 `incident-ledger.json`, `vpn-debug-log.jsonl`, `chained-upstream.json` (which names the
 server a user routes ALL of their traffic through — `INV-CHAIN-4`), and the `catalog-cache`
 downloads outside the retained-compile subdirectory — record user activity and nothing at boot needs them,
@@ -1331,8 +1347,8 @@ privacy vpn-debug rotate lock, so a blanket re-class there would leak Class-None
 path for zero boot benefit.
 The shared notification history (`protection-notification-history.json`) contains only incident
 kind, request ID and delivery time. Its atomic writes use Class None; its dedicated try-only
-lock may refuse a pre-unlock notification update without affecting DNS filtering. Both app and
-tunnel use this one file owner for delivery claims and recovery cleanup.
+lock may refuse a pre-unlock notification update without affecting DNS filtering. The provider alone
+owns delivery claims and recovery cleanup. The app only requests authorization.
 CANARY CONSEQUENCE: the tunnel's protected-content canary
 (`sharedProtectedContentIsReadable` and its static twin) must probe a file that STAYS
 Class C — it probes the shared-defaults SUITE PLIST
@@ -1457,6 +1473,10 @@ steps; an already-dispatched, non-cancellable platform callback must drain while
 fence and execution assertion remain owned. Release the fence before ending the
 assertion, including error and cancellation paths. Extensions retain their system-owned
 execution lifetime; the package owns no UIKit dependency.
+Both app configuration/library writers obtain time before the synchronous write and
+release it after the last lock, including artifact publication. Launch repair defers
+on refusal and repeats its generation check on retry. App-hosted Shortcut switches
+also hold execution time while the shared switch engine owns its locks.
 - Enforced: `ProtectionLifecycleExecutionTests` (real kernel lock admission, expiration,
   callback drain, cancellation and release ordering), `VPNLifecycleControllerTests` (expired
   connect/stop waits do not reload preferences), and `ProtectionLifecycleExecutionSourceTests`
@@ -1498,6 +1518,14 @@ including merged-rule application and per-source cache rehydration. In-place edi
 before the first warm-read suspension. If the new active filter's compiled token does not
 match the live pointer, the prior in-memory pair is restored synchronously and the marker
 is retained for a later attempt, so an unfinished publication cannot consume adoption.
+Filter entities resolve in requested ID order. An accepted explicit Shortcut takes
+precedence over Focus callbacks within 15 seconds of its request in either arrival
+order. The engine stores only a coordination timestamp alongside the switch lock.
+A fresh Shortcut can replace it immediately. Replays compare the original marker
+without extending the window. Foreground reconciliation checks the marker again
+after suspended adoption. Under persisted Network Activity consent, up to 16 switch
+decisions are retained with source, filter IDs, request time and configuration
+generation. Clearing diagnostics erases this history and fences delayed records.
 An explicit foreground filter switch that loses the pair-write fence follows the existing
 silent superseded-publication path: restore its local plan only, without a durable rollback,
 failure haptic, or failed-preparation screen for the newer committed selection.
@@ -1583,8 +1611,26 @@ Only actual provider observations renew the
 ten-second lease. Foreground entry reads the atomic publication before rendering and
 refreshes silently. App visibility, missing IPC, and retries cannot extend that deadline.
 Expiry presents unavailable and never requests a reconnect. The headline, material, mascot,
-control and flow projection use the same admitted status. Suspension and post-wake revalidation
-publish neutral rechecking without stale healthy credit. Blocked route preparation is a negative
+control and flow projection use the same admitted status. Suspension, post-wake revalidation
+and a pending rebind of a live chained session publish neutral rechecking without stale healthy
+credit; the rebind becomes recovery only once the outage clock runs. A continuous active check becomes
+unavailable after ten seconds even if heartbeats or path callbacks keep arriving.
+A repeated satisfied cellular callback may retain only a T0 success bound to the same
+interface, provider, session, transport and verification epoch. It also carries an
+unexpired internet verification to the new path epoch with its original check time; that
+is not new verification, and Wi-Fi never carries one. A repeated satisfied Wi-Fi or wired
+callback on the same interface index and chained binding does not retire a T0 success at once:
+the answer keeps its status, unproven, while the tree orders one idle check. A T0 answer ends
+that probation, a current unanswered check retires the answer, and the tree retires it
+fifteen seconds after the first such callback whatever later callbacks arrive. Nothing
+schedules a publication at that instant, so published status follows on the next heartbeat:
+about twenty seconds after the first callback at worst. This is the one bounded case of
+unverified healthy credit: the network under an unchanged interface may have changed for at
+most that long before status says so. While a surrender
+stands, callbacks with a carried verification offer recovery at most once a
+minute. All grants and old
+work still expire. Idle verification uses the tunnel only and cannot create outage evidence
+(`ConnectivityRecoveryTests`, `ProtectionStatusPublicationTests`). Blocked route preparation is a negative
 startup claim under the same lease; independent Internet evidence cannot turn it healthy (#970).
 
 Pending startup has an explicit phase and cannot claim active filtering. Before connected
@@ -1638,3 +1684,30 @@ admitted status. The session-bound pause store continues to own commands and exp
   `LavaSecApp/AppViewModel/AppViewModel+ChainedConnectLifecycle.swift`.
 - Enforcement: `ProtectionStatusPublicationTests`, `ChainedStatusContinuityTests`,
   `ProtectionShortcutWiringSourceTests`.
+
+### INV-PATH-1 — One classification and one lifetime table decide what a path callback keeps
+
+Every delivered path callback is classified once by `PathCallbackChange`: the route changed,
+the same satisfied cellular bearer repeated on a known interface index, the same satisfied
+Wi-Fi or wired route repeated on a known index (usually the same network, never proof of it),
+or nothing observable changed and nothing identifies a network. `PathScopedEvidence` lists each kind of
+evidence the callback is responsible for with the longest it may live. In-flight work and
+physical DNS facts are retired by every callback. Proof of service (a T0 answer, a passed
+internet check, a socket-readiness hold) is kept only across the cellular repeat. Pacing and
+backoff are kept until the route changes. The callback asks the table instead of comparing
+kinds, indices or epochs itself, and a fact may add a stricter rule of its own but never a
+looser one. One fact has a probation: a T0 answer stays in use, unproven, across the Wi-Fi or
+wired repeat (`staysOnProbation`). Probation is not survival. The answer is not proof while it
+lasts, the tree orders a check at once and bounds the wait, and nothing else is carried by it
+(`INV-STATUS-1`).
+
+- Home: `Sources/LavaSecKit/PathScopedEvidence.swift`; the callback is `startPathMonitor` in
+  `LavaSecTunnel/Provider/PacketTunnelProvider+NetworkPath.swift`.
+- Enforcement: `PathScopedEvidenceTests` (classification, lifetimes and probation),
+  `ConnectivityRecoveryTests.testAnUnprovenTunnelAnswerIsVerifiedWithoutLosingItsStatus`,
+  `TunnelAnswerProbationSourceTests` and
+  `PathScopedEvidenceSourceTests`, which fails when the callback touches provider state that
+  no entry owns, when an entry has no site in the callback, and when a provider stored
+  property with an evidence-like name is neither registered nor exempted with a reason. That
+  last check matches on names, so it is a prompt and not a proof: state held inside other
+  types, and static state, is outside it.

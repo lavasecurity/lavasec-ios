@@ -18,7 +18,7 @@ final class LavaBackupCredentialsContent: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         let bridge = LavaAppBridge.shared
-        for source in [bridge.objectWillChange, bridge.security.objectWillChange, bridge.model.account.objectWillChange] {
+        for source in [bridge.objectWillChange, bridge.security.objectWillChange] {
             source.sink { [weak self] _ in DispatchQueue.main.async { self?.refreshAdmission(); self?.setNeedsLayout() } }.store(in: &observers)
         }
         for name in [UIApplication.willResignActiveNotification, UIApplication.protectedDataWillBecomeUnavailableNotification] {

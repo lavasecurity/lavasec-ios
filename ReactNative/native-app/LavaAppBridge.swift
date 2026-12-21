@@ -203,7 +203,7 @@ final class LavaAppBridge: NSObject, ObservableObject {
             model.customization.setLavaGuardLook(.original)
         }
         #endif
-        let publishers = [model.objectWillChange, model.account.objectWillChange,
+        let publishers = [model.objectWillChange,
             model.backup.objectWillChange, model.plus.objectWillChange, model.reports.objectWillChange,
             model.customization.objectWillChange, model.filterDrafts.objectWillChange,
             model.catalog.objectWillChange, security.objectWillChange, libraryEditor.objectWillChange]
@@ -225,14 +225,6 @@ final class LavaAppBridge: NSObject, ObservableObject {
             MainActor.assumeIsolated {
                 self?.presentationAuthenticationInProgress = inProgress
                 self?.publish()
-            }
-        }.store(in: &subscriptions)
-        model.account.objectWillChange.sink { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.presentationSourceGeneration &+= 1
-                self?.shareCardPrivacyChanged(isBlocked: true)
-                self?.filterShareability.reset()
-                self?.presentationCache.invalidate()
             }
         }.store(in: &subscriptions)
         model.$library.removeDuplicates().sink { [weak self] library in
@@ -378,7 +370,7 @@ final class LavaAppBridge: NSObject, ObservableObject {
                           "appPrivacyCoverRequired": isPresentationRevealPending,
                           "authenticationInProgress": false, "presentationRevoked": true,
                           "passcode": passcodeProjection().map { $0 as Any } ?? NSNull(), "presentation": presentationSnapshot(),
-                         "security": ["ownerRevision": presentationOwnerRevision.revision(for: model.account.accountAuthState.connections.all.map { $0.session.userID })]])
+                         "security": ["ownerRevision": presentationOwnerRevision.revision(for: [])]])
         for observer in observers.values { observer(value) }
     }
     @objc func observe(_ callback: @escaping (String) -> Void) -> String {
@@ -481,7 +473,7 @@ final class LavaAppBridge: NSObject, ObservableObject {
                          "presentationRevoked": UIApplication.shared.applicationState == .background || !security.hasCurrentAuthorization(for: .appUnlock),
                          "passcode": passcodeProjection().map { $0 as Any } ?? NSNull(), "presentation": presentationSnapshot(),
                          "security": ["unavailable": security.presentationAvailabilityError != nil,
-                                      "ownerRevision": presentationOwnerRevision.revision(for: model.account.accountAuthState.connections.all.map { $0.session.userID })]])
+                                      "ownerRevision": presentationOwnerRevision.revision(for: [])]])
         }
         let m = model, c = model.customization
         let primary = m.configuration.resolverPreset
@@ -497,11 +489,6 @@ final class LavaAppBridge: NSObject, ObservableObject {
             return ["id": offer.id, "title": offer.title, "subtitle": LavaPlusPresentation.planPitch(for: offer),
                     "price": offer.displayPrice, "commitmentPrice": commitment.map { "%@ total".lavaLocalizedFormat($0) } ?? ""]
         }
-        let backupEnablement = m.backup.enablementPresentation(
-            isSetupOrRestorePresented: flow.map { ["backupSetup", "backupRestore"].contains($0.name) } ?? false
-        )
-        let backupNeedsAttention: Bool
-        if case .failed = m.backup.encryptedBackupState { backupNeedsAttention = true } else { backupNeedsAttention = false }
         var value: [String: Any] = [
             "schema": 1, "revision": revision, "fullApp": true, "domainCheckAvailable": true,
             "backgroundPrivacyCoverRequired": security.backgroundPrivacyCoverRequired,
@@ -513,6 +500,7 @@ final class LavaAppBridge: NSObject, ObservableObject {
             "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
             "protection": ["projectionRevision": m.chainedProjectionRevision, "title": m.protectionTitle.lavaLocalized, "subtitle": m.protectionSubtitle.lavaLocalized,
                 "materialIntent": m.guardStatusPresentation.materialIntent.rawValue,
+                "actionLayout": m.protectionActions.layout.rawValue,
                 "actionTone": m.protectionActionTone,
                 "action": m.protectionButtonTitle.lavaLocalized, "disabled": m.protectionPrimaryActionIsDisabled,
                 "configuring": m.isConfiguringVPN, "quiet": m.protectionButtonTint == LavaStyle.quietControl, "pauseOptions": ProtectionPauseDuration.allCases.map { ["minutes": Int($0.duration / 60), "title": $0.label] as [String: Any] },
@@ -522,25 +510,6 @@ final class LavaAppBridge: NSObject, ObservableObject {
                 "today": ["countsEnabled": m.configuration.keepFilteringCounts,
                           "allowed": m.configuration.keepFilteringCounts ? today.allowedCount : 0,
                           "blocked": m.configuration.keepFilteringCounts ? today.blockedCount : 0]],
-            "account": ["signedIn": m.account.isAccountSignedIn, "status": m.account.accountStatusText.lavaLocalized,
-                "detail": m.account.accountStatusDetailText.lavaLocalized,
-                "appleTitle": m.account.appleSignInActionTitle.lavaLocalized, "googleTitle": m.account.googleSignInActionTitle.lavaLocalized,
-                "appleConnected": m.account.isAppleAccountConnected, "googleConnected": m.account.isGoogleAccountConnected,
-                "appleBusy": m.account.isAppleSignInInProgress, "googleBusy": m.account.isGoogleSignInInProgress,
-                "busy": m.account.isAccountSignInInProgress, "message": m.account.accountAuthMessage ?? ""],
-            "backup": ["enablement": [
-                    "state": backupEnablement.state.rawValue, "value": backupEnablement.value as Any? ?? NSNull(),
-                    "canEnable": backupEnablement.canEnable, "canDisable": backupEnablement.canDisable,
-                    "canBackUp": backupEnablement.canBackUp, "canRestore": backupEnablement.canRestore,
-                    "canChangeAutomatic": backupEnablement.canChangeAutomatic, "canRetryDeletion": backupEnablement.canRetryDeletion
-                ], "configured": m.backup.isEncryptedBackupConfigured, "title": m.backup.encryptedBackupInfoTitle.lavaLocalized,
-                "summary": m.backup.encryptedBackupSummaryText.lavaLocalized,
-                "detail": m.backup.encryptedBackupState.displayText(isAccountSignedIn: m.account.isAccountSignedIn).detail.lavaLocalized,
-                "remoteStatus": m.backup.backupStatusSubtitle,
-                "remoteAvailable": m.backup.remoteBackupAvailable,
-                "statusUnavailable": m.backup.remoteBackupStatusUnavailable,
-                "needsAttention": backupNeedsAttention, "deletionPending": m.backup.requiresBackupDeletionRetry, "automatic": m.backup.isAutomaticBackupEnabled,
-                "backingUp": m.backup.isBackingUpNow, "busy": m.backup.isBackingUpNow || m.backup.isBackupMaintenanceInProgress],
             "plus": ["enabled": m.configuration.hasLavaSecurityPlus, "busy": m.plus.isPurchasingLavaSecurityPlus,
                 "checking": !m.plus.hasCheckedLavaSecurityPlusEntitlements || m.plus.isRefreshingLavaSecurityPlusEntitlements,
                 "showsYearlyPaidMonthly": plusOffers.contains { $0.plan.kind == .yearlyPaidMonthly },
@@ -641,7 +610,7 @@ final class LavaAppBridge: NSObject, ObservableObject {
             "hasAuthenticationMethod": security.hasAuthenticationMethod, "updatingSurface": updatingSecuritySurface,
             "canEnableBiometrics": security.canEnableBiometrics, "biometricTitle": security.biometricToggleTitle.lavaLocalized,
             "status": security.statusMessage ?? "", "readRevision": security.viewAuthenticationRevision, "sourceRevision": "\(presentationSourceGeneration):\(presentationClearRevision)",
-            "ownerRevision": presentationOwnerRevision.revision(for: m.account.accountAuthState.connections.all.map { $0.session.userID }),
+            "ownerRevision": presentationOwnerRevision.revision(for: []),
             "displayClearRevision": "\(presentationDisplayClearGeneration):\(presentationClearRevision):\(presentationLibraryDisplayRevision)"]
         var confirmations: [String: Any] = [:]
         let logSettings: [(String, LocalLogSetting)] = [("Filtering Counts", .filteringCounts), ("Domain logs", .domainHistory), ("Network activity", .networkActivity), ("Lava Guard Progress", .lavaGuardProgress)]
@@ -650,9 +619,6 @@ final class LavaAppBridge: NSObject, ObservableObject {
         }
         for target in [LocalLogClearTarget.filteringCounts, .domainHistory, .networkActivity, .lavaGuardProgress, .all] {
             confirmations[target.buttonTitle] = ["title": target.clearTitle, "message": target.clearMessage, "action": target.clearActionTitle]
-        }
-        for target in [BackupMaintenanceAction.clear, .disable] {
-            confirmations[target.buttonTitle] = ["title": target.title, "message": target.message, "action": target.actionTitle]
         }
         value["confirmations"] = confirmations
         value["limits"] = encode(m.configuration.limits)
@@ -697,9 +663,6 @@ final class LavaAppBridge: NSObject, ObservableObject {
         if let game = m.sudokuGameState { value["sudoku"] = ["puzzle": encode(game.puzzle), "values": game.userValues, "notes": game.notes.map { $0.sorted() }] }
         if !canReadPresentation(.activityViewing) {
             value["domainHistoryCount"] = 0; value["hasDomainHistory"] = false
-        }
-        if !canReadPresentation(.appSettings) {
-            if var account = value["account"] as? [String: Any] { account["detail"] = ""; account["message"] = ""; value["account"] = account }
         }
         #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.environment["LAVA_UI_TEST_TRACE_PRESENTATION"] == "1" { value["tracePresentation"] = true }
@@ -911,12 +874,12 @@ final class LavaAppBridge: NSObject, ObservableObject {
             UserDefaults.standard.set(true, forKey: target.seenKey)
         case "native.flow":
             guard let name = input["flow"] as? String,
-                  ["account", "backupSetup", "backupRestore", "passcode", "automation", "import", "importCode", "importScan", "licenses", "feedback", "phoneQA"].contains(name) else { throw CommandError("Unknown native flow.") }
+                  ["backupSetup", "backupRestore", "passcode", "automation", "import", "importCode", "importScan", "licenses", "feedback", "phoneQA"].contains(name) else { throw CommandError("Unknown native flow.") }
             #if !DEBUG && !LAVA_QA_TOOLS
             guard name != "phoneQA" else { throw CommandError("Unknown native flow.") }
             #endif
             let surface: SecurityProtectedSurface? = switch name {
-            case "account", "backupSetup", "backupRestore", "customDNS", "phoneQA": .appSettings
+            case "backupSetup", "backupRestore", "customDNS", "phoneQA": .appSettings
             default: nil // Import reading, automation help, feedback and notices are read-only native routes.
             }
             if let surface { try await authorize(surface, "Open Lava settings") }
@@ -925,13 +888,16 @@ final class LavaAppBridge: NSObject, ObservableObject {
                 try requireCurrentRuntime()
                 security.disablePasscode()
                 guard !security.isPasscodeEnabled else { throw CommandError(security.statusMessage ?? "Passcode could not be removed.") }
-            } else if name == "backupSetup" {
-                let accountID = model.currentBackupAccountID
-                let existing = try await model.backup.existingBackupBeforeSetup()
+            } else if name == "backupRestore" {
+                guard flow == nil else { throw CancellationError() }
+                let file: PortableBackupFile
+                do { file = try await model.backup.chooseFile() }
+                catch is CancellationError { return NSNull() }
                 try requireCurrentRuntime()
-                guard canReadPresentation(.appSettings), model.currentBackupAccountID == accountID else { throw CommandError("Read access changed.") }
-                guard let existing else { throw CommandError("Backup status unavailable".lavaLocalized) }
-                flow = LavaAppNativeFlow(name: existing ? "backupRestore" : "backupSetup")
+                try await authorize(.appSettings, "Restore Backup")
+                try requireCurrentRuntime()
+                guard flow == nil, canReadPresentation(.appSettings) else { throw CommandError("Read access changed.") }
+                flow = LavaAppNativeFlow(name: name, backupFile: file)
             } else { flow = LavaAppNativeFlow(name: name) }
         case "activity.visibility": try await setActivityVisibility(input)
         case "domains.enableHistory":
@@ -1005,22 +971,6 @@ final class LavaAppBridge: NSObject, ObservableObject {
             let payload: [String: Any] = ["puzzle": game["puzzle"] ?? NSNull(), "userValues": game["values"] ?? NSNull(), "notes": game["notes"] ?? NSNull()]
             let state = try JSONDecoder().decode(SudokuGameState.self, from: JSONSerialization.data(withJSONObject: payload))
             model.persistSudokuGameState(state)
-        case "account.apple", "account.google":
-            try await authorize(.appSettings, "Edit Account settings")
-            if name == "account.apple" { await model.account.beginSignInWithApple().value } else { await model.account.beginSignInWithGoogle().value }
-            if model.account.accountAuthMessageIsError, let message = model.account.accountAuthMessage { throw CommandError(message) }
-        case "account.signOut":
-            try await authorize(.appSettings, "Sign Out")
-            model.account.signOutAccount()
-        case "account.delete":
-            try await authorize(.appSettings, "Delete account")
-            guard await model.account.deleteAccount() else { throw CommandError(model.account.accountAuthMessage ?? "Account deletion did not complete.") }
-        case "backup.refresh": await model.backup.refreshRemoteBackupStatus()
-        case "backup.now": try await authorize(.appSettings, "Back up settings"); await model.backup.backUpNow()
-        case "backup.disable": try await authorize(.appSettings, BackupMaintenanceAction.disable.authReason); await model.backup.disableEncryptedBackup()
-        // Delete intentionally aliases full disable: no local copy or future
-        // automatic upload survives an explicit deletion from Account & Backup.
-        case "backup.delete": try await authorize(.appSettings, BackupMaintenanceAction.clear.authReason); await model.backup.disableEncryptedBackup()
         case "purchase.buy":
             try await authorize(.appSettings, "Upgrade to Lava Security Plus")
             guard let offer = LavaPlusPresentation.displayedOffers(for: model.plus).first(where: { $0.id == input["id"] as? String }) else { throw CommandError("This purchase is unavailable. Refresh the available plans.") }
@@ -1042,16 +992,32 @@ final class LavaAppBridge: NSObject, ObservableObject {
             await model.refreshProtectionStatus(force: true)
             await model.sampleTunnelHealth(force: true)
         case "protection.toggle":
+            // A stale recovery screen must never turn a Reconnect tap into Turn off (or vice versa).
+            let blockedAction = input["blockedAction"] as? String
             let primaryAction = model.guardStatusPresentation.primaryAction
+            if let blockedAction {
+                guard model.guardStatusPresentation.primaryAction == .reconnect, !model.protectionPrimaryActionIsDisabled,
+                      blockedAction == "reconnect" || blockedAction == "turnOff" else { break }
+            } else if model.guardStatusPresentation.primaryAction == .reconnect { break }
             let capturedIntentRevision = model.userProtectionIntent.revision
-            let reconnectIntent = primaryAction == .reconnect
+            let capturedGrant = blockedAction == "reconnect" ? LavaSecAppGroup.readProtectionStatusPublication() : nil
+            let reconnectIntent = primaryAction == .reconnect && blockedAction != "turnOff"
                 ? model.userProtectionIntent.makeRestoreRequest() : nil
             if primaryAction == .resume { model.resumeProtectionNow() }
             else {
                 try await authorize(.protectionControl, "Change Lava protection", fresh: true)
                 guard model.userProtectionIntent.revision == capturedIntentRevision else { break }
                 if let reconnectIntent, !model.userProtectionIntent.allowsExplicitReconnect(reconnectIntent) { break }
-                model.performProtectionPrimaryAction(primaryAction)
+                if blockedAction == "reconnect" {
+                    guard let capturedGrant, let current = LavaSecAppGroup.readProtectionStatusPublication(),
+                          current.continuesReconnect(capturedGrant) else { break }
+                }
+                if let blockedAction {
+                    guard model.guardStatusPresentation.primaryAction == .reconnect, !model.protectionPrimaryActionIsDisabled else { break }
+                    model.performProtectionPrimaryAction(blockedAction == "turnOff" ? .turnOff : .reconnect)
+                } else {
+                    model.performProtectionPrimaryAction(primaryAction)
+                }
             }
         case "protection.pause":
             try await authorize(.protectionPause, "Pause Lava protection", fresh: true)

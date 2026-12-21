@@ -13,46 +13,12 @@ enum BackupPasskeyConfiguration {
     static let displayName = "Lava Security"
 }
 
-struct BackupPasskeyRegistrationRecord: Equatable {
-    let credentialID: String
-    let relyingPartyIdentifier: String
-    let credential: BackupPasskeyRegistrationCredential
-    /// Whether the authenticator/provider reported PRF support at registration. When false, the
-    /// passkey can't back a zero-knowledge slot, so setup must not proceed to PRF derivation.
-    let supportsPRF: Bool
-}
-
-struct BackupPasskeyCredentialClientExtensionResults: Codable, Equatable {}
-
-struct BackupPasskeyRegistrationCredential: Codable, Equatable {
-    let id: String
-    let rawID: String
-    let response: BackupPasskeyRegistrationCredentialResponse
-    let clientExtensionResults: BackupPasskeyCredentialClientExtensionResults
-    let type: String
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case rawID = "rawId"
-        case response
-        case clientExtensionResults
-        case type
-    }
-}
-
-struct BackupPasskeyRegistrationCredentialResponse: Codable, Equatable {
-    let clientDataJSON: String
-    let attestationObject: String
-    let transports: [String]
-}
-
 enum BackupPasskeyError: Error, LocalizedError {
     case alreadyInProgress
     case authorizationFailed
     case canceled
     case invalidChallenge
     case invalidCredentialID
-    case missingAccount
     case noMatchingCredential
     case prfUnavailable
     case randomBytesFailed(OSStatus)
@@ -71,8 +37,6 @@ enum BackupPasskeyError: Error, LocalizedError {
             "The passkey challenge could not be read. Try again.".lavaLocalized
         case .invalidCredentialID:
             "The saved passkey could not be read. Set up Passkey again.".lavaLocalized
-        case .missingAccount:
-            "Sign in before creating a passkey.".lavaLocalized
         case .noMatchingCredential:
             "No matching passkey was found. Use Recovery or set up Passkey again.".lavaLocalized
         case .prfUnavailable:
@@ -97,7 +61,7 @@ final class BackupPasskeyCoordinator: NSObject {
     private var activeAuthorizationController: ASAuthorizationController?
     private var activeRequest: ActivePasskeyRequest?
 
-    func registerPasskey(userID: String, name: String, challenge: String) async throws -> BackupPasskeyRegistrationRecord {
+    func registerPasskey(userID: String, name: String, challenge: String) async throws -> String {
         guard activeRequest == nil else {
             throw BackupPasskeyError.alreadyInProgress
         }
@@ -122,35 +86,9 @@ final class BackupPasskeyCoordinator: NSObject {
         }
 
         let registration = try await performRegistration(request)
-        guard let attestationObject = registration.rawAttestationObject else {
-            throw BackupPasskeyError.unsupportedCredential
-        }
-        // The registration output reports whether this authenticator supports PRF. Capture it so
-        // setup can fail early with a clear "not supported" message for non-PRF providers (e.g.
-        // Bitwarden) instead of surfacing an ambiguous cancellation at the later assertion step.
-        var supportsPRF = false
-        if #available(iOS 18.0, *) {
-            supportsPRF = registration.prf?.isSupported ?? false
-        }
-        let credentialID = Self.base64URLEncoded(registration.credentialID)
-        let credential = BackupPasskeyRegistrationCredential(
-            id: credentialID,
-            rawID: credentialID,
-            response: BackupPasskeyRegistrationCredentialResponse(
-                clientDataJSON: Self.base64URLEncoded(registration.rawClientDataJSON),
-                attestationObject: Self.base64URLEncoded(attestationObject),
-                transports: ["internal"]
-            ),
-            clientExtensionResults: BackupPasskeyCredentialClientExtensionResults(),
-            type: "public-key"
-        )
-
-        return BackupPasskeyRegistrationRecord(
-            credentialID: credentialID,
-            relyingPartyIdentifier: BackupPasskeyConfiguration.relyingPartyIdentifier,
-            credential: credential,
-            supportsPRF: supportsPRF
-        )
+        // iCloud Keychain can report a false negative during creation. The separate
+        // validation assertion must produce a usable PRF result before export.
+        return Self.base64URLEncoded(registration.credentialID)
     }
 
     /// Assert the passkey requesting the WebAuthn PRF extension with `saltInput`, and return the
@@ -185,6 +123,7 @@ final class BackupPasskeyCoordinator: NSObject {
         request.prf = .inputValues(prfInputValues)
 
         let assertion = try await performAssertion(request)
+        guard assertion.credentialID == credentialIDData else { throw BackupPasskeyError.noMatchingCredential }
         guard let prf = assertion.prf else {
             throw BackupPasskeyError.prfUnavailable
         }

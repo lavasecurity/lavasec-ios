@@ -87,7 +87,7 @@ public struct ResolverBackoffPolicy: Sendable {
                 return true
             }
 
-            return backoffUntil <= now
+            return !holds(backoffUntil, now: now)
         }
         // The caller's ORDER is preserved on the fall-back, not just the membership: `addresses`
         // arrives in failover order and returning a re-derived set would silently re-rank the
@@ -120,7 +120,19 @@ public struct ResolverBackoffPolicy: Sendable {
             return false
         }
 
-        return backoffUntil > now
+        return holds(backoffUntil, now: now)
+    }
+
+    /// Whether a recorded penalty still applies. A penalty is written as `now + interval`, so one
+    /// that ends further ahead than `interval` was not written on this clock: the wall clock
+    /// stepped back. Honouring it would bench the endpoint for the size of the step, so it is
+    /// treated as served instead (lavasec-infra
+    /// plans/2026-12-18-ios-connectivity-recovery-tree-hardening-plan.md, workstream 7, slice 3).
+    /// pinned: ResolverBackoffPolicyTests.testBackwardClockJumpDoesNotExtendAnEndpointPenalty
+    private func holds(_ backoffUntil: Date, now: Date) -> Bool {
+        let remaining = backoffUntil.timeIntervalSince(now)
+        // One second of slack: `(now + interval) - now` is not exactly `interval` at wall-date magnitudes.
+        return remaining > 0 && remaining <= interval + 1
     }
 
     public func backoffExpiration(for address: String) -> Date? {

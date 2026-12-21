@@ -63,7 +63,7 @@ const internalPromotionWorkflowPath = path.resolve(
 );
 
 const policies = new Map([
-  ["LavaSec", ["com.apple.product-type.application", ["GoogleSignIn", "LavaSecAppServices", "LavaSecDNS", "LavaSecFilterPipeline", "LavaSecKit", "LavaSecNetworking", "LavaSecPresentation"], ["LavaSecIntents", "LavaSecTunnel", "LavaSecWidget"]]],
+  ["LavaSec", ["com.apple.product-type.application", ["LavaSecAppServices", "LavaSecDNS", "LavaSecFilterPipeline", "LavaSecKit", "LavaSecNetworking", "LavaSecPresentation"], ["LavaSecIntents", "LavaSecTunnel", "LavaSecWidget"]]],
   ["LavaSecTunnel", ["com.apple.product-type.app-extension", ["LavaSecChainedUpstream", "LavaSecDNS", "LavaSecFilterPipeline", "LavaSecKit", "LavaSecNetworking"], []]],
   ["LavaSecWidget", ["com.apple.product-type.app-extension", ["LavaSecKit", "LavaSecPresentation"], []]],
   ["LavaSecIntents", ["com.apple.product-type.extensionkit-extension", ["LavaSecFilterPipeline", "LavaSecKit"], []]],
@@ -99,16 +99,9 @@ LAVASEC_APP_PROFILE =
 LAVASEC_TUNNEL_PROFILE =
 LAVASEC_WIDGET_PROFILE =
 LAVASEC_INTENTS_PROFILE =
-LAVA_SUPABASE_URL =
-LAVA_SUPABASE_ANON_KEY =
-LAVA_GOOGLE_IOS_CLIENT_ID =
-LAVA_GOOGLE_REVERSED_CLIENT_ID =
-LAVA_GOOGLE_SERVER_CLIENT_ID =
 #include? "Lava.local.xcconfig"
 `,
   "Config/Lava.QA.xcconfig": `#include "Lava.xcconfig"
-LAVA_GOOGLE_IOS_CLIENT_ID =
-LAVA_GOOGLE_REVERSED_CLIENT_ID =
 #include? "Lava.QA.local.xcconfig"
 `,
 };
@@ -118,7 +111,7 @@ function makeBoundaryFixture() {
     PROJECT: {
       isa: "PBXProject",
       mainGroup: "MAIN_GROUP",
-      packageReferences: ["LOCAL_PACKAGE", "REMOTE_PACKAGE"],
+      packageReferences: ["LOCAL_PACKAGE"],
       preferredProjectObjectVersion: "77",
       projectDirPath: "",
       projectRoot: "",
@@ -126,14 +119,6 @@ function makeBoundaryFixture() {
     },
     MAIN_GROUP: { isa: "PBXGroup", children: [], sourceTree: "<group>" },
     LOCAL_PACKAGE: { isa: "XCLocalSwiftPackageReference", relativePath: "." },
-    REMOTE_PACKAGE: {
-      isa: "XCRemoteSwiftPackageReference",
-      repositoryURL: "https://github.com/google/GoogleSignIn-iOS",
-      requirement: {
-        kind: "upToNextMajorVersion",
-        minimumVersion: "9.1.0",
-      },
-    },
     PROJECT_XCCONFIG: {
       isa: "PBXFileReference",
       path: "Config/Lava.xcconfig",
@@ -225,7 +210,6 @@ function makeBoundaryFixture() {
       objects[productIdentifier] = {
         isa: "XCSwiftPackageProductDependency",
         productName,
-        ...(productName === "GoogleSignIn" ? { package: "REMOTE_PACKAGE" } : {}),
       };
       objects[frameworkBuildFile] = { isa: "PBXBuildFile", productRef: productIdentifier };
       objects[targetIdentifier].packageProductDependencies.push(productIdentifier);
@@ -445,7 +429,6 @@ test("rejects generated debugger artifacts outside the exact project file set", 
   for (const file of [
     "project.pbxproj",
     "project.xcworkspace/contents.xcworkspacedata",
-    "project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
     "xcshareddata/xcschemes/LavaSec.xcscheme",
   ]) {
     fs.writeFileSync(path.join(root, file), "fixture\n");
@@ -994,17 +977,15 @@ test("rejects local package identity replacement", () => {
   );
 });
 
-test("rejects an unpinned remote package requirement", () => {
+test("rejects remote packages including the former Google login SDK", () => {
   const fixture = makeBoundaryFixture();
-  fixture.project.objects.REMOTE_PACKAGE.requirement = {
-    kind: "branch",
-    branch: "attacker-controlled",
+  fixture.project.objects.PROJECT.packageReferences.push("REMOTE_PACKAGE");
+  fixture.project.objects.REMOTE_PACKAGE = {
+    isa: "XCRemoteSwiftPackageReference",
+    repositoryURL: "https://github.com/google/GoogleSignIn-iOS",
+    requirement: { kind: "upToNextMajorVersion", minimumVersion: "9.1.0" },
   };
-
-  assert.throws(
-    () => validateGeneratedProject(fixture.project, fixture.expected),
-    /approved GoogleSignIn requirement/,
-  );
+  assert.throws(() => validateGeneratedProject(fixture.project, fixture.expected), /must not contain remote package/);
 });
 
 test("rejects malformed dependencies and orphan same-name target clones", () => {

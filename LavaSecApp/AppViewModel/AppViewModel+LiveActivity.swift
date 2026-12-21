@@ -183,6 +183,24 @@ extension AppViewModel {
         #endif
     }
 
+    // Re-read inside the lifecycle mutation fence, after authentication. A stale tap
+    // never becomes Turn off, a restart on a replacement connection, or a new ON intent.
+    private func recoveryIsCurrent(_ grant: ProtectionStatusPublication) -> Bool {
+        guard let connection = tunnelManager?.connection,
+              let publication = LavaSecAppGroup.readProtectionStatusPublication(),
+              publication.continuesReconnect(grant), let container = LavaSecAppGroup.containerURL,
+              ProtectionRestoreIntentStore.read(containerURL: container).agreesWithExplicitIntent(userProtectionIntent.isEnabled)
+        else { return false }
+        let clock = ProtectionStatusPublicationClock.capture()
+        if connection.status == .connecting || connection.status == .reasserting {
+            guard let start = providerStatusStartupObservedAt else { return false }
+            return publication.pendingStartupStatus(clock: clock, notBefore: start) == .networkSetupBlocked
+        }
+        return connection.status == .connected && !providerStatusIdentityIsUncertain
+            && publication.permitsReconnect(clock: clock, providerLifecycleID: providerStatusLifecycleID,
+                connectedAt: connection.connectedDate, connectionProof: providerStatusConnectionProof)
+    }
+
     func reconnectProtection() {
         #if targetEnvironment(simulator)
         guard !protectionActionOrchestrator.isActionInFlight else {
@@ -191,13 +209,15 @@ extension AppViewModel {
         vpnMessage = "Use a physical device to test VPN permission and tunneling."
         vpnMessageIsError = false
         #else
-        guard protectionActionOrchestrator.claim(.reconnect) else {
-            return
-        }
-        userProtectionIntent.recordUserIntent(isEnabled: true)
-        appendAppNetworkActivity(.reconnectProtection)
+        guard guardStatusPresentation.primaryAction == .reconnect,
+              let grant = LavaSecAppGroup.readProtectionStatusPublication(),
+              recoveryIsCurrent(grant), protectionActionOrchestrator.claim(.reconnect) else { return }
+        let request = userProtectionIntent.makeRestoreRequest()
         Task {
-            await reconnectProtectionNow(persistsExplicitIntent: true)
+            await reconnectProtectionNow(persistsExplicitIntent: true, recoveryAuthorization: { [weak self] in
+                guard let self, self.userProtectionIntent.allowsExplicitReconnect(request) else { return false }
+                return self.recoveryIsCurrent(grant)
+            })
             protectionActionOrchestrator.release(.reconnect)
         }
         #endif

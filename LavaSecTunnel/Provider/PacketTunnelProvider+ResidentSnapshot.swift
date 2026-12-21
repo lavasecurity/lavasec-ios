@@ -619,7 +619,7 @@ extension PacketTunnelProvider {
                 continue
             }
             let cost = 2 * client.request.dnsPayload.count
-            guard client.canReplay(on: dnsFallbackPathEpoch),
+            guard client.canQueueForReplay(on: dnsFallbackPathEpoch, pathSatisfied: latestMonitoredPathIsSatisfied),
                   resolverReplayClients.count < 256, cost <= 1_048_576 - resolverReplayBytes else {
                 failed.append(client)
                 continue
@@ -632,15 +632,46 @@ extension PacketTunnelProvider {
         scheduleResolverClientReplaysIfNeeded()
     }
 
-    private func scheduleResolverClientReplaysIfNeeded() {
-        guard !resolverReplayScheduled, !resolverReplayClients.isEmpty else { return }
-        resolverReplayScheduled = true
-        dnsStateQueue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+    func scheduleResolverClientReplaysIfNeeded() {
+        guard !resolverReplayScheduled,
+              let earliest = resolverReplayClients.compactMap(\.deadline).min(by: { $0.instant < $1.instant }) else { return }
+        let instant = ContinuousClock().now
+        let delay = resolverReplayWindow.delay(satisfied: latestMonitoredPathIsSatisfied, earliest: earliest, now: instant)
+        let due = instant.advanced(by: .seconds(delay))
+        if let armed = resolverReplayWakeDeadline, armed <= due { return }
+        resolverReplayWake?.cancel()
+        resolverReplayWakeDeadline = due
+        let wake = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            let clients = self.resolverReplayClients
+            self.resolverReplayWake = nil
+            self.resolverReplayWakeDeadline = nil
+            let now = ContinuousClock().now
+            let pending = self.resolverReplayClients
             self.resolverReplayClients.removeAll(keepingCapacity: true)
             self.resolverReplayBytes = 0
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var clients: [PendingDNSResponse] = []
+            for client in pending {
+                guard self.tunnelLifecycleIsActive, client.lifecycle == self.tunnelLifecycleGeneration else {
+                    self.recordUnansweredDNSBatch(reason: "replay-stale-lifecycle", pendingResponses: [client])
+                    continue
+                }
+                guard let deadline = client.deadline, !deadline.hasExpired(now: now) else {
+                    self.writeServerFailures(for: [client], reason: "resolver-work-expired")
+                    continue
+                }
+                if self.resolverReplayWindow.delay(satisfied: self.latestMonitoredPathIsSatisfied, earliest: deadline, now: now) > 0 {
+                    self.resolverReplayClients.append(client)
+                    self.resolverReplayBytes += 2 * client.request.dnsPayload.count
+                } else {
+                    clients.append(client)
+                }
+            }
+            guard !clients.isEmpty else {
+                self.scheduleResolverClientReplaysIfNeeded()
+                return
+            }
+            self.resolverReplayScheduled = true
+            DispatchQueue.global(qos: .userInitiated).async { [weak self, clients] in
                 guard let self else { return }
                 for client in clients {
                     guard let session = client.lifecycle, self.isCurrentTunnelLifecycle(session) else {
@@ -667,6 +698,8 @@ extension PacketTunnelProvider {
                 }
             }
         }
+        resolverReplayWake = wake
+        dnsStateQueue.asyncAfter(deadline: .now() + delay, execute: wake)
     }
 
     func writeServerFailures(for pendingResponses: [PendingDNSResponse], reason: String? = nil) {
@@ -676,11 +709,11 @@ extension PacketTunnelProvider {
                 failedClients.append(pending)
                 continue
             }
-            let answer = responseForPendingForward(failure, pending: pending)
-            if !answer.isAnsweredByBlock || answer.response == nil { failedClients.append(pending) }
-            guard let response = answer.response else { continue }
-            writeDNSResponse(response, for: pending.request, protocolNumber: pending.protocolNumber,
-                             tracesDiscardedAnswer: answer.isAnsweredByBlock)
+            let answer = responseForPendingForward(failure, pending: pending, origin: .localFailure) { response, isBlock in
+                writeDNSResponse(response, for: pending.request, protocolNumber: pending.protocolNumber,
+                                 tracesDiscardedAnswer: isBlock)
+            }
+            if !answer.isAnsweredByBlock || !answer.didBuild { failedClients.append(pending) }
         }
         guard !failedClients.isEmpty else { return }
         LavaSecDeviceDebugLog.append(component: "tunnel", event: "pending-dns-servfail", details: [

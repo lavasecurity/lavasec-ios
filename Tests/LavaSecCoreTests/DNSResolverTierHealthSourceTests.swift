@@ -6,16 +6,10 @@ final class DNSResolverTierHealthSourceTests: XCTestCase {
         let app = try readSource(.appViewModelCore)
         let projection = try sourceBlock(in: app, startingAt: "var guardStatusPresentation:",
                                          endingBefore: "private func visibleGuardPanelNotice(")
-        XCTAssertTrue(projection.contains("offersDeviceDNSRecapture: offersManualDeviceDNSTierRecapture"))
-        XCTAssertTrue(projection.contains("!profile.includeAllNetworks"))
-        XCTAssertTrue(projection.contains("tunnelHealth.networkPathIsSatisfied"))
-        XCTAssertTrue(projection.contains("configuration.chainedTierOneFallbackEnabled"))
-        XCTAssertTrue(projection.contains("storedChainedRoutingPolicyForEnforcement == .splitTunnel"))
-        XCTAssertFalse(projection.contains("#if"), "The Device repair route check must also run in Release.")
-        XCTAssertTrue(projection.contains("guardEnabled: userProtectionIntent.isEnabled"))
-        XCTAssertTrue(projection.contains("connectedAt: tunnelManager?.connection.connectedDate"))
-        XCTAssertTrue(projection.contains("isConnected: vpnStatus == .connected && tunnelManager?.connection.status == .connected"))
-        XCTAssertFalse(projection.contains(".needsReconnect"), "Tier repair must not rewrite aggregate health.")
+        XCTAssertTrue(projection.contains("GuardStatusPresentation(status: status,"))
+        XCTAssertFalse(projection.contains("dnsTierHealth"))
+        XCTAssertFalse(projection.contains("offersDeviceDNSRecapture"))
+        XCTAssertFalse(projection.contains(".needsReconnect"))
         let action = try readSource(.appViewModelShareableFilters)
         XCTAssertTrue(action.contains("performProtectionPrimaryAction(guardStatusPresentation.primaryAction)"))
         XCTAssertTrue(action.contains("switch capturedAction"))
@@ -25,6 +19,18 @@ final class DNSResolverTierHealthSourceTests: XCTestCase {
         XCTAssertTrue(bridge.contains("\"action\": m.protectionButtonTitle.lavaLocalized"))
         XCTAssertTrue(bridge.contains("model.performProtectionPrimaryAction(primaryAction)"))
         XCTAssertTrue(bridge.contains("model.requestDNSSettingsPresentationRefresh()\n            await refreshManagedDNSPatch()"))
+    }
+
+    func testRecoveryControlsRecheckActionAndIntentAfterAuthorization() throws {
+        let bridge = try readSource(.reactNativeAppBridge)
+        let action = try sourceBlock(in: bridge, startingAt: "case \"protection.toggle\":",
+                                     endingBefore: "case \"protection.pause\":")
+        XCTAssertTrue(sourceContainsInOrder([
+            "guard model.guardStatusPresentation.primaryAction == .reconnect, !model.protectionPrimaryActionIsDisabled",
+            "try await authorize(.protectionControl", "model.userProtectionIntent.revision == capturedIntentRevision",
+            "guard model.guardStatusPresentation.primaryAction == .reconnect, !model.protectionPrimaryActionIsDisabled",
+            "model.performProtectionPrimaryAction(blockedAction == \"turnOff\" ? .turnOff : .reconnect)"
+        ], in: action))
     }
 
     func testAuthorizationPreservesTheTappedRepairAndRejectsNewerOffIntent() throws {

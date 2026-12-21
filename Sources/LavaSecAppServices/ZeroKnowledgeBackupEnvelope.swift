@@ -716,3 +716,179 @@ public struct ZeroKnowledgeBackupEnvelope: Codable, Equatable, Sendable {
         JSONDecoder()
     }
 }
+
+/// User-selected document. The exact canonical encoding is part of the wire contract.
+/// No account identifier, device key or assisted-recovery share belongs in this format.
+public struct PortableBackupFile: Sendable {
+    /// Hard cap for the picker stream, before decoding or requesting a credential.
+    public static let maximumBytes = 8 * 1024 * 1024
+
+    /// Only the public handle and per-export input are needed to request an assertion.
+    public struct Passkey: Codable, Sendable {
+        /// Base64url credential handle scoped to Lava's relying party.
+        public let credentialID: String
+        /// Public, independently generated PRF input for this file.
+        public let salt: Data
+        /// Associates a verified credential with its PRF input.
+        public init(credentialID: String, salt: Data) {
+            self.credentialID = credentialID
+            self.salt = salt
+        }
+    }
+
+    /// Malformed documents never start a passkey prompt or an expensive derivation.
+    public enum Failure: Error { case invalidFile, unsupportedVersion, tooLarge }
+
+    private struct Header: Codable, Sendable {
+        let format: String
+        let version: Int
+        let slots: [ZeroKnowledgeBackupKeySlot]
+    }
+
+    private struct Document: Codable, Sendable {
+        let header: Header
+        let ciphertext: Data
+    }
+
+    private static let format = "lavasec-portable-backup"
+    private let document: Document
+
+    /// Only available after structural validation. Never interpret file data as an RP ID.
+    public var passkey: Passkey? {
+        guard let slot = document.header.slots.last, let id = slot.credentialID,
+              let salt = Data(base64Encoded: slot.salt) else { return nil }
+        return Passkey(credentialID: id, salt: salt)
+    }
+
+    /// Creates a new independent snapshot. A phrase is required even with a passkey.
+    public static func seal(
+        _ payload: BackupConfigurationPayload, phrase: String,
+        passkey: (credential: Passkey, output: Data)? = nil
+    ) throws -> Data {
+        if let passkey {
+            guard passkey.output.count == 32, passkey.credential.salt.count == 32,
+                  validHandle(passkey.credential.credentialID) else { throw Failure.invalidFile }
+        }
+        let plaintext = try encoder().encode(payload)
+        // Even an empty header cannot fit more than this many bytes after Base64
+        // expansion and the GCM nonce/tag. Reject before PBKDF2 or encryption.
+        guard plaintext.count <= maximumBytes / 4 * 3 - 28 else { throw Failure.tooLarge }
+        return try ZeroKnowledgeBackupEnvelope.sealFile(plaintext, phrase: phrase, passkey: passkey)
+    }
+
+    private static func validHandle(_ id: String) -> Bool {
+        guard (1...1364).contains(id.utf8.count) else { return false }
+        let base64 = id.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let padded = base64 + String(repeating: "=", count: (4 - base64.utf8.count % 4) % 4)
+        guard let decoded = Data(base64Encoded: padded), (1...1023).contains(decoded.count) else { return false }
+        return decoded.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") == id
+    }
+
+    fileprivate static func encode(
+        plaintext: Data, key: Data, slots: [ZeroKnowledgeBackupKeySlot]
+    ) throws -> Data {
+        let header = Header(format: format, version: 2, slots: slots)
+        let framing = try encoder().encode(Document(header: header, ciphertext: Data())).count
+        guard framing + 4 * ((plaintext.count + 28 + 2) / 3) <= maximumBytes else { throw Failure.tooLarge }
+        let sealed = try AES.GCM.seal(plaintext, using: SymmetricKey(data: key),
+                                      authenticating: encoder().encode(header))
+        guard let ciphertext = sealed.combined else { throw Failure.invalidFile }
+        let data = try encoder().encode(Document(header: header, ciphertext: ciphertext))
+        _ = try PortableBackupFile(data: data)
+        return data
+    }
+
+    private static func encoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return encoder
+    }
+
+    /// Reads a bounded stream even when a file provider reports no size or an incorrect size.
+    public static func read(from handle: FileHandle) throws -> Self {
+        var bytes = Data()
+        while let chunk = try handle.read(upToCount: min(65536, maximumBytes + 1 - bytes.count)), !chunk.isEmpty {
+            bytes.append(chunk)
+            guard bytes.count <= maximumBytes else { throw Failure.tooLarge }
+        }
+        return try Self(data: bytes)
+    }
+
+    /// Checks framing, slot order, sizes and fixed work factors before any unlock work.
+    public init(data: Data) throws {
+        guard data.count <= Self.maximumBytes else { throw Failure.tooLarge }
+        let value = try JSONDecoder().decode(Document.self, from: data)
+        let header = value.header
+        guard header.format == Self.format else { throw Failure.invalidFile }
+        guard header.version == 2 else { throw Failure.unsupportedVersion }
+        guard value.ciphertext.count > 28, (1...2).contains(header.slots.count),
+              try Self.encoder().encode(value) == data else { throw Failure.invalidFile }
+        for (index, slot) in header.slots.enumerated() {
+            guard Data(base64Encoded: slot.wrappedKey)?.count == 60,
+                  let salt = Data(base64Encoded: slot.salt) else { throw Failure.invalidFile }
+            if index == 0 {
+                guard slot.kind == .recoveryPhrase, slot.kdf == "PBKDF2-HMAC-SHA256",
+                      slot.iterations == ZeroKnowledgeBackupEnvelope.defaultPasswordIterations,
+                      salt.count == 16, slot.credentialID == nil else { throw Failure.invalidFile }
+            } else {
+                guard slot.kind == .passkey, slot.kdf == "HKDF-SHA256", slot.iterations == 0,
+                      salt.count == 32, let id = slot.credentialID, Self.validHandle(id) else { throw Failure.invalidFile }
+            }
+        }
+        document = value
+    }
+
+    /// Decrypts offline with the saved eight words. This never contacts the provider.
+    public func unlock(phrase: String) throws -> BackupConfigurationPayload {
+        let words = BackupRecoveryPhrase.words(from: phrase)
+        guard words.count == BackupRecoveryPhrase.wordCount else { throw Failure.invalidFile }
+        let key = try ZeroKnowledgeBackupEnvelope.fileKey(slot: document.header.slots[0],
+            phrase: BackupRecoveryPhrase.phrase(from: words))
+        return try open(key)
+    }
+
+    /// Decrypts using the matching credential's assertion output.
+    public func unlock(prfOutput: Data) throws -> BackupConfigurationPayload {
+        guard passkey != nil, prfOutput.count == 32 else { throw Failure.invalidFile }
+        return try open(ZeroKnowledgeBackupEnvelope.fileKey(slot: document.header.slots[1], output: prfOutput))
+    }
+
+    private func open(_ key: Data) throws -> BackupConfigurationPayload {
+        let plaintext = try AES.GCM.open(AES.GCM.SealedBox(combined: document.ciphertext),
+                                         using: SymmetricKey(data: key),
+                                         authenticating: Self.encoder().encode(document.header))
+        return try JSONDecoder().decode(BackupConfigurationPayload.self, from: plaintext)
+    }
+}
+
+extension ZeroKnowledgeBackupEnvelope {
+    fileprivate static func sealFile(
+        _ plaintext: Data, phrase: String,
+        passkey: (credential: PortableBackupFile.Passkey, output: Data)?
+    ) throws -> Data {
+        let words = BackupRecoveryPhrase.words(from: phrase)
+        guard words.count == BackupRecoveryPhrase.wordCount else { throw PortableBackupFile.Failure.invalidFile }
+        let key = try randomData(byteCount: 32)
+        var slots = [try makeKeySlot(kind: .recoveryPhrase, secret: BackupRecoveryPhrase.phrase(from: words),
+                                     rawPayloadKey: key, iterations: defaultPasswordIterations)]
+        if let passkey {
+            slots.append(try makePRFKeySlot(rawPayloadKey: key, prfOutput: passkey.output,
+                                            salt: passkey.credential.salt, credentialID: passkey.credential.credentialID))
+        }
+        return try PortableBackupFile.encode(plaintext: plaintext, key: key, slots: slots)
+    }
+
+    fileprivate static func fileKey(slot: ZeroKnowledgeBackupKeySlot, phrase: String) throws -> Data {
+        guard let salt = Data(base64Encoded: slot.salt), let box = Data(base64Encoded: slot.wrappedKey)
+        else { throw PortableBackupFile.Failure.invalidFile }
+        let key = try deriveKey(secret: phrase, salt: salt, iterations: slot.iterations)
+        return try AES.GCM.open(AES.GCM.SealedBox(combined: box), using: key)
+    }
+
+    fileprivate static func fileKey(slot: ZeroKnowledgeBackupKeySlot, output: Data) throws -> Data {
+        guard let salt = Data(base64Encoded: slot.salt), let box = Data(base64Encoded: slot.wrappedKey)
+        else { throw PortableBackupFile.Failure.invalidFile }
+        return try AES.GCM.open(AES.GCM.SealedBox(combined: box), using: derivePRFKey(prfOutput: output, salt: salt))
+    }
+}

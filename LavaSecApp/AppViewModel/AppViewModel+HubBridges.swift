@@ -20,32 +20,10 @@ extension AppViewModel: CatalogSyncTransactionBridging {}
 
 // MARK: - Backup hub bridge
 
-// The hub side of the Phase D1 backup peel (BackupController owns the backup feature;
-// see BackupHubBridging's protocol doc in BackupController.swift). Conformance lives in
-// this file, one of the files of the `AppViewModel` class, so the bridge reaches the hub's
-// state directly — the compiler-enforced
-// boundary is the protocol surface, which is exactly the backup cluster's historical
-// non-backup couplings: payload building (configuration + catalogVersion + library),
-// the ExclusiveReplacementGate tokens, Supabase session access + the accountAuthState
-// mirror, and the tunnel snapshot notify. Since the Phase D3 account peel the session
-// and account state live on AccountController, so the account-facing members here are
-// one-line delegations through `account` — the bridge signatures (and their callers in
-// BackupController) are unchanged, and the hub remains the single routing point.
 extension AppViewModel: BackupHubBridging {
-    var currentBackupAccountID: String? {
-        account.accountAuthState.connections.all.first?.session.userID
-    }
-
-    var isAccountSignedIn: Bool {
-        account.isAccountSignedIn
-    }
-
-    var accountEmailForBackupPasskey: String? {
-        account.accountEmailForBackupPasskey
-    }
-
-    func makeBackupConfigurationPayload() -> BackupConfigurationPayload {
-        BackupConfigurationPayload(
+    func makeBackupConfigurationPayload() throws -> BackupConfigurationPayload {
+        guard !sharedStateUnavailableAtLoad else { throw LavaSecAppError.sharedStateUnavailable }
+        return BackupConfigurationPayload(
             configuration: configuration,
             catalogVersionHint: catalogVersion,
             filterLibrary: library
@@ -58,23 +36,6 @@ extension AppViewModel: BackupHubBridging {
 
     func isConfigurationReplacementCurrent(_ token: Int) -> Bool {
         configurationReplacementGate.isCurrent(token)
-    }
-
-    // Raw pass-throughs + a separate state mirror (NOT a combined call-then-mirror), so
-    // the controller preserves the pre-peel `accountAuthState = accountAuthService.state`
-    // ordering exactly at every call site. Delegated to AccountController (which owns
-    // AccountAuthService since Phase D3) with identical semantics; the service-facing
-    // bodies live on the controller's hub-bridge backing section.
-    func currentBackupSession() async throws -> BackupAccountSession? {
-        try await account.currentBackupSession()
-    }
-
-    func refreshCurrentBackupSession() async throws -> BackupAccountSession? {
-        try await account.refreshCurrentBackupSession()
-    }
-
-    func mirrorAccountAuthState() {
-        account.mirrorAccountAuthState()
     }
 
     func notifyTunnelSnapshotUpdatedAfterRestore() async {
@@ -118,29 +79,43 @@ extension AppViewModel: BackupHubBridging {
         let configurationBeforeRestore = configuration
         let libraryBeforeRestore = library
         let draftsBeforeRestore = filterDrafts.sessions
+        let previousCaches = (cachedBlockRuleSets, localCustomRuleCounts)
+        let previousRules = (blockRules, compiledRuleCount, protectedRuleCount, compiledBlocklistRuleCount)
         configuration = plan.configuration
         library = plan.library
+        // Never publish the previous filter's merged rules under the restored identity.
+        // A custom source ID can survive a URL, parser or content change between exports.
+        for source in configuration.customBlocklists {
+            let previous = configurationBeforeRestore.customBlocklists.first { $0.id == source.id }
+            if previous?.cacheIdentity != source.cacheIdentity || hasPendingWarmSwitchCacheRehydration {
+                cachedBlockRuleSets[source.id] = nil
+                localCustomRuleCounts[source.id] = nil
+            }
+        }
+        rebuildEnabledBlockRules()
+        let snapshot = preparedSnapshotForCurrentConfiguration()
+        let ready = snapshot.summary.coversEnabledBlocklists(in: configuration)
+            && FilterRuleBudget.fitsTierBudget(recordedTotal: snapshot.summary.tierBudgetRuleCount,
+                                               maxFilterRules: configuration.limits.maxFilterRules)
         // Restore replaces the whole library, so every per-filter draft + the detail target are
         // stale — wipe them so a preserved edit can't overwrite the just-restored state.
         filterDrafts.resetSessions()
-        // Lift reseed suppression in memory so persistence can reseal the reviewed backup.
+        // A reviewed import replaces any launch-time recovery seed.
         // Clear its durable marker only after the pair lands (INV-PERSIST-2).
         // pinned: RebootFirstUnlockGuardSourceTests.testAutomaticBackupIsSuppressedWhileLibraryOriginatesFromLaunchReseed
         let suppressionBeforeRestore = libraryOriginatesFromLaunchReseed
-        libraryOriginatesFromLaunchReseed = false
-        // Config-first persistence retains device-global fields if the library write fails.
-        // Backup writers stay paused under the controller's maintenance lease; the
-        // reviewed envelope is committed only after this method returns successfully.
         // Artifact publication can throw after the pair lands, so generation advancement,
         // rather than the thrown error alone, determines durable ownership (INV-PERSIST-2).
         // pinned: RebootFirstUnlockGuardSourceTests.testAutomaticBackupIsSuppressedWhileLibraryOriginatesFromLaunchReseed
         let generationBeforeRestorePersist = configuration.configurationGeneration
-        var completion = BackupRestoreCompletion.complete
+        var completion: BackupRestoreCompletion = ready ? .complete : .filteringNeedsAttention
         do {
-            try await persistSharedState(
+            let outcome = try await persistSharedState(
+                preparedSnapshot: snapshot,
                 prioritizesConfigurationDurability: true,
                 expectedConfigurationGeneration: plan.previousConfiguration.configurationGeneration
             )
+            if outcome != .published { completion = .filteringNeedsAttention }
         } catch {
             if configuration.configurationGeneration > generationBeforeRestorePersist {
                 // The restored pair IS durably down (a post-pair step failed) — the on-disk
@@ -153,10 +128,13 @@ extension AppViewModel: BackupHubBridging {
                 // No complete pair was confirmed. Retain reseed suppression; a config-only
                 // partial write is reconciled by the normal next-launch migration.
                 libraryOriginatesFromLaunchReseed = suppressionBeforeRestore
+                // No staged edits may leak into a later ordinary save after a failed restore.
+                configuration = configurationBeforeRestore
+                library = libraryBeforeRestore
+                filterDrafts.restoreSessions(draftsBeforeRestore)
+                (cachedBlockRuleSets, localCustomRuleCounts) = previousCaches
+                (blockRules, compiledRuleCount, protectedRuleCount, compiledBlocklistRuleCount) = previousRules
                 if error is SharedFilterStatePersistence.StaleBaseGenerationError {
-                    configuration = configurationBeforeRestore
-                    library = libraryBeforeRestore
-                    filterDrafts.restoreSessions(draftsBeforeRestore)
                     throw ReviewedBackupApplyError.rejectedBeforeWrite(BackupRestorePlanError.staleReview)
                 }
                 throw error
@@ -165,17 +143,7 @@ extension AppViewModel: BackupHubBridging {
         if !configuration.keepLavaGuardProgress { clearSudokuGameState() }
         // The restored pair is durably on disk — drop the suppression and its marker.
         clearLibraryOriginatesFromLaunchReseed()
-        // INV-TIER-1: a restore replaces the selection wholesale with no compile on the path, so
-        // a backup written under Plus (or from a device whose lists have since grown) can land an
-        // over-budget selection on this tier. The user's restored data is kept as-is — the
-        // publish/reuse/serve gates keep it from ever being served — but surface the tier message
-        // now so the refusal is explained rather than discovered. Recompute the compiled count for
-        // the RESTORED enabled set first: without this the check reads the PRE-restore state and
-        // can show a false tier error to a user who just restored a smaller, fitting selection.
-        // Sources the restore enabled but this device hasn't cached yet contribute nothing — an
-        // under-count, so the residual failure mode is only a delayed message (the follow-up sync
-        // re-runs the same check on its own status path), never a false one.
-        refreshCompiledBlocklistRuleCount()
+        // The rebuild above already updated the compiled count for this selection.
         reconcileTierBudgetStatusAfterPlanOrRestoreChange()
         return completion
     }
@@ -183,17 +151,6 @@ extension AppViewModel: BackupHubBridging {
 
 // MARK: - LavaSecurity+ hub bridge
 
-// The hub side of the Phase D2 billing peel (LavaSecurityPlusController owns the
-// paywall/billing feature; see LavaSecurityPlusHubBridging's protocol doc in
-// LavaSecurityPlusController.swift). Conformance lives in this file so the bridge can
-// reach the hub's own state — the compiler-enforced boundary is the protocol
-// surface, which is exactly the billing cluster's historical non-billing couplings:
-// the configuration's paid-plan flag + its persist-only funnel, and Supabase session
-// access + the accountAuthState mirror. The session pass-throughs
-// (currentBackupSession / refreshCurrentBackupSession / mirrorAccountAuthState) are
-// requirements shared with BackupHubBridging and are implemented ONCE in that
-// conformance above — Swift satisfies both protocols with the same members, keeping
-// one canonical Supabase identity path.
 extension AppViewModel: LavaSecurityPlusHubBridging {
     var hasLavaSecurityPlus: Bool {
         configuration.hasLavaSecurityPlus
@@ -276,50 +233,6 @@ extension AppViewModel: LavaSecurityPlusHubBridging {
         if previousIsPaid != configuration.isPaid || previousChainedUpstreamEnabled != configuration.chainedUpstreamEnabled {
             refreshDNSSettingsPresentation()
         }
-    }
-}
-
-// MARK: - Account hub bridge
-
-// The hub side of the Phase D3 account peel (AccountController owns sign-in/sign-out/
-// deletion and AccountAuthService; see AccountHubBridging's protocol doc in
-// AccountController.swift). These hooks are the account cluster's historical
-// cross-FEATURE reactions, kept hub-orchestrated so feature controllers never
-// reference each other: the account controller reports the event; the hub routes it
-// to the affected features in the exact pre-peel order.
-extension AppViewModel: AccountHubBridging {
-    /// Sign-in success follow-ups, pre-peel order preserved: upload any local
-    /// encrypted backup that was waiting for a session, refresh metadata for the
-    /// resulting account even when there was nothing to upload, THEN push the
-    /// current StoreKit entitlement to the server sync.
-    func accountDidSignIn() async {
-        await backup.uploadPendingEncryptedBackupIfPossible()
-        await backup.refreshRemoteBackupStatus()
-        await plus.syncCurrentLavaSecurityPlusEntitlementIfPossible()
-    }
-
-    /// Complete pending backup Off before its account disappears, and keep backup
-    /// writers paused until the account operation has finished.
-    func accountWillBeginDeletion(accountID: String) async throws {
-        try await backup.prepareForAccountDeletion(accountID: accountID)
-    }
-
-    func accountWillCompleteDeletion(accountID: String) {
-        backup.deleteLocalUnlockSecretsAfterAccountDeletion(deletedAccountID: accountID)
-    }
-
-    func accountDidFinishDeletion() async {
-        await backup.finishAccountDeletionMaintenance()
-    }
-
-    /// Sign-out clears recurring-upload consent before refreshing presentation;
-    /// signing back in requires a fresh Automatic Backup opt-in.
-    func reloadEncryptedBackupStateAfterAccountChange() {
-        if !account.isAccountSignedIn {
-            backup.setAutomaticBackupEnabled(false)
-        }
-        backup.loadEncryptedBackupState()
-        Task { await backup.refreshRemoteBackupStatus() }
     }
 }
 
@@ -410,6 +323,7 @@ extension AppViewModel: DiagnosticsHubBridging {
             snapshot: inputs.snapshot
         )
 
+        let focusDiagnostics = focusDiagnosticsUnderConsent
         return BugReportBundle(
             context: context,
             app: BugReportAppSnapshot(
@@ -445,8 +359,9 @@ extension AppViewModel: DiagnosticsHubBridging {
             // Privacy-safe Focus-switch diagnostic (LAV-100 Phase 4): the extension records the last
             // attempt's outcome to the shared app group, so a closed-app failure is debuggable from the
             // (Release) bug report without a device or the QA device log.
-            lastFocusSwitch: focusDiagnosticsUnderConsent.last,
-            lastFocusFailure: focusDiagnosticsUnderConsent.failure,
+            lastFocusSwitch: focusDiagnostics.last,
+            lastFocusFailure: focusDiagnostics.failure,
+            recentFilterSwitches: focusDiagnostics.recent,
             selfReconnectGap: inputs.selfReconnectGap,
             recentIncidents: inputs.recentIncidents
         )

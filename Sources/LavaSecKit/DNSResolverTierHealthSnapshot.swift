@@ -182,42 +182,4 @@ public struct DNSResolverTierHealthSnapshot: Codable, Equatable, Sendable {
         self.recoveryKind = recoveryKind
         self.recoveryStatus = recoveryStatus
     }
-
-    /// Whether a current, deferred Device DNS repair should expose the Guard's explicit reconnect.
-    ///
-    /// This changes an action, never the whole connection's health. The provider already proved
-    /// physical recapture admission before publishing `.throttled`; current settings, connection
-    /// and profile permission are rechecked by the host so an old split-tunnel sample cannot
-    /// advertise recapture after a resolver or routing change.
-    public func permitsManualDeviceDNSRecapture(
-        in configuration: AppConfiguration,
-        healthUpdatedAt: Date,
-        connectedAt: Date?,
-        isConnected: Bool,
-        guardEnabled: Bool,
-        physicalEgressPermitted: Bool,
-        now: Date = Date()
-    ) -> Bool {
-        guard isConnected, guardEnabled, configuration.protectionEnabled,
-              physicalEgressPermitted, configurationIdentity?.isEmpty == false,
-              resolverKind == .device, transport == .deviceDNS, egress == .physical,
-              lastOutcome == .failure, recoveryKind == .recaptureDeviceDNS,
-              recoveryStatus == .throttled,
-              let connectedAt, let lastObservedAt,
-              (0...90).contains(now.timeIntervalSince(healthUpdatedAt)),
-              (0...90).contains(now.timeIntervalSince(lastObservedAt)),
-              healthUpdatedAt >= connectedAt, lastObservedAt >= connectedAt,
-              lastObservedAt <= healthUpdatedAt
-        else { return false }
-        let selections = configuration.dnsResolutionSelections
-        let selectionIndex: Int
-        switch tier {
-        case .tierZero: return false
-        case .tierOne: selectionIndex = 0
-        case .tierTwo: selectionIndex = 1
-        }
-        return selections.indices.contains(selectionIndex)
-            && selections[selectionIndex].isEnabled
-            && selections[selectionIndex].resolver?.transport == .deviceDNS
-    }
 }

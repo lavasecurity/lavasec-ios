@@ -350,6 +350,14 @@ public enum ChainedResolverEgressPolicy {
         }
     }
 
+    /// Whether a latched chain actually has an authorized physical alternative.
+    /// Full-tunnel routes and strict profiles override the user's fallback toggle.
+    public static func hasPhysicalTierOne(routingPolicy: ChainedRoutingPolicy, includeAllNetworks: Bool,
+                                          hasLatchedSelection: Bool) -> Bool {
+        hasLatchedSelection && !includeAllNetworks && permitsTierOneFallbackOnPhysicalInterface(
+            chainedIsLatched: true, routingPolicy: routingPolicy)
+    }
+
     /// The socket binding for a resolver destination, scoped to whether Lava claimed its route.
     ///
     /// ## F2: why a destination can need a physical pin at all

@@ -47,7 +47,7 @@ final class RNOnlyAppSourceTests: XCTestCase {
 
     func testMigratedFlowsUseReactPresentationAndRetainNativeAuthority() throws {
         let flows = try readSource(.reactNativeAppFlows)
-        for name in ["account", "backupSetup", "backupRestore", "passcode", "import", "importCode", "importScan", "deepLinkImport"] {
+        for name in ["backupSetup", "backupRestore", "passcode", "import", "importCode", "importScan", "deepLinkImport"] {
             XCTAssertTrue(flows.contains("\"\(name)\""), name)
         }
         XCTAssertTrue(flows.contains("accountBackupProjection(flow)"))

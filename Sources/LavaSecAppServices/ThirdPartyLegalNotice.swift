@@ -5,8 +5,6 @@ import LavaSecKit
 public enum ThirdPartyLegalNoticeCategory: String, Codable, Sendable {
     /// Notice for a selectable DNS resolver.
     case dnsResolver
-    /// Notice for an account sign-in provider.
-    case signInProvider
     /// Notice for a bundled or downloadable blocklist source.
     case blocklistSource
     /// Notice for a third-party library compiled into a shipped binary. Unlike the
@@ -76,7 +74,7 @@ public struct ThirdPartyLegalNotice: Identifiable, Hashable, Codable, Sendable {
 /// Built-in third-party notices grouped for the app's legal-notice screens.
 public enum ThirdPartyLegalNotices {
     /// General non-affiliation disclaimer displayed with third-party notices.
-    public static let affiliationDisclaimer = "Third-party names identify services, sign-in providers, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects."
+    public static let affiliationDisclaimer = "Third-party names identify services, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects."
     private static let dnsResolverPlannedUse = "Plain-text identification of a selectable DNS resolver and optional encrypted upstream forwarding for allowed DNS lookups."
 
     /// Notices for the built-in DNS resolver catalog.
@@ -200,28 +198,6 @@ public enum ThirdPartyLegalNotices {
         )
     ]
 
-    /// Notices for supported account sign-in providers.
-    public static let signInProviderNotices: [ThirdPartyLegalNotice] = [
-        ThirdPartyLegalNotice(
-            id: "apple-sign-in",
-            displayName: "Apple",
-            category: .signInProvider,
-            ownerName: "Apple Inc.",
-            noticeText: "Apple, the Apple logo, iPhone, and App Store are trademarks of Apple Inc.",
-            sourceURL: URL(string: "https://developer.apple.com/design/human-interface-guidelines/sign-in-with-apple"),
-            plannedUse: "Plain-text identification of a planned sign-in option. No provider logo is shown."
-        ),
-        ThirdPartyLegalNotice(
-            id: "google-sign-in",
-            displayName: "Google",
-            category: .signInProvider,
-            ownerName: "Google LLC",
-            noticeText: "Google is a trademark of Google LLC.",
-            sourceURL: URL(string: "https://developers.google.com/identity/branding-guidelines"),
-            plannedUse: "Plain-text identification of a planned sign-in option. No provider logo is shown."
-        )
-    ]
-
     /// Notices derived from the curated and guardrail blocklist catalogs.
     public static let blocklistNotices: [ThirdPartyLegalNotice] = {
         (DefaultCatalog.curatedSources + DefaultCatalog.guardrailSources).map { blocklistNotice(for: $0) }
@@ -229,7 +205,7 @@ public enum ThirdPartyLegalNotices {
 
     /// Notices for third-party code compiled into a shipped binary.
     ///
-    /// This category carries a duty the other three do not. A blocklist or a resolver is
+    /// This category carries a duty the other two do not. A blocklist or a resolver is
     /// *contacted* at runtime and never redistributed, so a link to its license suffices.
     /// A bundled library is **redistributed in binary form**, and BSD-3-Clause clause 2
     /// requires the copyright notice, the full condition list, and the disclaimer to be
@@ -275,7 +251,7 @@ public enum ThirdPartyLegalNotices {
     ]
 
     package static let all: [ThirdPartyLegalNotice] =
-        dnsResolverNotices + signInProviderNotices + blocklistNotices + bundledLibraryNotices
+        dnsResolverNotices + blocklistNotices + bundledLibraryNotices
 
     package static func notice(id: String) -> ThirdPartyLegalNotice? {
         all.first { $0.id == id }

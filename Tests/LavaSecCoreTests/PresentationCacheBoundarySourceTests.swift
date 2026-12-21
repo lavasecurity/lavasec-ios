@@ -11,7 +11,7 @@ final class PresentationCacheBoundarySourceTests: XCTestCase {
         let beginsSystemPrompt = try XCTUnwrap(evaluation.range(of: "context.evaluatePolicy("))
         XCTAssertLessThan(marksPrompt.lowerBound, beginsSystemPrompt.lowerBound)
         let bridge = try readSource(.reactNativeAppBridge)
-        let prompt = try sourceBlock(in: bridge, startingAt: "security.$isBiometricAuthenticationInProgress.removeDuplicates().sink", endingBefore: "model.account.objectWillChange.sink")
+        let prompt = try sourceBlock(in: bridge, startingAt: "security.$isBiometricAuthenticationInProgress.removeDuplicates().sink", endingBefore: "model.$library.removeDuplicates().sink")
         XCTAssertTrue(prompt.contains("MainActor.assumeIsolated"))
         XCTAssertFalse(prompt.contains("Task {"), "The incoming @Published value must precede the system's inactive notification.")
         let incoming = try XCTUnwrap(prompt.range(of: "self?.presentationAuthenticationInProgress = inProgress"))
@@ -58,7 +58,7 @@ final class PresentationCacheBoundarySourceTests: XCTestCase {
 
     func testNativeDisplayScopeUsesOpaqueOwnershipAndDestructiveSourceBoundaries() throws {
         let bridge = try readSource(.reactNativeAppBridge)
-        XCTAssertTrue(bridge.contains("presentationOwnerRevision.revision(for: m.account.accountAuthState.connections.all.map { $0.session.userID })"))
+        XCTAssertTrue(bridge.contains("presentationOwnerRevision.revision(for: [])"))
         XCTAssertTrue(bridge.contains("model.$library.removeDuplicates().sink"))
         XCTAssertTrue(bridge.contains("presentationLibraryRevision.revision(for: library)"))
         let libraryOwner = try sourceBlock(in: bridge, startingAt: "model.$library.removeDuplicates().sink", endingBefore: "security.$viewAuthenticationRevision")
@@ -89,9 +89,9 @@ final class PresentationCacheBoundarySourceTests: XCTestCase {
         XCTAssertTrue(delivery.contains("try privateRead.validate()"))
         XCTAssertTrue(delivery.contains("result = privateRead.value"))
     }
-    func testLifecycleAndAccountOwnersInvalidateTheOnlyNativeCache() throws {
+    func testLifecycleOwnersInvalidateTheOnlyNativeCache() throws {
         let bridge = try readSource(.reactNativeAppBridge)
-        for boundary in ["security.$viewAuthenticationRevision", "model.account.objectWillChange.sink", "UIApplication.willResignActiveNotification", "UIApplication.protectedDataWillBecomeUnavailableNotification"] {
+        for boundary in ["security.$viewAuthenticationRevision", "UIApplication.willResignActiveNotification", "UIApplication.protectedDataWillBecomeUnavailableNotification"] {
             let start = try XCTUnwrap(bridge.range(of: boundary))
             let tail = String(bridge[start.lowerBound...])
             let end = try XCTUnwrap(tail.range(of: ".store(in: &subscriptions)"))

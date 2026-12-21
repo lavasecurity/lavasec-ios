@@ -24,6 +24,40 @@ final class DNSEventLogTests: XCTestCase {
         XCTAssertEqual(log.pageAllActions(searchText: "example.com", since: 101000, limit: 2).map(\.domain), ["www.example.com"])
     }
 
+    func testReplyMigrationPreservesOldRowsAndCannotLeakBindingsIntoNextRow() throws {
+        try withTemporaryDirectory(prefix: "dns-event-upgrade") { directory in
+            let url = directory.appendingPathComponent("history.sqlite")
+            var handle: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(url.path, &handle), SQLITE_OK)
+            let old = try XCTUnwrap(handle)
+            XCTAssertEqual(sqlite3_exec(old, """
+                CREATE TABLE domain(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+                CREATE TABLE dns_event(ts INTEGER NOT NULL, domain_id INTEGER NOT NULL,
+                    action INTEGER NOT NULL, reason TEXT NOT NULL);
+                INSERT INTO domain VALUES(1, 'feed.example');
+                INSERT INTO dns_event VALUES(1000, 1, 0, 'defaultAllow');
+                """, nil, nil, nil), SQLITE_OK)
+            XCTAssertEqual(sqlite3_close(old), SQLITE_OK)
+            let before = try DNSEventLog(url: url, readOnly: true)
+            let legacy = try XCTUnwrap(before.pageAllActions(limit: 1).first)
+            XCTAssertNil(legacy.reply)
+            let writer = try DNSEventLog(url: url)
+            let answer = DNSReplyEvidence(queryType: 1, source: .cache, rcode: 0, terminalAddresses: 1, write: .accepted)
+            let failed = DNSReplyEvidence(queryType: 65, source: .localFailure, rcode: 2, terminalAddresses: nil, write: .refused)
+            try writer.append([DNSQueryEvent(timestamp: at(2), domain: "feed.example", decision: allow, reply: answer)])
+            writer.appendBestEffort(domain: "feed.example", decision: allow, timestamp: at(3), reply: failed)
+            writer.appendBestEffort(domain: "feed.example", decision: block, timestamp: at(4))
+            XCTAssertTrue(writer.flush())
+            let after = try DNSEventLog(url: url, readOnly: true)
+            let rows = after.pageAllActions(limit: 10)
+            XCTAssertEqual(rows.map(\.reply), [nil, failed, answer, nil])
+            XCTAssertEqual(rows.last, legacy)
+            XCTAssertEqual(before.pageAllActions(limit: 10), rows)
+            try writer.prune(before: at(5))
+            XCTAssertEqual(after.pageAllActions(limit: 10), [])
+        }
+    }
+
     func testAppendAndCount() throws {
         let log = try makeLog()
         try log.append(domain: "ads.example.com", decision: block, timestamp: at(100))

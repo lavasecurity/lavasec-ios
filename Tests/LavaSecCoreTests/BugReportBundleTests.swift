@@ -181,6 +181,30 @@ final class BugReportBundleTests: XCTestCase {
         XCTAssertEqual(diagnosticsBody["has_domain_history"] as? Bool, true)
     }
 
+    func testSwitchHistoryCarriesPublicationIdentityOnlyWithDiagnostics() throws {
+        let record = FocusSwitchDiagnosticRecord(outcome: "committed", targetFilterID: "f2", at: Date(),
+            reason: "committed", source: "shortcut", requestedAt: Date(), previousFilterID: "f1", configurationGeneration: 27)
+        for consent in [true, false] {
+            let bundle = makeBundle(context: BugReportContext(issueType: .suggestion,
+                details: "Filter change", includeDiagnostics: consent), recentFilterSwitches: [record])
+            let body = bundle.makeRequestBody()
+            let incident = body["incident"] as? [String: Any]
+            let events = incident?["recent_filter_switches"] as? [[String: Any]]
+            if consent {
+                XCTAssertEqual(events?.first?["source"] as? String, "shortcut")
+                XCTAssertEqual(events?.first?["configuration_generation"] as? Int, 27)
+                XCTAssertEqual(events?.first?["previous_filter_id"] as? String, "f1")
+                XCTAssertNotNil(events?.first?["requested_at"])
+                // The optional fields are assigned through the dictionary subscript, which stores the
+                // unwrapped value or removes the key; a boxed Optional would not be valid JSON.
+                XCTAssertTrue(JSONSerialization.isValidJSONObject(body))
+                XCTAssertTrue(try jsonString(body).contains("\"previous_filter_id\":\"f1\""))
+            } else {
+                XCTAssertFalse(try jsonString(body).contains("recent_filter_switches"))
+            }
+        }
+    }
+
     func testRequestBodySurfacesPrivacySafeFocusSwitchDiagnostic() throws {
         // LAV-100 Phase 4: a closed-app Focus failure must be debuggable from the (Release) bug report —
         // the last switch attempt's outcome + target filter id + time, no domains/rules.
@@ -999,6 +1023,32 @@ final class BugReportBundleTests: XCTestCase {
             "the cause line must survive a flap that outnumbers it 20:1")
     }
 
+    func testFullExportKeepsChurnAndEveryTransportTransition() {
+        // The 40-entry Feedback window filters churn so its cause lines survive. A full local
+        // export has no window to protect and must carry every retained line.
+        var lines = [
+            #"{"component":"tunnel","event":"self-reconnect","reason":"receive-failed","timestamp":"2026-08-24T00:00:00Z"}"#,
+            #"{"component":"tunnel","event":"latency-span-begin","timestamp":"2026-08-24T00:00:01Z"}"#
+        ]
+        for index in 0..<20 {
+            let stamp = String(format: "%02d", index + 2)
+            lines.append(
+                #"{"component":"tunnel","event":"chained-transport-state","state":"waiting:posix-50","channel":"\#(index)","timestamp":"2026-08-24T00:00:\#(stamp)Z"}"#
+            )
+        }
+        let data = Data(lines.joined(separator: "\n").utf8)
+        let full = BugReportDebugLogEntry.parseJSONLines(data, limit: .max, reportWindow: false)
+        XCTAssertEqual(full.count, lines.count)
+        XCTAssertEqual(full.filter { $0.event == "chained-transport-state" }.count, 20)
+        XCTAssertTrue(full.contains { $0.event == "latency-span-begin" })
+        let window = BugReportDebugLogEntry.parseJSONLines(data, limit: .max)
+        XCTAssertEqual(window.filter { $0.event == "chained-transport-state" }.count,
+                       BugReportDebugLogEntry.transportTransitionReportCap)
+        XCTAssertFalse(window.contains { $0.event == "latency-span-begin" })
+        // The newest-entry bound still applies when a caller asks for one.
+        XCTAssertEqual(BugReportDebugLogEntry.parseJSONLines(data, limit: 3, reportWindow: false).last?.details["channel"], "19")
+    }
+
     // MARK: - LAV-94 B: redacted incident summary
 
     func testRequestBodyIncludesIncidentSummaryWhenDiagnosticsAreIncluded() throws {
@@ -1361,7 +1411,8 @@ final class BugReportBundleTests: XCTestCase {
         health: TunnelHealthSnapshot? = nil,
         selfReconnectTimes: [Date] = [],
         lastFocusSwitch: FocusSwitchDiagnosticRecord? = nil,
-        lastFocusFailure: FocusSwitchDiagnosticRecord? = nil
+        lastFocusFailure: FocusSwitchDiagnosticRecord? = nil,
+        recentFilterSwitches: [FocusSwitchDiagnosticRecord] = []
     ) -> BugReportBundle {
         BugReportBundle(
             reportID: reportID,
@@ -1407,7 +1458,8 @@ final class BugReportBundleTests: XCTestCase {
             debugLogEntries: debugLogEntries,
             selfReconnectTimes: selfReconnectTimes,
             lastFocusSwitch: lastFocusSwitch,
-            lastFocusFailure: lastFocusFailure
+            lastFocusFailure: lastFocusFailure,
+            recentFilterSwitches: recentFilterSwitches
         )
     }
 

@@ -10,35 +10,34 @@ final class AppViewModelSourceTests: XCTestCase {
             .joined(separator: " ")
     }
 
-    func testNotifierUsesSharedAtomicHistoryAndCleansRecoveryBeforePreferences() throws {
-        let source = try readSource(.protectionUserNotificationController)
-        let block = try sourceBlock(in: source, startingAt: "func scheduleIfNeeded(", endingBefore: "func requestAuthorization()")
+    func testOnlyProviderDecisionDeliversAndClearsConnectivityNotifications() throws {
+        let app = try readSource(.protectionUserNotificationController)
+        XCTAssertTrue(app.contains("func requestAuthorization()"))
+        XCTAssertFalse(app.contains("notificationCenter.add("))
+        XCTAssertFalse(app.contains("ProtectionConnectivityNotificationStore"))
+        XCTAssertFalse(try readAppViewModelSource().contains("protectionUserNotifications.scheduleIfNeeded"))
+        let source = try readPacketTunnelProviderSource()
+        let block = try sourceBlock(in: source, startingAt: "func scheduleProtectionNotificationIfNeeded(",
+                                    endingBefore: "private func protectionNotificationIsPermitted(")
+        XCTAssertTrue(block.contains("assessment: recoveryDecision(now: now).assessment"))
         let reconcile = try XCTUnwrap(block.range(of: "ProtectionConnectivityNotificationStore.reconcile("))
-        let cleanup = try XCTUnwrap(block.range(of: "removeProblemNotifications(reconciliation.resolvedIdentifiers)"))
-        let preference = try XCTUnwrap(block.range(of: "guard LavaNotificationPreferences.isEnabled"))
+        let cleanup = try XCTUnwrap(block.range(of: "removeProtectionNotifications(reconciliation.resolvedIdentifiers"))
+        let preference = try XCTUnwrap(block.range(of: "protectionNotificationIsPermitted(candidate.kind)"))
         XCTAssertLessThan(reconcile.lowerBound, cleanup.lowerBound)
         XCTAssertLessThan(cleanup.lowerBound, preference.lowerBound)
-        XCTAssertFalse(block.contains("defaults.set("))
-        XCTAssertFalse(block.contains("defaults.removeObject("))
-    }
-
-    func testAppNotificationUsesSharedDeliveryStateAcrossSuspensionPoints() throws {
-        let block = try sourceBlock(in: try readSource(.protectionUserNotificationController), startingAt: "func scheduleIfNeeded(", endingBefore: "func requestAuthorization()")
-        let auth = try XCTUnwrap(block.range(of: "await Self.canSendNotifications"))
-        let authorized = try XCTUnwrap(block.range(of: "delivery.authorized(attempt"))
-        let add = try XCTUnwrap(block.range(of: "try await notificationCenter.add(request)"))
-        let submitted = try XCTUnwrap(block.range(of: "delivery.submitted(submission"))
+        let auth = try XCTUnwrap(block.range(of: "notificationCenter.getNotificationSettings"))
+        let authorized = try XCTUnwrap(block.range(of: "protectionNotificationDelivery.authorized(attempt"))
+        let add = try XCTUnwrap(block.range(of: "notificationCenter.add(request)"))
+        let submitted = try XCTUnwrap(block.range(of: "protectionNotificationDelivery.submitted(submission"))
         let claim = try XCTUnwrap(block.range(of: "ProtectionConnectivityNotificationStore.claimDelivery("))
         XCTAssertLessThan(auth.lowerBound, authorized.lowerBound)
         XCTAssertLessThan(authorized.lowerBound, add.lowerBound)
         XCTAssertLessThan(add.lowerBound, submitted.lowerBound)
         XCTAssertLessThan(submitted.lowerBound, claim.lowerBound)
-        XCTAssertTrue(block.contains("delivery.update(.init(assessment: assessment, health: health))"))
-        XCTAssertTrue(block.contains("assessment: posture.assessment, health: posture.health)"))
-        XCTAssertTrue(block.contains("delivery.retryDeadline == deadline"))
-        XCTAssertTrue(block.contains("reevaluateLatestPosture()"))
+        XCTAssertEqual(block.components(separatedBy: "update(self.currentProtectionNotificationPosture())").count - 1, 2)
+        XCTAssertTrue(block.contains("protectionNotificationDelivery.retryDeadline == deadline"))
         XCTAssertTrue(block.contains("protectionNotificationRequestIdentifier(for: submission.requestIdentifier)"))
-        XCTAssertTrue(block.contains("removeProblemNotifications([submission.requestIdentifier])"))
+        XCTAssertTrue(block.contains("removeProtectionNotifications([submission.requestIdentifier]"))
     }
 
     func testLiveDNSSmokeCanForceResolverPresetFromLaunchArguments() throws {
@@ -477,11 +476,6 @@ final class AppViewModelSourceTests: XCTestCase {
             startingAt: "func refreshTunnelHealth(force: Bool = false)",
             endingBefore: "func sampleTunnelHealth(force: Bool = false) async"
         )
-        let notificationBlock = try sourceBlock(
-            in: source,
-            startingAt: "func scheduleProtectionNotificationIfNeeded()",
-            endingBefore: "func appendAppNetworkActivity"
-        )
         let primaryActionBlock = try sourceBlock(
             in: source,
             startingAt: "func performProtectionPrimaryAction()",
@@ -489,7 +483,7 @@ final class AppViewModelSourceTests: XCTestCase {
         )
 
         XCTAssertFalse(refreshTunnelHealthBlock.contains("reconnectProtection"))
-        XCTAssertFalse(notificationBlock.contains("reconnectProtection"))
+        XCTAssertFalse(source.contains("func scheduleProtectionNotificationIfNeeded()"))
         XCTAssertTrue(primaryActionBlock.contains("performProtectionPrimaryAction(guardStatusPresentation.primaryAction)"))
         XCTAssertTrue(primaryActionBlock.contains("switch capturedAction"))
         XCTAssertTrue(primaryActionBlock.contains("reconnectProtection()"))
@@ -638,7 +632,7 @@ final class AppViewModelSourceTests: XCTestCase {
         let toggle = try sourceBlock(in: source, startingAt: "func toggleProtection()", endingBefore: "// MARK: - Onboarding")
         for (block, intentWrite) in [
             (turnOff, "userProtectionIntent.recordUserIntent(isEnabled: false)"),
-            (reconnect, "userProtectionIntent.recordUserIntent(isEnabled: true)"),
+            (reconnect, "let request = userProtectionIntent.makeRestoreRequest()"),
             (toggle, "userProtectionIntent.recordUserIntent(isEnabled: !shouldDisableProtection)"),
         ] {
             let claim = try XCTUnwrap(block.range(of: "protectionActionOrchestrator.claim")?.lowerBound)
@@ -1326,7 +1320,7 @@ final class AppViewModelSourceTests: XCTestCase {
         // tested in ProtectionActionOrchestratorTests.
         XCTAssertTrue(actionBlock.contains("guard protectionActionOrchestrator.claim(.turnOff) else"))
         XCTAssertTrue(actionBlock.contains("await disableProtection(persistsExplicitIntent: true)\n            protectionActionOrchestrator.release(.turnOff)"))
-        XCTAssertTrue(actionBlock.contains("guard protectionActionOrchestrator.claim(.reconnect) else"))
+        XCTAssertTrue(actionBlock.contains("recoveryIsCurrent(grant), protectionActionOrchestrator.claim(.reconnect) else"))
         XCTAssertTrue(actionBlock.contains("guard protectionActionOrchestrator.claim(.toggle) else"))
         // An armed-but-dropped tunnel (awaiting on-demand reconnect) counts as "on" so the toggle's
         // "Turn Off" disables it, instead of re-enabling and stranding the user unable to turn it off.
@@ -1625,47 +1619,6 @@ final class AppViewModelSourceTests: XCTestCase {
         )
     }
 
-    func testClearAndDisableBackupDivergeOnLocalEnvelopeHandling() throws {
-        let source = try readSource(.backupController)
-        let clear = try sourceBlock(in: source, startingAt: "func clearEncryptedBackup() async {", endingBefore: "func disableEncryptedBackup() async {")
-        let disable = try sourceBlock(in: source, startingAt: "func disableEncryptedBackup() async {", endingBefore: "func prepareForAccountDeletion(")
-        XCTAssertTrue(clear.contains("backupEnvelopeStore.clearUploadMarker()"))
-        XCTAssertFalse(clear.contains("backupEnvelopeStore.deleteEnvelope()"))
-        XCTAssertTrue(disable.contains("backupEnvelopeStore.deleteEnvelope()"))
-        XCTAssertTrue(disable.contains("setAutomaticBackupEnabled(false)"))
-        XCTAssertTrue(disable.contains("backupKeychainStore.saveDeletionIntent(intent)"))
-        XCTAssertTrue(disable.contains("guard case .deleted = await deleteRemoteEncryptedBackup(expectedAccountID: intent.accountID)"))
-        XCTAssertTrue(disable.contains("finishLocalBackupDeletion(intent)"))
-    }
-
-    func testBackupMaintenanceAndUploadsAreMutuallyExclusive() throws {
-        let source = try readSource(.backupController)
-        let disable = try sourceBlock(in: source, startingAt: "func disableEncryptedBackup() async {", endingBefore: "private func finishLocalBackupDeletion(")
-        let upload = try sourceBlock(in: source, startingAt: "private func uploadEncryptedBackup(", endingBefore: "func uploadPendingEncryptedBackupIfPossible(")
-        XCTAssertTrue(upload.contains("!isBackupMaintenanceInProgress, !hasBackupDeletionFence"))
-        XCTAssertTrue(disable.contains("isBackupMaintenanceInProgress = true"))
-        XCTAssertTrue(disable.contains("await uploadTask?.value"))
-        XCTAssertTrue(disable.contains("lifecycleGeneration &+= 1"))
-        // NativeBackupDeletionCompatibilityTests executes this drain with suspended
-        // uploads and covers the account-deletion failure rescheduling path.
-        XCTAssertTrue(source.contains("if !confirmed, hub.currentBackupAccountID == accountID"))
-        XCTAssertTrue(source.contains("try await hub.refreshCurrentBackupSession()"))
-        XCTAssertTrue(source.contains("try backupKeychainStore.cancelAccountDeletionPreparation(intent)"))
-    }
-    /// `logVPNDebugEvent` must be reachable from EVERY build configuration.
-    ///
-    /// It was not. It lived inside the debug-probe region — a 169-line block behind a build-flag
-    /// `#if` — while one caller, `chained-upstream-disabled` (pinned by
-    /// `ChainedUpstreamReconcileSourceTests`), sits outside any region. The Release device
-    /// compile therefore failed with "cannot find 'logVPNDebugEvent' in scope", and main's
-    /// app-compile lane was red from 2026-07-28 until this was found. The other 44 call sites are
-    /// all inside build-flag regions, so nothing else could expose the gap — and `swift test`
-    /// cannot see it at all, because the app target is not in the package.
-    ///
-    /// The check counts `#if`/`#endif` nesting rather than matching a flag name, deliberately:
-    /// naming the internal build flag in tracked source trips the merge-up contamination guard,
-    /// and the property being asserted is "not conditional on anything", which is stronger than
-    /// "not conditional on that one flag".
     func testTheDebugEventWriterIsAvailableInEveryConfiguration() throws {
         let source = try readAppViewModelSource()
         var depth = 0

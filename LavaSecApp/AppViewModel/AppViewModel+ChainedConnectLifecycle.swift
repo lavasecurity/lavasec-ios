@@ -59,6 +59,8 @@ extension AppViewModel {
     /// Both hosts activate the same observation owner before exposing their foreground snapshot.
     /// Notification observer registration order cannot publish an expired file ahead of prefetched IPC.
     func refreshProtectionStatusForForegroundPresentation() {
+        // The RN bridge also receives protected-data notifications while backgrounded.
+        guard UIApplication.shared.applicationState != .background else { return }
         if UIApplication.shared.applicationState == .active { setChainedObservationActive(true) }
         else { beginChainedForegroundEntryPrefetch() }
         refreshProviderStatusPublication(revalidateIdentity: true)
@@ -640,13 +642,18 @@ extension AppViewModel {
         chainedLifecycleSamplingTask = nil
     }
 
-    /// Starts during UIKit's foreground transition. It may stage evidence while inactive, but
-    /// only the active observation owner can admit it. Neither activation nor cancellation awaits this task;
-    /// the existing two-second IPC deadline also bounds a provider that never replies.
+    // Unlock can wake a suspended app without a foreground transition. Taking
+    // protection-command.lock then risks 0xdead10cc on resuspension. Keep this
+    // check off the direct willEnterForeground path, which can still see .background.
+    // pinned: ChainedConnectFlowSourceTests.testBackgroundUnlockCannotStartForegroundLockWork
     private func beginChainedForegroundEntryPrefetch() {
+        guard UIApplication.shared.applicationState != .background else { return }
         startChainedForegroundEntryPrefetch(restarting: false)
     }
 
+    /// Starts during UIKit's foreground transition. It may stage evidence while inactive, but
+    /// only the active observation owner can admit it. Neither activation nor cancellation awaits this task;
+    /// the existing two-second IPC deadline also bounds a provider that never replies.
     private func startChainedForegroundEntryPrefetch(restarting: Bool) {
         guard !chainedObservationActive else { return }
         if !restarting, chainedForegroundEntryTask != nil,

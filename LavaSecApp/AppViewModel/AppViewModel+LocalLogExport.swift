@@ -24,7 +24,10 @@ extension AppViewModel {
     // hub-side by design (bridge-width judgement): it SNAPSHOTS wide hub state and
     // calls back into the controller for the pieces the controller owns.
 
-    func makeLocalLogExportArchive(includeDomainHistory: Bool = false, generatedAt: Date = Date()) async throws -> LocalLogExportArchive {
+    /// `debugLogLimit` keeps only the newest debug lines. Exports default to every retained line;
+    /// only an upload with a hard body budget passes a smaller window.
+    func makeLocalLogExportArchive(includeDomainHistory: Bool = false, generatedAt: Date = Date(),
+                                   debugLogLimit: Int = .max) async throws -> LocalLogExportArchive {
         reports.refreshDiagnostics()
         refreshNetworkActivityLog(force: true)
         synchronizeLavaGuardProgress(currentStatus: vpnStatus)
@@ -39,11 +42,14 @@ extension AppViewModel {
         let networkActivityLog = networkActivityLog
         let lavaGuardProgress = lavaGuardProgress
         let lavaGuardUnlocks = configuration.lavaGuardUnlocks
-        let deviceDebugLog = reports.loadDeviceDebugLogEntriesForExport()
+        // Only the file read happens here. Parsing up to two 8 MB generations stays off the main actor.
+        let deviceDebugLogGenerations = reports.loadDeviceDebugLogGenerationsForExport()
         let metadata = makeLocalLogExportMetadata()
 
         return try await Task.detached(priority: .userInitiated) {
-            try LocalLogExportArchive.make(
+            let deviceDebugLog = BugReportDebugLogEntry.parseJSONLines(
+                concatenating: deviceDebugLogGenerations, limit: debugLogLimit, reportWindow: false)
+            return try LocalLogExportArchive.make(
                 diagnostics: diagnostics,
                 domainHistory: domainHistory,
                 networkActivityLog: networkActivityLog,
@@ -72,7 +78,7 @@ extension AppViewModel {
         )
     }
 
-    // The device debug-log reads (loadDeviceDebugLogEntriesForExport, the
+    // The device debug-log reads (loadDeviceDebugLogGenerationsForExport, the
     // rotation-aware deviceDebugLogGenerations) moved to DiagnosticsController
     // with the Phase D4 peel — the export assembly above calls back into it.
 
@@ -87,7 +93,8 @@ extension AppViewModel {
             return
         }
 
-        guard let modifiedAt = modificationDate(for: networkActivityLogURL) else {
+        // The log spans a pre-journal file and per-day slices; the newest write across them gates the read.
+        guard let modifiedAt = NetworkActivityLogPersistence.modificationDate(at: networkActivityLogURL) else {
             networkActivityLogReadGate.reset()
             networkActivityLog = NetworkActivityLog()
             return
@@ -97,14 +104,14 @@ extension AppViewModel {
             // File changed: prune on disk and reload, capturing the pruned log and
             // its post-prune mtime atomically under the lock, so a tunnel append
             // landing mid-refresh is not silently marked as already read.
-            let pruned = NetworkActivityLogPersistence.loadPruned(at: networkActivityLogURL)
+            let pruned = NetworkActivityLogPersistence.loadPruned(at: networkActivityLogURL, cache: networkActivitySliceCache)
             networkActivityLog = pruned.log
             networkActivityLogReadGate.markRead(modifiedAt: pruned.modifiedAt)
         } else if networkActivityLog.pruneExpired() {
             // File unchanged, but the clock crossed the 7-day window while the app
             // sat idle with no new appends. Re-prune and reload atomically so the
             // trimmed file and the gate's mtime stay consistent.
-            let pruned = NetworkActivityLogPersistence.loadPruned(at: networkActivityLogURL)
+            let pruned = NetworkActivityLogPersistence.loadPruned(at: networkActivityLogURL, cache: networkActivitySliceCache)
             networkActivityLog = pruned.log
             networkActivityLogReadGate.markRead(modifiedAt: pruned.modifiedAt)
         }
@@ -114,6 +121,9 @@ extension AppViewModel {
     /// success. Returns `Bool` for a uniform signature with the other clears (see `clearDomainHistory`).
     @discardableResult
     func clearNetworkActivityLog(notifyTunnel: Bool = true) -> Bool {
+        #if LAVA_QA_TOOLS && LAVA_REACT_NATIVE
+        if notifyTunnel { QADailyLogs.shared.discardPending() }
+        #endif
         guard let networkActivityLogURL else {
             networkActivityLogReadGate.reset()
             networkActivityLog = NetworkActivityLog()
@@ -135,6 +145,9 @@ extension AppViewModel {
     /// success (see `clearNetworkActivityLog`).
     @discardableResult
     func clearLavaGuardProgress() -> Bool {
+        #if LAVA_QA_TOOLS && LAVA_REACT_NATIVE
+        QADailyLogs.shared.discardPending()
+        #endif
         lavaGuardProgress.clearUsageProgress()
         persistLavaGuardProgress()
         // The easter egg rides the same local-log toggle as Lava Guard progress, so a clear of

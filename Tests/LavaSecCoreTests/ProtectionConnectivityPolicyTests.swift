@@ -3,7 +3,7 @@ import XCTest
 @testable import LavaSecKit
 
 final class ProtectionConnectivityPolicyTests: XCTestCase {
-    func testConnectedHealthWithPostNetworkChangeFailureRecommendsReconnect() {
+    func testConnectedHealthWithPostNetworkChangeFailureRequestsResolverProbe() {
         let networkChangedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let health = TunnelHealthSnapshot(
             lastFailureReason: "timeout",
@@ -25,10 +25,10 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
-    func testStableNetworkSingleTimeoutAfterLongUptimeDoesNotRecommendReconnect() {
+    func testStableNetworkSingleTimeoutAfterLongUptimeDoesNotRequestResolverProbe() {
         let startedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let lastSuccessAt = startedAt.addingTimeInterval(3_570)
         let latestTimeoutAt = startedAt.addingTimeInterval(3_600)
@@ -49,10 +49,10 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .healthy)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
-    func testRepeatedStableNetworkTimeoutsRecommendReconnect() {
+    func testRepeatedStableNetworkTimeoutsRequestResolverProbe() {
         let startedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let lastSuccessAt = startedAt.addingTimeInterval(3_540)
         let latestTimeoutAt = startedAt.addingTimeInterval(3_600)
@@ -73,10 +73,10 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
-    func testRejectedResponseRecommendsReconnect() {
+    func testRejectedResponseRequestsResolverProbe() {
         // A resolver that answers but with rejected content (rcode != 0 / no answers
         // / question mismatch) — e.g. a stale off-network resolver — is reachable but
         // unusable. It must be restart-worthy, not mis-read as healthy (the 1941
@@ -100,7 +100,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     func testSustainedRejectedResponseEscalatesEvenWhenGenericStreakWasResetByChurn() {
@@ -129,7 +129,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     func testRejectedResponseBelowThresholdStaysRecovering() {
@@ -185,7 +185,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         XCTAssertEqual(assessment.severity, .healthy)
     }
 
-    func testBackedOffFailureRecommendsReconnectAfterRepeatedDoHFailures() {
+    func testBackedOffFailureRequestsResolverProbeAfterRepeatedDoHFailures() {
         let startedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let latestFailureAt = startedAt.addingTimeInterval(3_600)
         let health = TunnelHealthSnapshot(
@@ -205,7 +205,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     func testHTTPFailureCannotHideIndependentConfirmedResolverRejection() {
@@ -262,7 +262,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .recovering)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     func testNetworkPathLossReportsUnavailableWithoutReconnectAction() {
@@ -279,7 +279,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .networkUnavailable)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     func testRecentDeviceDNSFallbackAfterNetworkChangeReportsAutomaticFallback() {
@@ -300,7 +300,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .usingDeviceDNSFallback)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     func testHistoricalDeviceDNSFallbackTimestampWithoutActiveModeReportsHealthy() {
@@ -362,7 +362,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .dnsSlow)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     func testRecentSmokeProbeSuccessAfterNetworkChangeReportsConnectedProtection() {
@@ -383,10 +383,10 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .healthy)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
-    func testRecentSmokeProbeFailureWithoutFallbackRecommendsReconnect() {
+    func testRecentSmokeProbeFailureWithoutFallbackRequestsResolverProbe() {
         let networkChangedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let health = TunnelHealthSnapshot(
             upstreamFailureCount: 3,
@@ -405,7 +405,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     func testForwardingSuccessDoesNotMaskPersistentlyFailingSmokeProbe() {
@@ -434,7 +434,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     func testColdStartFailingSmokeProbeWithoutNetworkChangeStillEscalates() {
@@ -460,7 +460,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     func testColdStartSingleFailingSmokeProbeWithoutNetworkChangeReportsRecovering() {
@@ -484,7 +484,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .recovering)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     func testSingleUncoveredSmokeProbeFailureReportsRecoveringNotHealthy() {
@@ -508,7 +508,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .recovering)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     func testPrimaryForwardingSuccessAfterFailedSmokeProbeStaysHealthy() {
@@ -533,10 +533,10 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .healthy)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
-    func testFallbackSuccessAfterFailedSmokeProbeStillRecommendsReconnect() {
+    func testFallbackSuccessAfterFailedSmokeProbeStillRequestsResolverProbe() {
         // A fallback-carried success (encrypted or device-DNS) does NOT prove the
         // configured primary recovered — it bumps lastUpstreamSuccessAt but not
         // lastPrimaryUpstreamSuccessAt. It must not clear a sustained failing primary
@@ -561,10 +561,10 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
-    func testActiveDeviceDNSFallbackSmokeProbeCoverageDoesNotRecommendReconnect() {
+    func testActiveDeviceDNSFallbackSmokeProbeCoverageDoesNotRequestResolverProbe() {
         let networkChangedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let health = TunnelHealthSnapshot(
             lastResolverTransport: .deviceDNS,
@@ -584,10 +584,10 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .usingDeviceDNSFallback)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
-    func testDeviceDNSUnavailableDoesNotRecommendReconnect() {
+    func testDeviceDNSUnavailableDoesNotRequestResolverProbe() {
         let networkChangedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let health = TunnelHealthSnapshot(
             lastFailureReason: "device-dns-unavailable",
@@ -607,7 +607,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .healthy)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     // A zero-evidence settle wait right after a handoff reads `.healthy`, matching cold
@@ -631,7 +631,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .healthy)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     // The pause-resume shape of the same wait: a `.protectionPolicyRefresh` runtime reset
@@ -658,7 +658,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .healthy)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     // The floor still owns the immediate post-handoff window when evidence of trouble
@@ -686,10 +686,10 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .recovering)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
-    func testSuccessAfterNetworkChangeClearsReconnectRecommendation() {
+    func testSuccessAfterNetworkChangeClearsProbeRequest() {
         let networkChangedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let health = TunnelHealthSnapshot(
             upstreamSuccessCount: 21,
@@ -710,10 +710,10 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .healthy)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
-    func testDisconnectedProtectionNeverRecommendsReconnect() {
+    func testDisconnectedProtectionNeverRequestsResolverProbe() {
         let networkChangedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let health = TunnelHealthSnapshot(
             lastFailureReason: "timeout",
@@ -728,7 +728,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .healthy)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     // MARK: - Encrypted-fallback coverage (transition self-reconnect suppression)
@@ -737,7 +737,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
     /// (`receive-failed`) and the smoke streak reached the reconnect threshold, but the
     /// encrypted DoH fallback is actively serving DNS. Must NOT escalate to a restart —
     /// surface `.usingEncryptedFallback` / `.turnOff` instead.
-    func testTransitionStalenessCoveredByServingEncryptedFallbackDoesNotReconnect() {
+    func testTransitionStalenessCoveredByServingEncryptedFallbackDoesNotRequestResolverProbe() {
         let networkChangedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let health = TunnelHealthSnapshot(
             lastFailureReason: "receive-failed",
@@ -757,7 +757,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .usingEncryptedFallback)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     /// `isEncryptedFallbackCoveringWedge(health:now:)` — the public helper the tunnel's covered
@@ -827,14 +827,14 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .usingEncryptedFallback)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     /// LAV-80/LAV-87 must NOT regress: a hijacking resolver emits BOTH rejected-response
     /// and transient receive-failed. On a tick whose volatile `lastFailureReason` is
     /// `receive-failed`, the DURABLE resolver-identity-scoped rejected streak (≥3) must
     /// still block encrypted-fallback coverage so the restart fires.
-    func testHijackEvidenceOnTransientReasonTickStillReconnectsDespiteServingFallback() {
+    func testHijackEvidenceOnTransientReasonTickStillRequestsResolverProbeDespiteServingFallback() {
         let networkChangedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let health = TunnelHealthSnapshot(
             lastFailureReason: "receive-failed", // volatile transient tick, NOT rejected-response
@@ -855,7 +855,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     /// LAV-87 gap closure (round 24): the hijack escalation must fire off the DURABLE rejected
@@ -865,7 +865,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
     /// smoke-streak path can't act (streak < 3) and coverage is declined (counter != 0), so only
     /// the durable rejected escalation prevents a silent wedge. (Pre-fix this downgraded to
     /// `.recovering` because escalation also required `lastFailureReason == "rejected-response"`.)
-    func testDurableRejectedStreakReconnectsWhenSmokeStreakChurnResetBelowThreshold() {
+    func testDurableRejectedStreakRequestsResolverProbeWhenSmokeStreakChurnResetBelowThreshold() {
         let networkChangedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let probeAt = networkChangedAt.addingTimeInterval(3)
         let health = TunnelHealthSnapshot(
@@ -887,13 +887,13 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     /// Same gap, reason NILLED by the fallback-carried success that stamped the timestamp: the
     /// durable rejected streak must still escalate. Locks that the re-key does not depend on the
     /// reason being present at all.
-    func testDurableRejectedStreakReconnectsWhenReasonNilledByFallback() {
+    func testDurableRejectedStreakRequestsResolverProbeWhenReasonNilledByFallback() {
         let networkChangedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let probeAt = networkChangedAt.addingTimeInterval(3)
         let health = TunnelHealthSnapshot(
@@ -915,7 +915,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     /// Over-fire guard for the re-key: with NO rejection evidence (counter 0), a churn-reset
@@ -942,7 +942,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .usingEncryptedFallback)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     /// `rejected-response` is never covered by the encrypted fallback, even on its own tick.
@@ -967,7 +967,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     /// LAV-96 incident shape: a permanently-unreachable device-DNS primary (`receive-failed`
@@ -1000,7 +1000,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .usingEncryptedFallback)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     /// The fail-closed counterpart of the idle case: when the encrypted leg GENUINELY dies, the
@@ -1008,7 +1008,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
     /// timestamp with a failing primary at/above threshold must still escalate to a real restart —
     /// removing the wall-clock ceiling (LAV-96) must not weaken this. (Mirror of the canonical nil
     /// case in `testNoEncryptedFallbackSignalLeavesReconnectUnchanged`, framed for the dead-leg path.)
-    func testDeadEncryptedLegClearedByCarriedFailureStreakStillReconnects() {
+    func testDeadEncryptedLegClearedByCarriedFailureStreakStillRequestsResolverProbe() {
         let networkChangedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let now = networkChangedAt.addingTimeInterval(220)
         let health = TunnelHealthSnapshot(
@@ -1031,7 +1031,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     /// A covered wedge re-probed on the 30s recapture cadence (so the last carried success ages
@@ -1061,7 +1061,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .usingEncryptedFallback)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     /// A resolver-IDENTITY change that POSTDATES the network change advances the coverage baseline:
@@ -1092,7 +1092,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
 
         // The pre-switch fallback success is stale for the new resolver context → no coverage → reconnect.
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     /// A SAME-resolver runtime reset (snapshot reload / pause-resume) bumps `lastResolverRuntimeResetAt`
@@ -1124,14 +1124,14 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         // The reload must NOT advance the baseline past the +3s probe, so the wedge still surfaces
         // (covered, since DoH is serving) rather than reading as healthy.
         XCTAssertEqual(assessment.severity, .usingEncryptedFallback)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     /// A cleared (nil) failure reason must NOT mask a reachable-but-rejecting resolver: when the
     /// identity-scoped rejected streak is non-empty but still BELOW the durable hijack threshold
     /// (e.g. a rejection interleaved with timeouts), the cleared reason is no longer admitted as
     /// coverable, so the smoke-failure threshold reconnects instead of being suppressed. (Codex #86 round 15.)
-    func testClearedReasonWithRejectionInStreakBelowThresholdStillReconnects() {
+    func testClearedReasonWithRejectionInStreakBelowThresholdStillRequestsResolverProbe() {
         let networkChangedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let now = networkChangedAt.addingTimeInterval(17)
         let health = TunnelHealthSnapshot(
@@ -1152,14 +1152,14 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     /// Symmetry with the nil-reason case: a COVERABLE transient reason (receive-failed) must also
     /// NOT mask a pending rejection. When 1-2 rejections sit in the identity-scoped streak and the
     /// transient probe that crosses the smoke-reconnect threshold arrives while the fallback is
     /// fresh, coverage must decline so the reachable-but-rejecting resolver surfaces. (Codex #86 round 19.)
-    func testCoverableReasonWithRejectionInStreakBelowThresholdStillReconnects() {
+    func testCoverableReasonWithRejectionInStreakBelowThresholdStillRequestsResolverProbe() {
         let networkChangedAt = Date(timeIntervalSinceReferenceDate: 800_720_000)
         let now = networkChangedAt.addingTimeInterval(17)
         let health = TunnelHealthSnapshot(
@@ -1180,7 +1180,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     /// With no encrypted-fallback signal at all, behavior is unchanged (still reconnects).
@@ -1254,7 +1254,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .usingEncryptedFallback)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     /// A fallback-carried query clears `lastFailureReason` (recordUpstreamResult nils it on
@@ -1282,7 +1282,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .usingEncryptedFallback)
-        XCTAssertEqual(assessment.primaryAction, .turnOff)
+        XCTAssertFalse(assessment.needsResolverProbe)
     }
 
     /// But a CLEARED reason must not become a hijack escape hatch: with a durable rejected
@@ -1310,7 +1310,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
 
         // Coverage is blocked (durable hijack), so the smoke-streak path still escalates.
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     /// A new outage after a primary recovery is reported as `.needsReconnect`, not covered —
@@ -1336,7 +1336,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(assessment.severity, .needsReconnect)
-        XCTAssertEqual(assessment.primaryAction, .reconnect)
+        XCTAssertTrue(assessment.needsResolverProbe)
     }
 
     /// Back-compat: a persisted snapshot written before this field decodes with
@@ -1372,7 +1372,7 @@ final class ProtectionConnectivityPolicyTests: XCTestCase {
 
         // The stall premise: below threshold, so no reconnect escalation / no marker.
         let assessment = ProtectionConnectivityPolicy.assessment(isConnected: true, health: health, now: now)
-        XCTAssertNotEqual(assessment.primaryAction, .reconnect)
+        XCTAssertFalse(assessment.needsResolverProbe)
 
         // The rejection gate drops "covering" (so a rejecting resolver escalates, not stays covered)…
         XCTAssertFalse(ProtectionConnectivityPolicy.isEncryptedFallbackCoveringWedge(health: health, now: now))

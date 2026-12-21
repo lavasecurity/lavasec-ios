@@ -187,7 +187,9 @@ extension PacketTunnelProvider {
                     if durableRefusalMatches == false { context.lifecycleIsActive = false }
                     let restart = current.completeReadinessCheck(context, token: token,
                         upstreamIsReady: readiness == .ready && fence != nil
-                            && configurationStillMatches && durableRefusalMatches == true)
+                            && configurationStillMatches && durableRefusalMatches == true) {
+                        self.commitModeTransition(.boot, generation: token.generation, bootFence: fence)
+                    }
                     self.chainedBootRecoveryPolicy = current
                     if restart {
                         self.logChainedBootRecovery(current, phase: "restarting")
@@ -195,7 +197,6 @@ extension PacketTunnelProvider {
                         // The next start reads the real key and chooses a fresh latch. We do not
                         // change settings, reset surrender/crash backoff, or install strict-profile
                         // DNS-only routes. Confirmed on-demand must relaunch this cancellation.
-                        self.cancelTunnelWithError(nil)
                     } else {
                         self.logChainedBootRecovery(current,
                             phase: current.isFinished ? "stopped" : "not-ready")

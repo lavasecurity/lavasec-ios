@@ -627,3 +627,48 @@ public struct ResolverTierHealth: Equatable, Sendable {
         value = value > Int.max - amount ? Int.max : value + amount
     }
 }
+
+public extension DNSServiceEvidence {
+    /// Admission applies to the entire chained lookup, including failure, rejection,
+    /// expiry and a backup result. None can supersede a newer tunnel observation.
+    static func admitsLookup(_ legs: [ResolverTierEvidence], admitted: TunnelDNSContext?,
+                             current: TunnelDNSContext?) -> Bool {
+        if let admitted { return admitted == current }
+        return !legs.contains { $0.tier == .tierZero } && current == nil
+    }
+
+    /// Reduce one complete ladder, never individual leg callbacks. A synthetic check can
+    /// verify a route but cannot erase client coverage with an unsuccessful preferred leg.
+    mutating func observe(_ legs: [ResolverTierEvidence], selected: DNSResolverTier?, probe: Bool = false) {
+        if let served = legs.last(where: { $0.tier == selected && $0.outcome == .served }) {
+            self = probe ? .verified(served.tier, served.resolverKind) : .served(served.tier, served.resolverKind)
+            return
+        }
+        if probe {
+            switch self {
+            case .served(let tier, let kind), .verified(let tier, let kind):
+                // A skipped leg or local refusal cannot disprove a serving backup.
+                guard legs.contains(where: {
+                    $0.tier == tier && $0.resolverKind == kind
+                        && ($0.outcome == .failure || $0.isResolverRejection || $0.lostDestinationRoutes)
+                }) else { return }
+            case .uncovered:
+                // Never replace a client's failed Device leg with a synthetic claim.
+                return
+            case .checking: break
+            }
+        }
+        guard legs.contains(where: { $0.outcome == .failure || $0.lostDestinationRoutes || $0.isResolverRejection })
+        else {
+            // Admission failure is neither proof of current service nor an upstream
+            // failure. Keep an existing incident intact across local backoff.
+            if case .uncovered = self { return }
+            if !probe, legs.contains(where: { $0.localRefusalReason != nil || $0.outcome == .answered }) {
+                self = .checking
+            }
+            return
+        }
+        let device = legs.first { $0.resolverKind == .device && $0.isDeviceRepairCandidate }
+        self = .uncovered(device: device?.tier)
+    }
+}

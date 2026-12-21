@@ -112485,68 +112485,68 @@
         }
       }
     },
-    "Third-party names identify services, sign-in providers, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": {
+    "Third-party names identify services, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": {
       "comment": "Lava-authored legal attribution explanation; preserve provider and license names. Upstream license texts are reproduced verbatim separately.",
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Third-party names identify services, sign-in providers, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects."
+            "value": "Third-party names identify services, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "第三者の名称は、Lavaに含まれるサービス、サインインプロバイダー、データソース、オープンソースライブラリを示します。Lava Securityはこれらのプロバイダーやプロジェクトと提携しておらず、承認、支援、審査を受けていません。"
+            "value": "第三者の名称は、Lavaに含まれるサービス、データソース、オープンソースライブラリを示します。Lava Securityはこれらのプロバイダーやプロジェクトと提携しておらず、承認、支援、審査を受けていません。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "第三方名稱用於標示 Lava 中的服務、登入提供者、資料來源或開源程式庫。Lava Security 與這些提供者或專案無關聯，亦未獲其背書、贊助或審核。"
+            "value": "第三方名稱用於標示 Lava 中的服務、資料來源或開源程式庫。Lava Security 與這些提供者或專案無關聯，亦未獲其背書、贊助或審核。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "第三方名称用于标识 Lava 中的服务、登录提供商、数据来源或开源库。Lava Security 与这些提供商或项目无关联，也未获其背书、赞助或审核。"
+            "value": "第三方名称用于标识 Lava 中的服务、数据来源或开源库。Lava Security 与这些提供商或项目无关联，也未获其背书、赞助或审核。"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Namen Dritter kennzeichnen Dienste, Anmeldeanbieter, Datenquellen oder Open-Source-Bibliotheken in Lava. Lava Security ist mit diesen Anbietern oder Projekten weder verbunden noch von ihnen unterstützt, gesponsert oder geprüft."
+            "value": "Namen Dritter kennzeichnen Dienste, Datenquellen oder Open-Source-Bibliotheken in Lava. Lava Security ist mit diesen Anbietern oder Projekten weder verbunden noch von ihnen unterstützt, gesponsert oder geprüft."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Les noms de tiers identifient les services, fournisseurs de connexion, sources de données ou bibliothèques open source inclus dans Lava. Lava Security n’est ni affilié à ces fournisseurs ou projets, ni approuvé, sponsorisé ou examiné par eux."
+            "value": "Les noms de tiers identifient les services, sources de données ou bibliothèques open source inclus dans Lava. Lava Security n’est ni affilié à ces fournisseurs ou projets, ni approuvé, sponsorisé ou examiné par eux."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Los nombres de terceros identifican servicios, proveedores de inicio de sesión, fuentes de datos o bibliotecas de código abierto incluidos en Lava. Lava Security no está afiliado, avalado, patrocinado ni revisado por estos proveedores o proyectos."
+            "value": "Los nombres de terceros identifican servicios, fuentes de datos o bibliotecas de código abierto incluidos en Lava. Lava Security no está afiliado, avalado, patrocinado ni revisado por estos proveedores o proyectos."
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "타사 이름은 Lava에 포함된 서비스, 로그인 제공자, 데이터 소스 또는 오픈 소스 라이브러리를 나타냅니다. Lava Security는 이러한 제공자나 프로젝트와 제휴하지 않으며 이들의 승인, 후원 또는 검토를 받지 않았습니다."
+            "value": "타사 이름은 Lava에 포함된 서비스, 데이터 소스 또는 오픈 소스 라이브러리를 나타냅니다. Lava Security는 이러한 제공자나 프로젝트와 제휴하지 않으며 이들의 승인, 후원 또는 검토를 받지 않았습니다."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Os nomes de terceiros identificam serviços, provedores de login, fontes de dados ou bibliotecas de código aberto incluídos no Lava. O Lava Security não é afiliado, aprovado, patrocinado ou revisado por esses provedores ou projetos."
+            "value": "Os nomes de terceiros identificam serviços, fontes de dados ou bibliotecas de código aberto incluídos no Lava. O Lava Security não é afiliado, aprovado, patrocinado ou revisado por esses provedores ou projetos."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "I nomi di terzi identificano servizi, provider di accesso, fonti dati o librerie open source incluse in Lava. Lava Security non è affiliato, approvato, sponsorizzato o esaminato da questi provider o progetti."
+            "value": "I nomi di terzi identificano servizi, fonti dati o librerie open source incluse in Lava. Lava Security non è affiliato, approvato, sponsorizzato o esaminato da questi provider o progetti."
           }
         }
       }
@@ -120792,6 +120792,72 @@
       },
       "comment": "Neutral protection status title during suspension or post-wake revalidation."
     },
+    "Waiting for a network response.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for a network response."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Warten auf eine Antwort vom Netzwerk."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esperando una respuesta de la red."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "En attente d’une réponse du réseau."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In attesa di una risposta dalla rete."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ネットワークからの応答を待っています。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "네트워크 응답을 기다리는 중입니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aguardando uma resposta da rede."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在等待网络响应。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在等待網路回應。"
+          }
+        }
+      },
+      "comment": "Guard subtitle while connectivity is being verified."
+    },
     "Lava is checking protection after waking.": {
       "extractionState": "manual",
       "localizations": {
@@ -120857,6 +120923,336 @@
         }
       },
       "comment": "Protection status explanation while revalidating the surviving tunnel after wake."
+    },
+    "Export Backup": {
+      "comment": "Encrypted file export and import in Settings. The recovery phrase is specific to each file.",
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Backup exportieren"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export Backup"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exportar copia de seguridad"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exporter la sauvegarde"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esporta backup"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックアップを書き出す"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "백업 내보내기"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exportar backup"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出备份"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "匯出備份"
+          }
+        }
+      }
+    },
+    "Import Backup": {
+      "comment": "Encrypted file export and import in Settings. The recovery phrase is specific to each file.",
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Backup importieren"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import Backup"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Importar copia de seguridad"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Importer une sauvegarde"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Importa backup"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "バックアップを読み込む"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "백업 가져오기"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Importar backup"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入备份"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "匯入備份"
+          }
+        }
+      }
+    },
+    "Could not open this backup file.": {
+      "comment": "Encrypted file export and import in Settings. The recovery phrase is specific to each file.",
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diese Backupdatei konnte nicht geöffnet werden."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not open this backup file."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se pudo abrir este archivo de copia de seguridad."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible d’ouvrir ce fichier de sauvegarde."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossibile aprire questo file di backup."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このバックアップファイルを開けませんでした。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 백업 파일을 열 수 없습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Não foi possível abrir este arquivo de backup."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法打开此备份文件。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法開啟此備份檔案。"
+          }
+        }
+      }
+    },
+    "Each file has its own eight words. They can unlock it offline.": {
+      "comment": "Encrypted file export and import in Settings. The recovery phrase is specific to each file.",
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jede Datei hat acht eigene Wörter. Damit lässt sie sich offline entsperren."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Each file has its own eight words. They can unlock it offline."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cada archivo tiene ocho palabras propias para desbloquearlo sin conexión."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chaque fichier a ses propres huit mots pour le déverrouiller hors ligne."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ogni file ha otto parole dedicate per sbloccarlo offline."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルごとに異なる8つの単語で、オフラインでもロックを解除できます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "파일마다 고유한 단어 8개로 오프라인에서도 잠금을 해제할 수 있습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cada arquivo tem oito palavras próprias para desbloqueá-lo offline."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每个文件都有独立的八个恢复词，可用于离线解锁。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每個檔案都有專屬的八個復原詞，可用於離線解鎖。"
+          }
+        }
+      }
+    },
+    "Keep the file and recovery phrase in separate places.": {
+      "comment": "Encrypted file export and import in Settings. The recovery phrase is specific to each file.",
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bewahre die Datei und die Wiederherstellungsphrase getrennt auf."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep the file and recovery phrase in separate places."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guarda el archivo y la frase de recuperación por separado."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conservez le fichier et la phrase de récupération séparément."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conserva il file e la frase di recupero separatamente."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルと復旧フレーズは別々の場所に保管してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "파일과 복구 문구는 따로 보관하세요."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guarde o arquivo e a frase de recuperação em locais separados."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请将文件和恢复短语分开保存。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請將檔案和復原詞分開保管。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

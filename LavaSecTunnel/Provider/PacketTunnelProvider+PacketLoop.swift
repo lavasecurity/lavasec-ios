@@ -72,7 +72,7 @@ extension PacketTunnelProvider {
                 // intermittent loss on the live data path (Codex, PR #508). One
                 // dual-entry read per batch is fine at DNS-only rates, where the tunnel
                 // only receives resolver-bound traffic.
-                guard isCurrentTunnelLifecycle(lifecycleGeneration) else {
+                guard acceptDNSOnlyBatch(lifecycleGeneration) else {
                     return
                 }
                 for (packet, protocolNumber) in zip(packets, protocols) {
@@ -86,6 +86,17 @@ extension PacketTunnelProvider {
 
             readPackets(chainedDriver: chainedDriver, lifecycleGeneration: lifecycleGeneration)
         }
+    }
+
+    // Reuse the DNS-only batch's lifecycle hop. A stale read must never resume its successor.
+    private func acceptDNSOnlyBatch(_ lifecycleGeneration: UInt64) -> Bool {
+        let accept = {
+            guard self.isCurrentTunnelLifecycle(lifecycleGeneration) else { return false }
+            self.resumeAfterMissedWakeIfNeeded()
+            return true
+        }
+        if DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true { return accept() }
+        return dnsStateQueue.sync(execute: accept)
     }
 
     private func handle(packet: Data, protocolNumber: NSNumber, lifecycleGeneration: UInt64) {
@@ -257,12 +268,16 @@ extension PacketTunnelProvider {
                 return
             }
 
-            recordDiagnostic(
-                domain: question.domain,
-                decision: filterDecision,
-                failClosedReason: failClosedReasonAtDecision,
-                isReplayOfARecordedDecision: isReplayOfARecordedDecision
-            )
+            let decisionTime = Date()
+            var write = DNSReplyEvidence.Write.notBuilt
+            defer {
+                recordDiagnostic(
+                    domain: question.domain, decision: filterDecision, decisionTime: decisionTime,
+                    reply: DNSClientReply.block.evidence(queryType: question.rawRecordType, write: write),
+                    failClosedReason: failClosedReasonAtDecision,
+                    isReplayOfARecordedDecision: isReplayOfARecordedDecision
+                )
+            }
 
             guard let response = try? DNSMessage.blockedResponse(
                 for: request.dnsPayload,
@@ -273,7 +288,7 @@ extension PacketTunnelProvider {
                 return
             }
 
-            writeDNSResponse(response, for: request, protocolNumber: protocolNumber)
+            write = writeDNSResponse(response, for: request, protocolNumber: protocolNumber)
         }
     }
 }

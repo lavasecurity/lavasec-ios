@@ -44,10 +44,12 @@ public struct PendingDNSResponse: Sendable {
     // below the packet extension's 128-byte metadata limit (DNSWorkMemoryBudgetTests).
     private let lastReplayPathEpoch: Int
 
-    /// Reclassification may cross another network scope within the original client's budget.
-    public func canReplay(on pathEpoch: Int, now: ContinuousClock.Instant = ContinuousClock().now) -> Bool {
+    /// Offline suspension spends no replay. Online retries must cross a scope
+    /// boundary. Both cases retain the client's original monotonic deadline.
+    public func canQueueForReplay(on pathEpoch: Int, pathSatisfied: Bool,
+                                  now: ContinuousClock.Instant = ContinuousClock().now) -> Bool {
         guard let deadline, !deadline.hasExpired(now: now) else { return false }
-        return lastReplayPathEpoch != pathEpoch
+        return !pathSatisfied || lastReplayPathEpoch != pathEpoch
     }
 
     /// Explicit because the memberwise initializer is internal-at-most and the
@@ -198,4 +200,25 @@ extension ResolverEndpoint {
     /// questions need the literal, and `address` stays internal so the type's invariant —
     /// "constructed only through the validating initializer" — is unchanged by the accessor.
     public var addressLiteral: String { address }
+}
+
+/// A path callback always retires permissions. Only a change of physical route
+/// also resets transport backoff. Pending clients retain their original expiry.
+public struct ResolverReplayWindow: Sendable {
+    private var settledAt: ContinuousClock.Instant?
+    /// Start without a pending handoff.
+    public init() {}
+    /// Collapse a burst of callbacks into one replay on the settled path.
+    public mutating func observe(now: ContinuousClock.Instant = ContinuousClock().now) {
+        settledAt = now.advanced(by: .milliseconds(100))
+    }
+    /// Time to the next useful action. While offline only client expiry needs a wakeup.
+    public func delay(satisfied: Bool, earliest: MonotonicDeadline,
+                      now: ContinuousClock.Instant = ContinuousClock().now) -> TimeInterval {
+        let expiry = earliest.remainingSeconds(now: now)
+        guard satisfied else { return expiry }
+        guard let settledAt, settledAt > now else { return 0 }
+        let duration = now.duration(to: settledAt).components
+        return min(expiry, Double(duration.seconds) + Double(duration.attoseconds) / 1e18)
+    }
 }

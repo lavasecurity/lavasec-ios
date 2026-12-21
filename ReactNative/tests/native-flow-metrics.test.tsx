@@ -64,9 +64,9 @@ const originalState=AppState.currentState;
 beforeAll(()=>Object.defineProperty(AppState,'currentState',{configurable:true,value:'active'}));
 afterAll(()=>Object.defineProperty(AppState,'currentState',{configurable:true,value:originalState}));
 beforeEach(()=>{mockWindow={width:960,height:1280,scale:2,fontScale:1};mockNavigation.setOptions.mockClear();});
-const backup:AccountBackupFlowState={kind:'backupSetup',title:'Set Up Encrypted Backup',busy:false,canBack:false,canClose:true,success:false,connections:[],deleting:false,
-  step:'overview',error:'',copied:false,canContinue:false,supportsPasskey:true,selectedPasskey:false,saved:false,understands:false,uploading:false,uploadError:'',
-  mode:'deviceKey',modes:[],status:null,review:null,resolverConfirmationRequired:false,resolverConfirmed:false};
+const backup:AccountBackupFlowState={kind:'backupSetup',title:'Set Up Encrypted Backup',busy:false,canBack:false,canClose:true,success:false,
+  step:'overview',error:'',copied:false,canContinue:false,supportsPasskey:true,selectedPasskey:false,saved:false,understands:false,
+  mode:'passkey',modes:[],status:null,review:null,resolverConfirmationRequired:false,resolverConfirmed:false};
 const qa={id:'qa-visit',search:'',sections:[],formsVisible:true,hasConfiguration:false,staging:false,probeSuffix:'',canaryIP:'',hasResult:false};
 function fixture(children:ReactNode,textScales:Record<string,number>|null=null,detail?:QADetail,nativeTextMetrics?:Presentation['nativeTextMetrics'],nativeSymbolMetrics?:Presentation['nativeSymbolMetrics']){
   const live={schema:1,fullApp:true,revision:1,qaTools:true,qa:{...qa,...(detail?{detail}:{})},dnsPatch:{state:'enabled'},session:initialSession(),
@@ -113,7 +113,7 @@ test.each([0,-1,Number.NaN,Number.POSITIVE_INFINITY])('invalid SF point size %s 
 test('real backup renderer retains native point fonts, panel insets and full proposed width on a roomy window',()=>{
   render(fixture(<AccountBackupFlowAdapter id="backup-visit" state={backup}/>));
   expect(font('Encrypted on this device. Only you can unlock your backup.')).toBe(15);
-  expect(font('This device')).toBe(17);expect(font('A local unlock key stays on this device.')).toBe(17);
+  expect(font('Recovery phrase')).toBe(17);expect(font('Each file has its own eight words. They can unlock it offline.')).toBe(17);
   expect(font(localized('Set up with Passkey'))).toBe(17);
   const introduction=screen.UNSAFE_getAllByType(Group).find(node=>node.props.tone==='green')!;
   expect(within(introduction).getByText('Encrypted on this device. Only you can unlock your backup.')).toBeTruthy();
@@ -238,14 +238,9 @@ test.each(['backupSetup','backupRestore'] as const)('%s success retains the meas
 test('account and backup semantic glyph fonts follow their native Dynamic Type ramps without enlarging slots',()=>{
   const scales={headline:1.8,body:1.6,title3:1.4,subheadline:1.5};
   const view=render(fixture(<AccountBackupFlowAdapter id="backup-visit" state={backup}/>,scales));
-  const fact=screen.UNSAFE_getAllByType(Decoration).find(node=>node.props.symbol==='key')!;
+  const fact=screen.UNSAFE_getAllByType(Decoration).find(node=>node.props.symbol==='text.badge.checkmark')!;
   expect(fact.props.fontPointSize).toBeCloseTo(17*1.8);expect(StyleSheet.flatten(fact.props.style)).toMatchObject({width:24,height:24});
-  view.rerender(fixture(<AccountBackupFlowAdapter id="account-visit" state={{...backup,kind:'account',connections:[{provider:'apple',title:'Apple account'},{provider:'google',title:'Google account'}]}}/>,scales));
   const glyph=(symbol:string)=>screen.UNSAFE_getAllByType(Decoration).find(node=>node.props.symbol===symbol)!;
-  for(const symbol of ['apple.logo','rectangle.portrait.and.arrow.right','trash']){
-    expect(glyph(symbol).props.fontPointSize).toBeCloseTo(20*1.4);expect(StyleSheet.flatten(glyph(symbol).props.style)).toMatchObject({width:28,height:28});
-  }
-  expect(glyph('google.signin').props.fontPointSize).toBe(20);
   view.rerender(fixture(<AccountBackupFlowAdapter id="restore-visit" state={{...backup,kind:'backupRestore',mode:'passkey'}}/>,scales));
   expect(glyph('person.badge.key').props.fontPointSize).toBeCloseTo(15*1.5);
   expect(StyleSheet.flatten(glyph('person.badge.key').props.style)).toMatchObject({width:20,height:20});
@@ -414,17 +409,13 @@ test.each([false,true])('account and backup use only native-authored system labe
   const secondary=ios?PlatformColor('secondaryLabel'):colors.secondaryText;
   const paint=(text:string)=>StyleSheet.flatten(screen.getByText(text).props.style).color;
   const content=(state:AccountBackupFlowState)=>fixture(ios?<AccountBackupFlowAdapter id="color-visit" state={state}/>
-    :<NativeFlowMetrics><AccountBackupFlow state={state} command={()=>{}} confirmAccountDeletion={()=>{}}/></NativeFlowMetrics>);
+    :<NativeFlowMetrics><AccountBackupFlow state={state} command={()=>{}}/></NativeFlowMetrics>);
   const view=render(content(backup));
   // BackupSetupFactRow uses .primary; its helper retains Lava's secondary ink.
-  expect(paint('This device')).toEqual(label);
-  expect(paint('A local unlock key stays on this device.')).toEqual(colors.secondaryText);
+  expect(paint('Recovery phrase')).toEqual(label);
+  expect(paint('Each file has its own eight words. They can unlock it offline.')).toEqual(colors.secondaryText);
   if(ios)expect(paint('Encrypted on this device. Only you can unlock your backup.')).toEqual(colors.primaryText);
   else expect(screen.UNSAFE_getByType(Inline).props.textColor).toEqual(colors.ink);
-  view.rerender(content({...backup,kind:'account',connections:[{provider:'apple',title:'private@example.com'}]}));
-  expect(paint('private@example.com')).toEqual(label);
-  expect(paint(localized('Sign out of all accounts'))).toEqual(colors.primaryText);
-  expect(screen.UNSAFE_getAllByType(Decoration).find(node=>node.props.symbol==='apple.logo')!.props.tone).toBe('primary');
   view.rerender(content({...backup,kind:'backupRestore',mode:'passkey'}));
   expect(paint(localized('Use your saved passkey'))).toEqual(label);
   expect(screen.UNSAFE_getAllByType(Decoration).find(node=>node.props.symbol==='person.badge.key')!.props.tone).toBe(ios?'label':'primary');
@@ -442,7 +433,7 @@ test.each([false,true])('account and backup use only native-authored system labe
   expect(paint('Cached rules may be replaced or unavailable.')).toEqual(colors.secondaryText);
   view.rerender(content({...backup,success:true}));
   expect(paint(localized('Backup is ready'))).toEqual(colors.primaryText);
-  expect(paint('Your encrypted backup is set up on this device.')).toEqual(colors.secondaryText);
+  expect(paint('Keep the file and recovery phrase in separate places.')).toEqual(colors.secondaryText);
   view.unmount();
   }finally{jest.clearAllTimers();jest.useRealTimers();}
 });
@@ -497,6 +488,22 @@ test('plain form consent shares one flight across label and native gestures and 
   fireEvent(screen.getByTestId('consent'),'valueChange',{nativeEvent:{value:false}});
   expect(onChange).toHaveBeenCalledTimes(1);
   expect(screen.getByTestId('consent').props).toMatchObject({value:true,disabled:true});
+});
+
+test('daily upload asks native QA to enable sharing and waits for its consent projection',async()=>{
+  const send=jest.fn();
+  const port={send,configuration:null,glyph:()=>null,fieldBackground:'transparent',localize:(text:string)=>text,textScale:1};
+  const row={id:'daily-full-logs',title:'Auto-send Full logs daily',subtitle:'Due at 04:00 JST',switchValue:false};
+  const content=(rows:typeof row[])=>fixture(<QAScreen state={{...qa,sections:[{title:'Daily Full logs',rows}]}} port={port}/>);
+  const view=render(content([]));
+  expect(screen.queryByTestId('qa.daily-full-logs')).toBeNull();
+  view.rerender(content([row]));
+  await act(async()=>fireEvent.press(screen.getByTestId('qa.daily-full-logs.label')));
+  expect(send).toHaveBeenCalledWith({action:'row',row:'daily-full-logs',value:true});
+  expect(screen.getByTestId('qa.daily-full-logs').props.value).toBe(false);
+  view.rerender(content([{...row,switchValue:true}]));
+  await act(async()=>fireEvent.press(screen.getByTestId('qa.daily-full-logs.label')));
+  expect(send).toHaveBeenLastCalledWith({action:'row',row:'daily-full-logs',value:false});
 });
 
 test('QA verification retains its native plain body label and platform label paint without a list-row floor',()=>{
@@ -600,8 +607,8 @@ test.each(['normal','accessibility5'] as const)('migrated iOS semantic text keep
     };
     for(const explicit of [true,false]){
       if(!explicit)view.rerender(content(null));
-      check(screen.getByText('This device'),'headline');
-      check(screen.getByText('A local unlock key stays on this device.'),'body');
+      check(screen.getByText('Recovery phrase'),'headline');
+      check(screen.getByText('Each file has its own eight words. They can unlock it offline.'),'body');
       check(screen.getByTestId('measured.row'),'subheadline');
       check(screen.getByTestId('measured.note'),'footnote');
       check(screen.getByTestId('measured.paragraph'),'body');
@@ -642,23 +649,23 @@ test('native paragraph policy preserves explicit typography and never enters And
 test('backup activation retains its page and credentials while loading in the button, then shows Done',()=>{
   const command=jest.fn();
   const state={...backup,step:'recoveryPhrase' as const,saved:true,understands:true,canContinue:true};
-  const content=(value:AccountBackupFlowState)=>fixture(<AccountBackupFlow state={value} command={command} credentials={<View testID="retained-credentials"/>} confirmAccountDeletion={()=>{}}/>);
+  const content=(value:AccountBackupFlowState)=>fixture(<AccountBackupFlow state={value} command={command} credentials={<View testID="retained-credentials"/>}/>);
   const view=render(content(state));
   const credentials=screen.getByTestId('retained-credentials');
   const scroll=screen.UNSAFE_getByType(ScrollView);
-  fireEvent.press(screen.getByRole('button',{name:localized('Turn On Backup')}));
+  fireEvent.press(screen.getByRole('button',{name:localized('Export Backup')}));
   expect(command).toHaveBeenLastCalledWith({action:'setup.finish'});
-  view.rerender(content({...state,step:'upload',busy:true,uploading:true}));
+  view.rerender(content({...state,busy:true}));
   expect(screen.getByTestId('retained-credentials')).toBe(credentials);
   expect(screen.UNSAFE_getByType(ScrollView)).toBe(scroll);
-  expect(screen.getByRole('button',{name:localized('Turn On Backup')})).toHaveProp('accessibilityState',{busy:true,disabled:true});
+  expect(screen.getByRole('button',{name:localized('Export Backup')})).toHaveProp('accessibilityState',{busy:true,disabled:true});
   expect(screen.queryByText(localized('Set up on this device. Your online backup is pending.'))).toBeNull();
   expect(screen.queryByRole('button',{name:localized('Retry upload')})).toBeNull();
-  view.rerender(content({...state,step:'upload',busy:false,uploading:false,uploadError:'Network unavailable'}));
+  view.rerender(content({...state,busy:false,error:'Could not write file'}));
   expect(screen.getByTestId('retained-credentials')).toBe(credentials);
-  fireEvent.press(screen.getByRole('button',{name:localized('Turn On Backup')}));
-  expect(command).toHaveBeenLastCalledWith({action:'setup.retry'});
-  view.rerender(content({...state,success:true,step:'upload'}));
+  fireEvent.press(screen.getByRole('button',{name:localized('Export Backup')}));
+  expect(command).toHaveBeenLastCalledWith({action:'setup.finish'});
+  view.rerender(content({...state,success:true,step:'complete'}));
   expect(screen.queryByTestId('retained-credentials')).toBeNull();
   expect(screen.getByText('Backup is ready')).toBeOnTheScreen();
   fireEvent.press(screen.getByRole('button',{name:'Done'}));

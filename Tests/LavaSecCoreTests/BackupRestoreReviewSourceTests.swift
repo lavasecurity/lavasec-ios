@@ -61,46 +61,12 @@ final class BackupRestoreReviewSourceTests: XCTestCase {
         XCTAssertTrue(source.contains("domains(Set(added))")); XCTAssertTrue(source.contains("domains(Set(removed))"))
     }
 
-    func testRestorePersistsUnlockStateOnlyAfterApplyAndOwnershipChecks() throws {
-        let source = try readSource(.backupController)
-        let confirm = try sourceBlock(in: source, startingAt: "func confirmPreparedBackupRestore(",
-                                      endingBefore: "func clearEncryptedBackup()")
-        let checkpoint = try XCTUnwrap(confirm.range(of: "let checkpoint = backupEnvelopeStore.checkpoint()"))
-        let stage = try XCTUnwrap(confirm.range(of: "try backupEnvelopeStore.saveEnvelope(acceptedEnvelope)"))
-        let apply = try XCTUnwrap(confirm.range(of: "try await hub.applyReviewedBackup("))
-        XCTAssertTrue(confirm.contains("try requireExplicitBackupSetupAllowed()"))
-        XCTAssertTrue(confirm.contains("pending.lifecycleGeneration == lifecycleGeneration"))
-        XCTAssertTrue(confirm.contains("pending.accountID == hub.currentBackupAccountID"))
-        XCTAssertTrue(confirm.contains("isBackupMaintenanceInProgress = true"))
-        XCTAssertTrue(confirm.contains("defer { isBackupMaintenanceInProgress = false }"))
-        XCTAssertLessThan(checkpoint.lowerBound, stage.lowerBound)
-        XCTAssertLessThan(apply.lowerBound, stage.lowerBound)
-        XCTAssertTrue(confirm.contains("backupEnvelopeStore.clearUploadMarker()"))
-        XCTAssertTrue(confirm.contains("ReviewedBackupApplyError.rejectedBeforeWrite(let underlying)"))
-        XCTAssertTrue(confirm.contains("backupEnvelopeStore.checkpoint() == checkpoint"))
-        XCTAssertTrue(confirm.contains("backupKeychainStore.loadDeviceSecret() == stagedSecret"))
-        XCTAssertTrue(confirm.contains("backupKeychainStore.saveDeviceSecret(previousDeviceSecret)"))
-        XCTAssertTrue(confirm.contains("backupKeychainStore.deleteDeviceSecret()"))
-        XCTAssertTrue(confirm.contains("backupEnvelopeStore.restoreCheckpoint(checkpoint)"))
-        let hub = try readAppViewModelSource()
-        let restore = try sourceBlock(in: hub, startingAt: "func applyReviewedBackup(",
-                                      endingBefore: "// MARK: - LavaSecurity+ hub bridge")
-        XCTAssertTrue(restore.contains("if error is SharedFilterStatePersistence.StaleBaseGenerationError"))
-        XCTAssertTrue(restore.contains("throw ReviewedBackupApplyError.rejectedBeforeWrite(error)"))
-        let staleRejection = try sourceBlock(in: restore, startingAt: "if error is SharedFilterStatePersistence.StaleBaseGenerationError",
-                                             endingBefore: "            throw error")
-        XCTAssertTrue(staleRejection.contains("rejectedBeforeWrite(BackupRestorePlanError.staleReview)"))
-    }
-
-    func testRestorePublishesEnabledCacheAtTheSharedCommitBoundary() throws {
-        let source = try readSource(.backupController)
-        let commit = try sourceBlock(in: source,
-                                     startingAt: "private func completeExplicitBackupEnablement()",
-                                     endingBefore: "deinit {")
-        XCTAssertTrue(commit.contains("isBackupEnabled = true"))
-        let confirm = try sourceBlock(in: source, startingAt: "func confirmPreparedBackupRestore(",
-                                      endingBefore: "func clearEncryptedBackup()")
-        XCTAssertTrue(confirm.contains("try completeExplicitBackupEnablement()"))
+    func testReviewIsConsumedBeforeApplyAndCannotEnableCloudBackup() throws {
+        let confirm = try sourceBlock(in: readSource(.backupController), startingAt: "func confirmPreparedBackupRestore(")
+        XCTAssertTrue(sourceContainsInOrder(["pending.review.id == id", "hub.isConfigurationReplacementCurrent",
+            "try hub.validateBackupRestorePlan", "self.pending = nil", "try Task.checkCancellation()",
+            "try await hub.applyReviewedBackup", "await hub.notifyTunnelSnapshotUpdatedAfterRestore()"], in: confirm))
+        XCTAssertFalse(confirm.contains("saveEnvelope"))
     }
 
     func testDurableApplyFailurePreservesBackupCommitAndReportsPartialCompletion() throws {
@@ -123,10 +89,24 @@ final class BackupRestoreReviewSourceTests: XCTestCase {
         let source = try readSource(.backupRestoreView)
         XCTAssertTrue(source.contains("restoreTask?.cancel()"))
         XCTAssertTrue(source.contains("if let review { backup.discardPreparedBackupRestore(id: review.id) }"))
-        XCTAssertTrue(source.contains("guard !Task.isCancelled, !retired, isCurrent()"))
+        XCTAssertTrue(source.contains("guard !Task.isCancelled, !retired, isCurrentVisit()"))
         XCTAssertTrue(source.contains("backup.discardPreparedBackupRestore(id: prepared.id)"))
         let discard = try sourceBlock(in: try readSource(.backupController), startingAt: "func discardPreparedBackupRestore(", endingBefore: "func confirmPreparedBackupRestore(")
-        XCTAssertTrue(discard.contains("if pendingRestore?.review.id == id")); XCTAssertTrue(discard.contains("pendingRestore = nil"))
+        XCTAssertTrue(discard.contains("if pending?.review.id == id")); XCTAssertTrue(discard.contains("pending = nil"))
     }
 
+
+    func testFailedRestoreRevertsStagedEditsAndDisclosesSavedDNSRows() throws {
+        let hub = try readSource(.appViewModelHubBridges)
+        XCTAssertTrue(sourceContainsInOrder(["libraryOriginatesFromLaunchReseed = suppressionBeforeRestore",
+            "configuration = configurationBeforeRestore", "library = libraryBeforeRestore",
+            "filterDrafts.restoreSessions(draftsBeforeRestore)", "if error is SharedFilterStatePersistence.StaleBaseGenerationError"], in: hub))
+        XCTAssertTrue(sourceContainsInOrder(["configuration = plan.configuration", "previous?.cacheIdentity != source.cacheIdentity",
+            "cachedBlockRuleSets[source.id] = nil", "rebuildEnabledBlockRules()", "preparedSnapshotForCurrentConfiguration()",
+            "coversEnabledBlocklists(in: configuration)", "FilterRuleBudget.fitsTierBudget", "preparedSnapshot: snapshot",
+            "if outcome != .published", "(cachedBlockRuleSets, localCustomRuleCounts) = previousCaches"], in: hub))
+        let restore = try readSource(.backupRestoreView)
+        XCTAssertTrue(restore.contains("dnsResolutionSelections.enumerated()"))
+        XCTAssertTrue(restore.contains("state(selection.isEnabled)"))
+    }
 }

@@ -31,7 +31,7 @@ export function SettingsScreen() {
     onExplore={()=>nav.navigate('Explore')}/>}
     secondary={<StoryStack>
       <SettingsGroup title="Your Lava">
-        <Row intent="page" icon="person.crop.circle" title="Account & Backup" onPress={() => nav.navigate('Account')} />
+        <Row intent="page" icon="lock.doc" title="Encrypted Backup" onPress={() => nav.navigate('Account')} />
         <Row intent="page" icon="slider.horizontal.3" title="Customization" onPress={() => nav.navigate('Customization')} />
         <Row intent="page" icon="shield.fill" title={live?.plus?.enabled?'Thank you for using Lava Plus':'Get Lava Plus today'} onPress={() => nav.navigate('Upgrade')} />
       </SettingsGroup>
@@ -55,74 +55,15 @@ export function SettingsScreen() {
 }
 
 export function AccountScreen() {
-  const {app,live}=useReview(); const run=useAppAction();
-  const signIn=useExclusiveAppAction('signIn',!!live?.account.busy);
-  const backup=useExclusiveAppAction('backup',!!live?.backup.busy);
-  const focused=useIsFocused();
-  useEffect(()=>{
-    if(!app||!focused||!live?.account.signedIn||live.backup.remoteStatus===undefined)return;
-    const refresh=()=>{void Promise.resolve(app.command({type:'backup.refresh'})).catch(()=>{});};
-    refresh();
-    const subscription=AppState.addEventListener('change',state=>{if(state==='active')refresh();});
-    return()=>subscription.remove();
-  },[app,focused,live?.account.signedIn,live?.backup.enablement?.value]);
-  const maintain=(button:string,type:'backup.delete'|'backup.disable')=>{
-    if(backup.isBusy())return;
-    const confirmation=live?.confirmations?.[button]??{title:button+'?',action:button,message:"Deletes your online and local backup copies and turns off backup. This can't be undone. Your current settings stay on this device."};
-    return new Promise<void>(resolve=>Alert.alert(confirmation.title,confirmation.message,[{text:'Cancel',style:'cancel',onPress:resolve},{text:confirmation.action,style:'destructive',onPress:()=>{void backup.run({type}).finally(resolve);}}],{onDismiss:resolve}));
-  };
-  const enablement=live?.backup.enablement;
-  const signedIn=!!live?.account.signedIn;
-  // Signed-out backup cannot upload, so present Off without changing the saved
-  // native preference. Signed-in missing capabilities remain unknown.
-  const enabled=signedIn?(enablement?.value??null):false;
-  const needsAttention=live?.backup.needsAttention??false;
-  const pendingDeletion=enablement?.state==='deletionPending'||!!live?.backup.deletionPending;
-  const backupDetail=needsAttention?live?.backup.detail:undefined;
-  const backupSummary=!signedIn?'Ready after sign-in':backupDetail||(enabled?live?.backup.remoteStatus??live?.backup.summary:enabled===false?'No backup':live?.backup.detail||'Needs attention');
-  const canShowTools=enabled===true&&signedIn;
-  const setup=()=>{if(signedIn&&enablement?.canEnable&&!backup.isBusy())backup.run({type:'native.flow',flow:'backupSetup'});};
-  const disable=()=>{if(signedIn&&enablement?.canDisable&&!backup.isBusy())maintain('Turn off & delete backup','backup.disable');};
+  const backup=useExclusiveAppAction('backup',false);
   return <Screen>
-    <SettingsIntro summary="Use Lava without an account, or sign in to back up your settings securely."/>
-    <Section title="Account">
-      <SettingsSurface tone={signedIn?'green':'neutral'}>
-        <ListRow testID="account.status" title={signedIn?'Signed in':live?.account.busy?'Signing in':'Not signed in'} icon="person.crop.circle"
-          leading={signedIn?<Symbol name="checkmark.circle.fill" tone="white"/>:undefined}
-          disabled={signedIn&&signIn.busy} onPress={signedIn?()=>signIn.run({type:'native.flow',flow:'account'}):undefined}/>
-      </SettingsSurface>
-      <SettingsSurface>
-        <ListRow action title={live?.account.appleTitle??'Sign in with Apple'} disabled={signIn.busy} leading={<SettingsGlyph name="apple.logo" busy={live?.account.appleBusy}/>}
-          onPress={()=>signIn.run(live?.account.appleConnected?{type:'native.flow',flow:'account'}:{type:'account.apple'})}/>
-        <ListRow action title={live?.account.googleTitle??'Sign in with Google'} disabled={signIn.busy} leading={<SettingsGlyph name="google.signin" busy={live?.account.googleBusy}/>}
-          onPress={()=>signIn.run(live?.account.googleConnected?{type:'native.flow',flow:'account'}:{type:'account.google'})}/>
-      </SettingsSurface>
-    </Section>
-    <Section title="Encrypted Backup">
-      <SettingsSurface>
-        {enabled===null
-          ? <SettingsStatus icon="lock.icloud" title="Enable backup" description={backupSummary} busy={!!live?.backup.busy}/>
-          : <Toggle title="Enable backup" summary={backupSummary} value={enabled} optimistic={false}
-              disabled={!signedIn||backup.busy||!(enabled?enablement?.canDisable:enablement?.canEnable)}
-              onChange={next=>{if(next)setup();else disable();}}/>}
-        {canShowTools&&<ListRow action title={live?.backup.backingUp?'Backing Up':'Back Up Now'} icon="icloud.and.arrow.up.fill" leading={live?.backup.backingUp?<SettingsGlyph name="icloud.and.arrow.up.fill" busy/>:undefined}
-          disabled={backup.busy||!enablement?.canBackUp} onPress={()=>backup.run({type:'backup.now'})}/>}
-        {canShowTools&&!pendingDeletion&&<ListRow action title="Restore Backup" icon="icloud.and.arrow.down.fill"
-          disabled={backup.busy||!enablement?.canRestore} onPress={()=>backup.run({type:'native.flow',flow:'backupRestore'})}/>}
-        {pendingDeletion&&<ListRow action title="Turn off & delete backup" icon="trash" color={colors.errorText}
-          disabled={backup.busy||!enablement?.canRetryDeletion} onPress={()=>maintain('Turn off & delete backup','backup.disable')}/>}
-      </SettingsSurface>
-      {canShowTools&&<>
-        <SettingsSurface footer="Lava waits 5 minutes after your last settings change before it tries an automatic upload.">
-          <Toggle title="Automatic Backup" accessibilityHint="Lava waits 5 minutes after your last settings change before it tries an automatic upload."
-            value={!!live?.backup.automatic} disabled={backup.busy||!enablement?.canChangeAutomatic}
-            onChange={value=>run({type:'settings.set',key:'backup.automatic',value})}/>
-        </SettingsSurface>
-        <SettingsSurface><ListRow action title="Delete backup"
-          icon="trash" disabled={backup.busy||!enablement?.canDisable} color={colors.errorText}
-          onPress={()=>maintain('Delete backup','backup.delete')}/></SettingsSurface>
-      </>}
-    </Section>
+    <SettingsIntro summary="Encrypted on this device. Only you can unlock your backup."/>
+    <SettingsSurface>
+      <ListRow action title="Export Backup" icon="square.and.arrow.up" disabled={backup.busy}
+        onPress={()=>backup.run({type:'native.flow',flow:'backupSetup'})}/>
+      <ListRow action title="Import Backup" icon="square.and.arrow.down" disabled={backup.busy}
+        onPress={()=>backup.run({type:'native.flow',flow:'backupRestore'})}/>
+    </SettingsSurface>
   </Screen>;
 }
 

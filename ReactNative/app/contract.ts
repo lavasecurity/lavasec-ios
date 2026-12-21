@@ -21,13 +21,6 @@ export type ConnectionSnapshot = {
   // never "missing configuration" or proof of a working connection.
   vpn: {eligible:boolean;enabled:boolean;fallbackEnabled?:boolean|null;configured?:boolean;name?:string;statusLabel?:string};
 };
-/** Native-confirmed backup state. A null value must render attention/progress, never false. */
-export type BackupEnablement = {
-  state:'off'|'on'|'setup'|'busy'|'deletionPending'|'unavailable';
-  value:boolean|null;
-  canEnable:boolean;canDisable:boolean;canBackUp:boolean;canRestore:boolean;
-  canChangeAutomatic:boolean;canRetryDeletion:boolean;
-};
 export type OnboardingFrame = {x:number;y:number;width:number;height:number};
 export type OnboardingSetup = {id:string;mock:boolean;page:number;history:number[];visited:number[];level:'essential'|'balanced'|'comprehensive';fallback:boolean;dnsProfile:boolean;supportsDNSProfile:boolean;vpnInstalled:boolean;notifications:boolean;busy:string;error:string;phase:'setup'|'arriving'|'ready'|'opening'|'released'};
 export type AppSnapshot = {
@@ -61,9 +54,13 @@ export type AppSnapshot = {
   security: {readRevision?: number; sourceRevision?: string; ownerRevision?:string;displayClearRevision?:string;hasAuthenticationMethod?:boolean;updatingSurface?:boolean;unavailable:boolean;showBiometrics:boolean;canEnableBiometrics:boolean;biometricTitle:string;status:string};
   navigation?: {serial:number;tab:string;screen:string};
   schema: 1; revision: number; fullApp: true; sourceRevision?:string; version: string; build: string;
-  protection: {materialIntent?:GuardMaterialIntent;actionTone?:'affirmative'|'quiet'|'recovery';today?:{countsEnabled:boolean;allowed:number;blocked:number};configuring?:boolean;quiet?:boolean;pauseOptions?:{minutes:number;title:string}[];mood:string; title: string; subtitle: string; action: string; disabled: boolean; status: number; paused: boolean; canPause: boolean; rules: number; activity: string};
-  account: {appleBusy?:boolean;googleBusy?:boolean;signedIn: boolean; status: string; detail: string; appleTitle: string; googleTitle: string; appleConnected: boolean; googleConnected: boolean; busy: boolean; message: string};
-  backup: {enablement?:BackupEnablement;detail?:string;needsAttention?:boolean;deletionPending?:boolean;backingUp?:boolean;remoteStatus?:string;remoteAvailable?:boolean;statusUnavailable?:boolean;configured: boolean; title: string; summary: string; automatic: boolean; busy: boolean};
+  protection: {
+    title:string; subtitle:string; mood:string; materialIntent?:GuardMaterialIntent;
+    actionLayout:'single'|'reconnectAndTurnOff';
+    action:string; actionTone:'affirmative'|'quiet'|'recovery'; disabled:boolean; configuring:boolean; quiet?:boolean;
+    canPause:boolean; pauseOptions?:{minutes:5|10|15;title:string}[]; paused:boolean;
+    status:number; rules:number; activity:string; today?:{countsEnabled:boolean;allowed:number;blocked:number};
+  };
   plus: {enabled: boolean; busy: boolean; checking:boolean; showsYearlyPaidMonthly:boolean; expiration:string; message: string; offers: {id: string; title: string; subtitle: string; price: string; commitmentPrice?: string}[]};
   session: Omit<PreviewSession, 'shareFilter'> & {filterID: string; activeFilterID: string};
   look: string; draft: PreviewDraft; savedDraft: PreviewDraft; sudoku?: SudokuGame;
@@ -97,7 +94,11 @@ export type VPNDraft = {id:string;revision:number;changed:boolean;containsFullTu
 export type FeedbackState={topic:string;site:string;details:string;email:string;diagnostics:boolean;step:number;furthest:number;revision:string;review:string;normalizedSite:string;normalizedDetails:string;normalizedEmail:string;count:number;canContinue:boolean;dirty:boolean;busy:boolean;prepared:boolean;sent:boolean;error:string;receipt:string;copied:boolean;topics:{id:string;title:string}[]};
 export type FeedbackPreview={id:string;title:string;purpose:string;items:{id:string;label:string;value:string}[]};
 export type VPNEditorState={name:string;nameResetRevision:number;dirty:boolean;hasContent:boolean;concealed:boolean;reading:boolean;canEdit:boolean;canSave:boolean;error:string};
-export type ForegroundFlow={id:string;kind:'createFilter'|'renameFilter'|'deleteFilters'|'automation'|'licenses'|'feedback'|'vpnConfiguration'|'account'|'backupSetup'|'backupRestore'|'passcode'|'import'|'importCode'|'importScan'|'deepLinkImport'|'phoneQA'|'phoneQASheet';accountBackup?:AccountBackupFlowState|null;import?:ImportState|null;name:string;emoji:string;dismissAttempt:number;canCreate:boolean;templates:{id:string;name:string}[];groups?:{title:string;added:string[];removed:string[]}[];hasDeletions?:boolean;notices?:string;feedback?:FeedbackState;vpnEditor?:VPNEditorState|null};
+export type ForegroundFlow={id:string;kind:'createFilter'|'renameFilter'|'deleteFilters'|'automation'|'licenses'|'feedback'|'vpnConfiguration'|'backupSetup'|'backupRestore'|'passcode'|'import'|'importCode'|'importScan'|'deepLinkImport'|'phoneQA'|'phoneQASheet';accountBackup?:AccountBackupFlowState|null;import?:ImportState|null;name:string;emoji:string;dismissAttempt:number;canCreate:boolean;templates:{id:string;name:string}[];groups?:{title:string;added:string[];removed:string[]}[];hasDeletions?:boolean;notices?:string;feedback?:FeedbackState;vpnEditor?:VPNEditorState|null};
+
+export type GuardCommand =
+  | {type:'protection.toggle'; blockedAction?:'reconnect'|'turnOff'}
+  | {type:'protection.pause'; minutes:5|10|15};
 
 export type AppCommand = QACommand | PreparationCommand | ImportCommand | PasscodeCommand | {type:'accountBackup.command';id:string;command:AccountBackupCommand}
   | NativeFlowAlertRequest | {type:'presentation.flowAlert.cancel';owner:NativeFlowAlertOwner;requestID:string}
@@ -123,8 +124,8 @@ export type AppCommand = QACommand | PreparationCommand | ImportCommand | Passco
   | {type:'vpn.toggle';key:'setup'|'enabled'|'fallback';value:boolean}
   | {type:'vpn.edit'|'vpn.remove';id:string;index:number}
   | {type: 'discovery.seen'; target: DiscoveryID}
-  | {type: 'reports.sample' | 'refresh' | 'protection.toggle'}
-  | {type: 'protection.pause'; minutes: 5 | 10 | 15}
+  | {type: 'reports.sample' | 'refresh'}
+  | GuardCommand
   | {type: 'navigation.authorize'; surface: 'appUnlock' | 'appSettings' | 'activityViewing' | 'filterEditing' | 'credentials'; newTurn?:boolean}
   | {type: 'navigation.endTurn'}
   | {type:'dns.toggle';context:string;index:number;value:boolean}
@@ -147,7 +148,7 @@ export type AppCommand = QACommand | PreparationCommand | ImportCommand | Passco
   | {type:'filter.deleteCustomList';id:string;sourceID:string}
   | {type: 'filter.review'; id: string}
   | {type: 'filter.apply'; id: string; review: string; standaloneReview?: string}
-  | {type: 'account.apple' | 'account.google' | 'account.signOut' | 'account.delete' | 'backup.refresh' | 'backup.now' | 'backup.disable' | 'backup.delete' | 'purchase.restore' | 'purchase.manage' | 'purchase.refresh' | 'purchase.clearMessage'}
+  | {type: 'purchase.restore' | 'purchase.manage' | 'purchase.refresh' | 'purchase.clearMessage'}
   | {type: 'native.flow'; flow: string}
   | {type: 'logs.clear'; kind: string;surface?:'activityViewing'}
   | {type: 'logs.export'; domains: boolean}

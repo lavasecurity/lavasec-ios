@@ -424,7 +424,8 @@ public struct BugReportDebugLogEntry: Equatable, Codable, Sendable {
     /// `suffix`, so older generations must come first.
     public static func parseJSONLines(
         concatenating chunks: [Data],
-        limit: Int = 40
+        limit: Int = 40,
+        reportWindow: Bool = true
     ) -> [BugReportDebugLogEntry] {
         var combined = Data()
         for chunk in chunks where !chunk.isEmpty {
@@ -433,11 +434,16 @@ public struct BugReportDebugLogEntry: Equatable, Codable, Sendable {
             }
             combined.append(chunk)
         }
-        return parseJSONLines(combined, limit: limit)
+        return parseJSONLines(combined, limit: limit, reportWindow: reportWindow)
     }
 
     /// Parses valid JSON lines, allowlists scalar details, drops report-window churn, and keeps the newest entries.
-    public static func parseJSONLines(_ data: Data, limit: Int = 40) -> [BugReportDebugLogEntry] {
+    /// `reportWindow: false` keeps churn and every transport transition for the full local export:
+    /// those filters exist so a small Feedback window keeps its cause lines. Redaction and
+    /// observation ordering apply either way.
+    /// - pinned: BugReportBundleTests.testFullExportKeepsChurnAndEveryTransportTransition
+    public static func parseJSONLines(_ data: Data, limit: Int = 40,
+                                      reportWindow: Bool = true) -> [BugReportDebugLogEntry] {
         let rawEntries = data
             // Split physical bytes before decoding: loss-tolerant whole-buffer decoding repairs an
             // invalid line into valid JSON and can falsely license ordering across damaged bytes.
@@ -515,8 +521,9 @@ public struct BugReportDebugLogEntry: Equatable, Codable, Sendable {
                     physicalIndex: physicalIndex
                 )
             }
-        let entries = orderedByObservation(rawEntries)
-            .compactMap(\.entry)
+        let ordered = orderedByObservation(rawEntries).compactMap(\.entry)
+        guard reportWindow else { return ordered.count > limit ? Array(ordered.suffix(limit)) : ordered }
+        let entries = ordered
             // Drop presentation-churn BEFORE the suffix so the small report window keeps the
             // tunnel / DNS / self-reconnect events that explain the incident (LAV-94 A).
             .filter { !$0.isReportWindowChurn }
@@ -781,6 +788,7 @@ public struct BugReportDebugLogEntry: Equatable, Codable, Sendable {
         "offlinePathCount", "pathRecoveryCount", "coalescedPathRecoveryCount",
         "selfHealResumeCount", "stoodDownCount", "sessionEndCount", "startedAttemptCount",
         "failureOrigin", "runtimeCondition", "sessionGeneration", "verificationEpoch",
+        "step", "service",
         "lastPeerEvidenceAgeSeconds", "lastForwardingEvidenceAgeSeconds",
         "suppressionPersisted",
         // Recovery-window shape: how long until DNS came back after a cold start or a roam.
@@ -929,6 +937,14 @@ public struct BugReportDebugLogEntry: Equatable, Codable, Sendable {
         // exported report drops the flag and shows only the synthetic gapMs=1000, so support
         // can't tell the duration was floored rather than measured (Codex #219).
         "clockAnomaly",
+        // Awake part of a closed provider gap (provider-gap-closed): the difference of two
+        // system-uptime readings, a millisecond count, never a domain. Without it the exported
+        // gap cannot tell a sleeping phone from one that was awake with no tunnel.
+        "awakeMs",
+        // The internet check's state when a Device DNS restart was decided (dns-tier-recovery).
+        // A closed-set label: checking, verified, unverified or none.
+        "internetState",
+        "captureOnRoute",
         "guardrailRuleCount",
         "isEnabled",
         "isSatisfied",
@@ -1016,6 +1032,7 @@ public struct BugReportDebugLogEntry: Equatable, Codable, Sendable {
         "fallbackOutcome",
         "footprintMB",
         "generation",
+        "configurationGeneration",
         "eligibleStoreCount",
         "handshakeMs",
         "hostname",
@@ -1242,6 +1259,8 @@ package struct BugReportIncidentSummary: Equatable, Sendable {
     /// Separate from ``lastFocusSwitch`` because that one records every decision, successes
     /// included, so a routine switch would evict the failure before a report was ever filed.
     package let lastFocusFailure: FocusSwitchDiagnosticRecord?
+    /// Up to 16 consented decisions and commits, in write order.
+    package let recentFilterSwitches: [FocusSwitchDiagnosticRecord]
     /// Whether ``lastFocusFailure`` is recent enough (< 24 h) to claim a live incident.
     package let hasRecentFocusFailure: Bool
     /// Durable gap evidence (LAV-92/93) — survives the productive credit and the 600 s prune.
@@ -1271,6 +1290,7 @@ package struct BugReportIncidentSummary: Equatable, Sendable {
         selfReconnectTimes: [Date],
         lastFocusSwitch: FocusSwitchDiagnosticRecord? = nil,
         lastFocusFailure: FocusSwitchDiagnosticRecord? = nil,
+        recentFilterSwitches: [FocusSwitchDiagnosticRecord] = [],
         selfReconnectGap: SelfReconnectGapRecord? = nil,
         recentIncidents: [IncidentLedgerRecord] = [],
         now: Date = Date()
@@ -1305,6 +1325,7 @@ package struct BugReportIncidentSummary: Equatable, Sendable {
         self.lastFailClosedReason = health.lastFailClosedReason
         self.lastFocusSwitch = lastFocusSwitch
         self.lastFocusFailure = lastFocusFailure
+        self.recentFilterSwitches = recentFilterSwitches
         self.selfReconnectGap = selfReconnectGap
         self.hasRecentSelfReconnectGap = selfReconnectGap.map { gap in
             // Recency keys on the gap's END: an open gap references `now` (ongoing evidence,
@@ -1319,9 +1340,11 @@ package struct BugReportIncidentSummary: Equatable, Sendable {
         self.hasRecentLedgerIncident = self.recentIncidents.contains { record in
             now.timeIntervalSince(record.at) <= 24 * 60 * 60
         }
-        self.hasRecentFocusSwitch = lastFocusSwitch.map { record in
+        self.hasRecentFocusSwitch = (lastFocusSwitch.map { record in
             now.timeIntervalSince(record.at) <= 24 * 60 * 60
-        } ?? false
+        } ?? false) || recentFilterSwitches.contains {
+            now.timeIntervalSince($0.at) <= 24 * 60 * 60
+        }
         // The FAILURE follows the same recency rule, and needs its own flag: a failed apply is
         // frequently the ONLY evidence in a report — the tunnel is healthy, DNS is fine, nothing
         // reconnected, and the user's complaint is simply that their automation did not happen.
@@ -1449,6 +1472,20 @@ package struct BugReportIncidentSummary: Equatable, Sendable {
             body["focus_last_switch"] = focus
         }
 
+        if !recentFilterSwitches.isEmpty {
+            body["recent_filter_switches"] = recentFilterSwitches.suffix(16).map { record -> [String: Any] in
+                var entry: [String: Any] = [
+                    "target_filter_id": record.targetFilterID, "outcome": record.outcome,
+                    "at": SharedDateFormatting.iso8601.string(from: record.at), "reason": record.reason
+                ]
+                entry["source"] = record.source
+                entry["previous_filter_id"] = record.previousFilterID
+                entry["configuration_generation"] = record.configurationGeneration
+                entry["requested_at"] = record.requestedAt.map { SharedDateFormatting.iso8601.string(from: $0) }
+                return entry
+            }
+        }
+
         if let lastFocusFailure {
             var failure: [String: Any] = [
                 "outcome": lastFocusFailure.outcome,
@@ -1508,6 +1545,8 @@ public struct BugReportBundle: Sendable {
     /// The last Focus switch that FAILED, in its own slot — successes cannot evict it.
     /// Diagnostic-only; folded into `incident`.
     public let lastFocusFailure: FocusSwitchDiagnosticRecord?
+    /// Up to 16 consented decisions and commits, in write order.
+    public let recentFilterSwitches: [FocusSwitchDiagnosticRecord]
     /// Durable self-reconnect gap evidence (LAV-92/93), read app-side from the shared app group.
     /// Diagnostic-only; folded into `incident`.
     public let selfReconnectGap: SelfReconnectGapRecord?
@@ -1529,6 +1568,7 @@ public struct BugReportBundle: Sendable {
         selfReconnectTimes: [Date] = [],
         lastFocusSwitch: FocusSwitchDiagnosticRecord? = nil,
         lastFocusFailure: FocusSwitchDiagnosticRecord? = nil,
+        recentFilterSwitches: [FocusSwitchDiagnosticRecord] = [],
         selfReconnectGap: SelfReconnectGapRecord? = nil,
         recentIncidents: [IncidentLedgerRecord] = []
     ) {
@@ -1544,6 +1584,7 @@ public struct BugReportBundle: Sendable {
         self.selfReconnectTimes = selfReconnectTimes
         self.lastFocusSwitch = lastFocusSwitch
         self.lastFocusFailure = lastFocusFailure
+        self.recentFilterSwitches = recentFilterSwitches
         self.selfReconnectGap = selfReconnectGap
         self.recentIncidents = recentIncidents
     }
@@ -1559,6 +1600,7 @@ public struct BugReportBundle: Sendable {
                 affectedSiteDecision: affectedSiteDecision),
             diagnostics: diagnostics, localHistoryEnabled: localHistoryEnabled, debugLogEntries: debugLogEntries,
             selfReconnectTimes: selfReconnectTimes, lastFocusSwitch: lastFocusSwitch, lastFocusFailure: lastFocusFailure,
+            recentFilterSwitches: recentFilterSwitches,
             selfReconnectGap: selfReconnectGap, recentIncidents: recentIncidents)
     }
 
@@ -1569,6 +1611,7 @@ public struct BugReportBundle: Sendable {
             selfReconnectTimes: selfReconnectTimes,
             lastFocusSwitch: lastFocusSwitch,
             lastFocusFailure: lastFocusFailure,
+            recentFilterSwitches: recentFilterSwitches,
             selfReconnectGap: selfReconnectGap,
             recentIncidents: recentIncidents
         )

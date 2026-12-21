@@ -90,7 +90,8 @@ public struct ResolverHealthGatewayEvent: Sendable {
         kind: TunnelNetworkKind,
         isSatisfied: Bool,
         observedAt: Date,
-        chainedTunnelledDNSCarryUnchanged: Bool = false
+        chainedTunnelledDNSCarryUnchanged: Bool = false,
+        physicalInterfaceChanged: Bool = false
     ) -> Self {
         Self(
             reducerEvent: .networkPathObserved(
@@ -100,7 +101,8 @@ public struct ResolverHealthGatewayEvent: Sendable {
                     kind: kind,
                     isSatisfied: isSatisfied,
                     observedAt: observedAt,
-                    chainedTunnelledDNSCarryUnchanged: chainedTunnelledDNSCarryUnchanged
+                    chainedTunnelledDNSCarryUnchanged: chainedTunnelledDNSCarryUnchanged,
+                    physicalInterfaceChanged: physicalInterfaceChanged
                 )
             )
         )

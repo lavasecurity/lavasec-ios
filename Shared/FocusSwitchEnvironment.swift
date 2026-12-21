@@ -46,7 +46,8 @@ enum FocusSwitchEnvironment {
         feedback: OutcomeFeedback
     ) async -> HeadlessFocusSwitchOutcome {
         guard let env = make(feedback: feedback) else { return .disallowed }
-        return await HeadlessFocusFilterSwitchEngine.performSwitch(toFilterID: filterID, env: env)
+        return await HeadlessFocusFilterSwitchEngine.performSwitch(toFilterID: filterID, env: env,
+            source: feedback == .systemOwnedDialog ? .shortcut : .focus)
     }
 
     // The Focus-off (nil-filter) edge is a pure no-op — see LavaFocusFilterIntent.perform() and the engine's

@@ -161,6 +161,7 @@ extension PacketTunnelProvider {
                 preserveOnEmptyCapture: preserveOnEmptyCapture)
             self.deviceDNSCaptureProvenance.recordCapture(
                 hasUsableAddresses: !addresses.isEmpty, pathEpoch: self.dnsFallbackPathEpoch,
+                routeEpoch: self.resolverBackoffPathEpoch,
                 awaitingInitialPath: isStartup || self.resolverTierObservedPathKind == nil, now: Date())
             return self.deviceDNSResolverAddresses
         }
@@ -179,6 +180,12 @@ extension PacketTunnelProvider {
     static let operationalDNSFallbackRevision = 1
     static let portalDNSFallbackRevision = 1
 
+    func hasPhysicalTierOne(_ upstream: ChainedUpstreamConfiguration) -> Bool {
+        ChainedResolverEgressPolicy.hasPhysicalTierOne(routingPolicy: upstream.effectiveRoutingPolicy,
+            includeAllNetworks: protocolConfiguration.includeAllNetworks,
+            hasLatchedSelection: latchedChainedTierOneResolverConfiguration != nil)
+    }
+
     /// Current provider facts for the existing tier ladder; this never grants a socket allowance.
     /// The registry is deliberately tiny, so normal filtering can admit every possible alias
     /// before a negative answer is allowed to request a second DNS view.
@@ -194,10 +201,7 @@ extension PacketTunnelProvider {
             let capture: [String]
             switch latchedDataPathMode {
             case .chainedUpstream(let upstream):
-                physicalIsPermitted = !protocolConfiguration.includeAllNetworks
-                    && latchedChainedTierOneResolverConfiguration != nil
-                    && ChainedResolverEgressPolicy.permitsTierOneFallbackOnPhysicalInterface(
-                        chainedIsLatched: true, routingPolicy: upstream.effectiveRoutingPolicy)
+                physicalIsPermitted = hasPhysicalTierOne(upstream)
                 capture = Self.admittedDeviceFallbackAddresses(
                     capture: deviceDNSResolverAddresses, upstream: upstream).filter {
                         !ChainedResolverEgressPolicy.allowedIPsCover(
@@ -272,6 +276,7 @@ extension PacketTunnelProvider {
         )
         deviceDNSCaptureProvenance.recordCapture(
             hasUsableAddresses: !addresses.isEmpty, pathEpoch: dnsFallbackPathEpoch,
+            routeEpoch: resolverBackoffPathEpoch,
             awaitingInitialPath: resolverTierObservedPathKind == nil, now: Date())
 
         // Log only episode transitions (UR-48 Phase 2a): on a masked network this read runs
@@ -782,10 +787,10 @@ extension PacketTunnelProvider {
     // answers carry TTLs capped to the pause window, and pending forwards
     // re-check policy at completion. Refreshing pause state and the expiry
     // timer is sufficient (plan F2 / Track 5).
-    func refreshProtectionPauseStateOnly(reason: String) {
+    func refreshProtectionPauseStateOnly(reason: String, renewStatusLease: Bool = false) {
         guard DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true else {
             dnsStateQueue.async { [weak self] in
-                self?.refreshProtectionPauseStateOnly(reason: reason)
+                self?.refreshProtectionPauseStateOnly(reason: reason, renewStatusLease: renewStatusLease)
             }
             return
         }
@@ -795,7 +800,7 @@ extension PacketTunnelProvider {
         let didChangePauseActivity = pauseIsActive != lastAppliedTemporaryProtectionPauseIsActive
         lastAppliedTemporaryProtectionPauseIsActive = pauseIsActive
         scheduleProtectionPauseResumeIfNeeded(reason: reason)
-        publishProtectionStatus()
+        publishProtectionStatus(renewLease: renewStatusLease)
         if didChangePauseActivity { scheduleProtectionNotificationIfNeeded() }
 
         #if DEBUG || LAVA_QA_TOOLS

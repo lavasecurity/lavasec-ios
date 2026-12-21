@@ -69,6 +69,23 @@ public struct BackupRestorePlan: Equatable, Sendable {
         restored.chainedUpstreamEnabled = currentConfiguration.chainedUpstreamEnabled
         restored.chainedTierOneFallbackEnabled = currentConfiguration.chainedTierOneFallbackEnabled
 
+        // The legacy primary/fallback fields omit disabled tiers. Validate the
+        // saved rows too, without activating them or changing the effective ladder.
+        if let saved = restored.savedDNSResolutionSelections {
+            guard (1...2).contains(saved.count) else { throw DNSSelectionError.invalidCount }
+            if saved == restored.dnsResolutionSelections {
+                var validation = restored
+                try validation.applyDNSResolutionSelections(saved, allowsCustom: currentConfiguration.limits.allowsCustomDNS)
+                for row in saved where row.id == DNSResolverPreset.customID {
+                    try Self.validateResolver(selectedID: row.id, primary: row.primary, secondary: row.secondary,
+                                              supportsDNSOverQUIC: supportsDNSOverQUIC)
+                }
+            } else {
+                // A legacy edit may have superseded the saved rows.
+                restored.savedDNSResolutionSelections = nil
+            }
+        }
+
         var library: FilterLibrary
         if let restoredLibrary = payload.restoredFilterLibrary()?
             .strippingLocalCacheState()

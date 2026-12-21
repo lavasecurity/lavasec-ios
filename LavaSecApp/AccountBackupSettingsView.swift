@@ -1,61 +1,69 @@
-import SwiftUI
-import LavaSecKit
+import UIKit
+import UniformTypeIdentifiers
 
-enum BackupMaintenanceAction: Identifiable {
-    case clear
-    case disable
+/// Serializes Files presentations and releases the continuation on cancellation or dismissal.
+@MainActor
+final class BackupDocumentPicker: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+    private var pending: CheckedContinuation<URL, Error>?
+    private var active: UIDocumentPickerViewController?
 
-    var id: String {
-        switch self {
-        case .clear:
-            return "clear"
-        case .disable:
-            return "disable"
+    func select(_ picker: UIDocumentPickerViewController) async throws -> URL {
+        guard pending == nil, let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive }),
+            var presenter = scene.keyWindow?.rootViewController else { throw CancellationError() }
+        while let next = presenter.presentedViewController { presenter = next }
+        guard presenter.viewIfLoaded?.window != nil, !presenter.isBeingDismissed else { throw CancellationError() }
+        try Task.checkCancellation()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                pending = continuation
+                active = picker
+                picker.delegate = self
+                picker.allowsMultipleSelection = false
+                NotificationCenter.default.addObserver(self, selector: #selector(sceneDisconnected),
+                    name: UIScene.didDisconnectNotification, object: scene)
+                presenter.present(picker, animated: true)
+                // A rejected presentation has no delegate callback. UIKit establishes
+                // the presenting relationship before the transition finishes.
+                guard picker.presentingViewController != nil else {
+                    finish(picker, url: nil)
+                    return
+                }
+                picker.presentationController?.delegate = self
+            }
+        } onCancel: {
+            Task { @MainActor [weak self, weak picker] in
+                guard let picker, self?.active === picker else { return }
+                picker.dismiss(animated: true)
+                self?.finish(picker, url: nil)
+            }
         }
     }
 
-    var buttonTitle: String {
-        switch self {
-        case .clear:
-            return "Delete backup"
-        case .disable:
-            return "Turn off & delete backup"
+    @objc private func sceneDisconnected() {
+        if let active { finish(active, url: nil) }
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        finish(controller, url: urls.first)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        finish(controller, url: nil)
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        if let picker = presentationController.presentedViewController as? UIDocumentPickerViewController {
+            finish(picker, url: nil)
         }
     }
 
-    var title: String {
-        switch self {
-        case .clear:
-            return "Delete backup?"
-        case .disable:
-            return "Turn off & delete backup?"
-        }
-    }
-
-    var actionTitle: String {
-        switch self {
-        case .clear:
-            return "Delete backup"
-        case .disable:
-            return "Turn off & delete backup"
-        }
-    }
-
-    var message: String {
-        switch self {
-        case .clear:
-            return "Deletes your online and local backup copies and turns off backup. This can't be undone. Your current settings stay on this device."
-        case .disable:
-            return "Deletes your online and local backup copies and turns off backup. This can't be undone. Your current settings stay on this device."
-        }
-    }
-
-    var authReason: String {
-        switch self {
-        case .clear:
-            return "Disable encrypted backup"
-        case .disable:
-            return "Disable encrypted backup"
-        }
+    private func finish(_ picker: UIDocumentPickerViewController, url: URL?) {
+        guard active === picker, let pending else { return }
+        NotificationCenter.default.removeObserver(self, name: UIScene.didDisconnectNotification, object: nil)
+        self.pending = nil
+        active = nil
+        if let url { pending.resume(returning: url) }
+        else { pending.resume(throwing: CancellationError()) }
     }
 }

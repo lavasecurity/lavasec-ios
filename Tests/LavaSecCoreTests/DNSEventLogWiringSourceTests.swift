@@ -13,6 +13,15 @@ final class DNSEventLogWiringSourceTests: XCTestCase {
         XCTAssertTrue(source.contains("static let dnsEventLogClearedAtKeyName = \"dnsEventLogClearedAtMs\""))
     }
 
+    func testFinalChainedSamplePrecedesTeardownAndResolverCancellation() throws {
+        let source = try readPacketTunnelProviderSource()
+        let invalidate = try sourceBlock(in: source, startingAt: "private func invalidateTunnelLifecycle(",
+                                         endingBefore: "private func currentTunnelLifecycleIsActive()")
+        let boundary = try sourceBlock(in: invalidate, startingAt: "let invalidate = {",
+                                       endingBefore: "self.tunnelLifecycleGeneration += 1")
+        XCTAssertTrue(boundary.contains("self.emitChainedSessionLivenessIfChained()"))
+    }
+
     func testTunnelIsTheSoleWriter() throws {
         let source = try readPacketTunnelProviderSource()
 
@@ -27,7 +36,7 @@ final class DNSEventLogWiringSourceTests: XCTestCase {
         // Stamped at decision time (captured before the dnsStateQueue hop), not block-run time,
         // so a queued pre-clear event lands on the correct side of the clear floor (PR #327).
         XCTAssertTrue(source.contains("let decisionTime = Date()"))
-        XCTAssertTrue(source.contains("self.dnsEventLog?.appendBestEffort(domain: domain, decision: decision, timestamp: decisionTime)"))
+        XCTAssertTrue(source.contains("self.dnsEventLog?.appendBestEffort(domain: domain, decision: decision, timestamp: decisionTime, reply: reply)"))
 
         // Prunes below BOTH the 7-day window AND the app's clear floor, so a user clear
         // physically deletes rows within a cadence instead of leaving them stored (PR #327).
@@ -158,6 +167,24 @@ final class DNSEventLogWiringSourceTests: XCTestCase {
         XCTAssertTrue(export.contains("async throws -> LocalLogExportArchive"))
         XCTAssertTrue(export.contains("Task.detached(priority: .userInitiated)"))
         XCTAssertTrue(export.contains("domainHistory: domainHistory"))
+        // Full logs: every retained debug generation, parsed off the main actor.
+        XCTAssertTrue(export.contains("debugLogLimit: Int = .max"))
+        let read = try XCTUnwrap(export.range(of: "reports.loadDeviceDebugLogGenerationsForExport()"))
+        let detached = try XCTUnwrap(export.range(of: "Task.detached(priority: .userInitiated)"))
+        let parse = try XCTUnwrap(export.range(of: "concatenating: deviceDebugLogGenerations, limit: debugLogLimit, reportWindow: false"))
+        XCTAssertLessThan(read.lowerBound, detached.lowerBound)
+        XCTAssertLessThan(detached.lowerBound, parse.lowerBound)
+        let diagnostics = try readSource(.diagnosticsController)
+        XCTAssertFalse(diagnostics.contains("limit: 5_000"))
+        XCTAssertTrue(diagnostics.contains("func loadDeviceDebugLogGenerationsForExport() -> [Data]"))
+        // The daily upload keeps full logs unless the capture exceeds the Worker budget.
+        let daily = try sourceBlock(in: readSource(.reactNativeQADailyLogs), startingAt: "private func deliver(",
+                                    endingBefore: "private struct UploadError")
+        let full = try XCTUnwrap(daily.range(of: "makeLocalLogExportArchive(includeDomainHistory: true, generatedAt: capture)"))
+        let narrowed = try XCTUnwrap(daily.range(of: "where archive.data.count > 4194304 && archive.deviceDebugLogEntryCount > debugLogLimit"))
+        let budget = try XCTUnwrap(daily.range(of: "guard archive.data.count <= 4194304"))
+        XCTAssertLessThan(full.lowerBound, narrowed.lowerBound)
+        XCTAssertLessThan(narrowed.lowerBound, budget.lowerBound)
     }
 
     func testDomainHistoryExportRequiresExplicitSelectionAfterAuthorization() throws {

@@ -559,7 +559,7 @@ final class ChainedDNSEvidenceCounterSourceTests: XCTestCase {
             gate.lowerBound, credit.lowerBound,
             "the credit must come AFTER the guard, or it counts answers the client never gets")
         XCTAssertTrue(
-            forward.contains("if let rung = result.tierOneRung, rung.ladderServed {"),
+            forward.contains("if let tunnelContext, let rung = result.tierOneRung, rung.ladderServed {"),
             "and only for a rung that served, on the ladder's own client-servable verdict")
         // The forwarding path and probe state which shape they are, so a new one cannot default into
         // crediting before a gate it does not know about.
@@ -655,7 +655,7 @@ final class ChainedDNSEvidenceCounterSourceTests: XCTestCase {
             "generation == self.tunnelLifecycleGeneration",
             "latchEpoch == self.tunnelDataPathLatchEpoch",
             "self.tunnelLifecycleIsActive",
-            "driver.reportTierOneRungRescue()"
+            "driver.reportTierOneRungRescue(ifCurrent: tunnelContext)"
         ] {
             let found = try XCTUnwrap(
                 reporter.range(of: term), "\(term) is missing — the chain is broken at the door")

@@ -28,8 +28,8 @@ def declaration(text, marker):
     return text[start:cursor]
 
 methods = '\n'.join(declaration(source, marker).replace('private ', '', 1) for marker in [
-    'private var canAdvance:', 'private func beginSetup(', 'private func validatePasskey()',
-    'private func cancelPasskeyValidation()', 'private func ensureRecoveryPhrase()',
+    'var canAdvance:', 'var canCopyPhrase:', 'func beginSetup(', 'func validatePasskey()',
+    'func cancelPasskeyValidation()', 'private func ensureRecoveryPhrase()',
 ])
 mode = declaration((root / 'LavaSecApp/BackupPasskeyCoordinator.swift').read_text(), 'enum BackupSetupPasskeyMode:')
 consent = (root / 'Sources/LavaSecAppServices/BackupSetupConsent.swift').read_text()
@@ -39,16 +39,31 @@ enum BackupSetupStep { case overview, validatePasskey, recoveryPhrase, upload, c
     static var sequence = 0
     static func generate() throws -> String { sequence += 1; return "synthetic phrase \(sequence)" }
 }
-enum FixtureError: Error { case registrationCancelled }
+enum FixtureError: Error { case passkeyCancelled }
 @MainActor final class BackupDouble {
     var failsRegistration = false
+    var failsValidation = false
+    var beforeCompletion: (() -> Void)?
     func clearPendingBackupPasskey() {}
     func registerBackupPasskey() async throws {
-        if failsRegistration { throw FixtureError.registrationCancelled }
+        beforeCompletion?()
+        if failsRegistration { throw FixtureError.passkeyCancelled }
     }
-    func validateBackupPasskey() async throws {}
+    func validateBackupPasskey() async throws {
+        beforeCompletion?()
+        if failsValidation { throw FixtureError.passkeyCancelled }
+    }
 }
 @MainActor final class Subject {
+    var retired = false
+    var readable = true
+    var currentVisit = true
+    var busy: Bool { isPreparingPasskey || isValidatingPasskey }
+    var task: Task<Void, Never>?
+    func isCurrentVisit() -> Bool { !retired && currentVisit }
+    func mayAccessCredentials() -> Bool { isCurrentVisit() && readable }
+    // Pre-fix sources replayed via --setup-source used this name for read access.
+    func isCurrent() -> Bool { mayAccessCredentials() }
     var step = BackupSetupStep.overview
     var selectedPasskeyMode: BackupSetupPasskeyMode?
     var recoveryPhrase = ""
@@ -89,6 +104,59 @@ tests = r'''
         precondition(!subject.canAdvance, "A new attempt requires both acknowledgments again")
     }
     @MainActor static func main() async {
+        do {
+            let subject = Subject()
+            // Passwords can complete both requests before the app becomes active.
+            subject.backup.beforeCompletion = { [weak subject] in subject?.readable = false }
+            subject.readable = false
+            subject.beginSetup(with: .withPasskey)
+            precondition(!subject.busy && subject.selectedPasskeyMode == nil, "Cannot start setup while covered")
+            subject.readable = true
+            subject.beginSetup(with: .withPasskey)
+            await settle(subject)
+            precondition(subject.step == .validatePasskey, "Registration was lost while Passwords covered Lava")
+            subject.validatePasskey()
+            precondition(!subject.busy, "Cannot start validation while covered")
+            subject.readable = true
+            subject.validatePasskey()
+            await settle(subject)
+            precondition(subject.step == .recoveryPhrase && !subject.canAdvance,
+                         "Validation must survive the same interruption without bypassing consent")
+            precondition(!subject.canCopyPhrase, "The recovery phrase must stay protected while covered")
+            subject.readable = true
+            precondition(subject.canCopyPhrase, "The same visit can copy the phrase after returning")
+        }
+        do {
+            let subject = Subject()
+            subject.backup.beforeCompletion = { [weak subject] in subject?.readable = false }
+            subject.backup.failsRegistration = true
+            subject.beginSetup(with: .withPasskey)
+            await settle(subject)
+            precondition(subject.step == .overview && subject.selectedPasskeyMode == nil && subject.errorMessage != nil)
+            subject.readable = true
+            subject.backup.failsRegistration = false
+            subject.beginSetup(with: .withPasskey)
+            await settle(subject)
+            subject.readable = true
+            subject.backup.failsValidation = true
+            subject.validatePasskey()
+            await settle(subject)
+            precondition(subject.step == .validatePasskey && subject.errorMessage != nil,
+                         "A failed validation must remain visible on return and allow retry")
+            subject.readable = true
+            subject.backup.failsValidation = false
+            subject.validatePasskey()
+            await settle(subject)
+            precondition(subject.step == .recoveryPhrase && subject.errorMessage == nil)
+        }
+        do {
+            let subject = Subject()
+            subject.backup.beforeCompletion = { [weak subject] in subject?.currentVisit = false }
+            subject.beginSetup(with: .withPasskey)
+            await settle(subject)
+            precondition(subject.step == .overview && subject.errorMessage == nil,
+                         "A replaced visit cannot accept a late registration")
+        }
         do {
             let subject = await acceptedPasskeyAttempt()
             let oldPhrase = subject.recoveryPhrase
@@ -135,7 +203,7 @@ tests = r'''
             subject.beginSetup(with: .withoutPasskey)
             verifyNewAttempt(subject, oldPhrase: oldPhrase, oldID: oldID)
         }
-        print("PASS: 4 production setup-mode/phrase/consent transitions (cancel, registration failure, same-attempt Back, changed method)")
+        print("PASS: backup passkey interruptions, visit replacement, setup changes and recovery consent")
     }
 }
 '''

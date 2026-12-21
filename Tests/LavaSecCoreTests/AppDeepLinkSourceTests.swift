@@ -10,7 +10,7 @@ final class AppDeepLinkSourceTests: XCTestCase {
         XCTAssertTrue(entitlements.contains("applinks:lavasecurity.app"))
         XCTAssertTrue(appSource.contains("static let lavaOpenDeepLinkURL"))
         XCTAssertTrue(appSource.contains("NotificationCenter.default.post(name: .lavaOpenDeepLinkURL, object: url)"))
-        XCTAssertTrue(appSource.contains("GIDSignIn.sharedInstance.handle(url)"))
+        XCTAssertFalse(appSource.contains("GIDSignIn.sharedInstance.handle(url)"))
     }
 
     func testRootViewMapsDeepLinksToTabsAndSettingsRoutes() throws {

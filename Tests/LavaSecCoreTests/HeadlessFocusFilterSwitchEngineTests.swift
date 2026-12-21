@@ -57,6 +57,86 @@ private final class FocusDiagnosticClearProbe: @unchecked Sendable {
 /// validated by the source-introspection wiring tests + the internal-TestFlight behavioral test; here we
 /// assert every branch that ends in disallowed / alreadyActive / deferred and the marker + signal effects.
 final class HeadlessFocusFilterSwitchEngineTests: XCTestCase {
+    func testEntityResolutionPreservesRequestedIDsInEveryDefaultLibraryOrder() {
+        let filters = OnboardingProtectionLevel.allCases.map { $0.seededFilter() }
+        let balanced = OnboardingProtectionLevel.balanced.filterID
+        let extra = OnboardingProtectionLevel.comprehensive.filterID
+        for first in filters {
+            for second in filters where first.id != second.id {
+                let rest = filters.filter { $0.id != first.id && $0.id != second.id }
+                let library = FilterLibrary(filters: [first, second] + rest, activeFilterID: extra).normalized()
+                XCTAssertEqual(library.filters(for: [balanced]).map(\.name), ["Balanced"])
+                XCTAssertEqual(library.filters(for: [extra, "deleted", balanced, extra]).map(\.id),
+                               [extra, balanced, extra])
+                XCTAssertTrue(library.filters(for: ["deleted"]).isEmpty)
+            }
+        }
+    }
+
+    func testExplicitShortcutSurvivesOverlappingFocusEvenAfterMarkerConsumption() async throws {
+        let h = makeFocusSwitchEngineHarness()
+        defer { cleanupFocusSwitchHarness(h) }
+        let staged = try await stageFocusSwitchWarmArtifact(cacheDir: h.env.catalogCacheURL, containerDir: h.dir)
+        try seedFocusSwitchLibraryWithWarmTarget(h, token: staged.token, targetEnabled: ["source-a"])
+        let shortcut = await HeadlessFocusFilterSwitchEngine.performSwitch(toFilterID: "f2", env: h.env, source: .shortcut)
+        XCTAssertEqual(shortcut, .committed)
+        let marker = try XCTUnwrap(PendingFilterSwitchStore.current(in: h.defaults))
+        XCTAssertTrue(PendingFilterSwitchStore.clearIfMatches(marker, in: h.defaults, lockURL: h.env.pendingMarkerLockURL))
+        let focus = await HeadlessFocusFilterSwitchEngine.performSwitch(toFilterID: "f1", env: h.env)
+        XCTAssertEqual(focus, .disallowed)
+        XCTAssertNil(PendingFilterSwitchStore.current(in: h.defaults))
+        let library = try JSONDecoder().decode(FilterLibrary.self, from: Data(contentsOf: h.env.filterLibraryURL))
+        XCTAssertEqual(library.activeFilterID, "f2")
+        XCTAssertEqual(FilterArtifactStore(directoryURL: h.dir).loadArtifactPointer()?.token, staged.token)
+        let history = FocusSwitchDiagnostics.recent(in: h.defaults)
+        XCTAssertEqual(history.map(\.source), ["shortcut", "focus"])
+        XCTAssertEqual(history.map(\.reason), ["committed", "disallowed-coincident-focus"])
+        XCTAssertEqual(history.map(\.previousFilterID), ["f1", "f2"])
+        XCTAssertEqual(history.map(\.targetFilterID), ["f2", "f1"])
+        XCTAssertEqual(history.first?.configurationGeneration, library.configurationGeneration)
+        XCTAssertEqual(history.first?.requestedAt, marker.requestedAt)
+    }
+
+    func testShortcutWinsInEitherOrderAndLaterExplicitActionCanReplaceIt() async throws {
+        let h = makeFocusSwitchEngineHarness()
+        defer { cleanupFocusSwitchHarness(h) }
+        seedFocusSwitchConfiguration(h, isPaid: true)
+        seedFocusSwitchLibrary(h, active: "f1", ids: ["f1", "f2"])
+        typealias Engine = HeadlessFocusFilterSwitchEngine
+        let first = await Engine.performSwitch(toFilterID: "f2", env: h.env)
+        XCTAssertEqual(first, .deferred)
+        let already = await Engine.performSwitch(toFilterID: "f1", env: h.env, source: .shortcut)
+        XCTAssertEqual(already, .alreadyActive)
+        let focus = await Engine.performSwitch(toFilterID: "f2", env: h.env)
+        XCTAssertEqual(focus, .disallowed)
+        XCTAssertEqual(PendingFilterSwitchStore.current(in: h.defaults)?.targetFilterID, "f1")
+        let explicit = await Engine.performSwitch(toFilterID: "f2", env: h.env, source: .shortcut)
+        XCTAssertEqual(explicit, .deferred)
+        let redundant = await Engine.performSwitch(toFilterID: "f1", env: h.env)
+        XCTAssertEqual(redundant, .disallowed)
+        let marker = try XCTUnwrap(PendingFilterSwitchStore.current(in: h.defaults))
+        XCTAssertEqual(marker.targetFilterID, "f2")
+        let replay = h.env.forReplay(now: { marker.requestedAt }, supersededVeto: { false }, expectedMarker: marker)
+        let outcome = await Engine.performSwitch(toFilterID: "f2", env: replay)
+        XCTAssertEqual(outcome, .deferred)
+        XCTAssertEqual(FocusSwitchDiagnostics.last(in: h.defaults)?.source, "replay")
+        for seconds: TimeInterval in [-16, -15, -1, 0, 2, 14, 15, 60] {
+            XCTAssertEqual(Engine.coincidesWithShortcut(marker.requestedAt.addingTimeInterval(seconds),
+                lastShortcut: marker.requestedAt), abs(seconds) < 15)
+        }
+    }
+
+    func testRefusedShortcutCannotSuppressAFollowingFocus() async {
+        let h = makeFocusSwitchEngineHarness()
+        defer { cleanupFocusSwitchHarness(h) }
+        seedFocusSwitchConfiguration(h, isPaid: true)
+        seedFocusSwitchLibrary(h, active: "f1", ids: ["f1", "f2"])
+        let refused = await HeadlessFocusFilterSwitchEngine.performSwitch(toFilterID: "gone", env: h.env, source: .shortcut)
+        XCTAssertEqual(refused, .disallowed)
+        let focus = await HeadlessFocusFilterSwitchEngine.performSwitch(toFilterID: "f2", env: h.env)
+        XCTAssertEqual(focus, .deferred)
+    }
+
     func testSwitchFeedbackCarriesSavedEmojiWithoutChangingStoredIdentity() async throws {
         for refused in [false, true] {
             let feedback = FocusSwitchFeedbackSpy()

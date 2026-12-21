@@ -35,30 +35,11 @@ public enum TunnelSelfReconnectPolicy {
     /// attempt *store* is shared across reasons (a self-reconnect is one scarce
     /// process-restart resource regardless of trigger — two budgets would let a
     /// flapping network double the real restart rate).
-    public enum RestartReason: Equatable, Sendable {
+    public enum RestartReason: String, Codable, Equatable, Sendable {
         /// The sustained connectivity wedge (the original escalation).
         case wedge
         /// Device DNS requires fresh network resolver capture.
         case deviceDNSRecapture
-    }
-
-    /// The recovery owner's evidenced reason to request the shared restart resource.
-    public enum RecoveryRequirement: Equatable, Sendable {
-        /// Aggregate DNS health has established a sustained reconnect-worthy wedge.
-        case sustainedWedge(ProtectionConnectivityAssessment)
-        /// A Device DNS tier has established that its network resolver must be recaptured.
-        /// The caller must enforce tier admission, egress, and current lifecycle evidence.
-        case deviceDNSRecapture
-    }
-
-    /// The outcome of evaluating whether a tunnel self-reconnect may proceed.
-    public enum Decision: Equatable, Sendable {
-        /// Restart now (and record `now` in the persisted attempt history).
-        case reconnect
-        /// Reconnect-worthy, but suppressed by the cooldown/cap — notify only.
-        case throttled
-        /// Not a self-reconnect situation.
-        case noAction
     }
 
     /// Attempt timestamps trimmed to the active window — the value the caller
@@ -73,87 +54,28 @@ public enum TunnelSelfReconnectPolicy {
             .filter { now.timeIntervalSince($0) < attemptWindow }
     }
 
-    /// Preserves aggregate-health admission for existing callers before applying shared restart limits.
-    public static func decision(
-        assessment: ProtectionConnectivityAssessment,
-        protectionEnabled: Bool,
-        onDemandEnabled: Bool,
-        recentReconnectTimes: [Date],
-        reason: RestartReason = .wedge,
-        lastCommittedReconnectAt: Date? = nil,
-        now: Date = Date()
-    ) -> Decision {
-        // Only the genuine wedge — not `.dnsSlow` (also `.reconnect`, but working)
-        // and not an active device-DNS fallback (DNS is still flowing).
-        guard assessment.severity == .needsReconnect,
-              assessment.primaryAction == .reconnect
-        else {
-            return .noAction
-        }
-
-        let requirement: RecoveryRequirement = reason == .deviceDNSRecapture
-            ? .deviceDNSRecapture
-            : .sustainedWedge(assessment)
-        return decision(
-            requirement: requirement,
-            protectionEnabled: protectionEnabled,
-            onDemandEnabled: onDemandEnabled,
-            recentReconnectTimes: recentReconnectTimes,
-            lastCommittedReconnectAt: lastCommittedReconnectAt,
-            now: now
-        )
+    /// Shared by the recovery tree, timer and final admission. Zero remaining takes
+    /// precedence over a simultaneous cooldown, even if the last attempt was just made.
+    public struct Budget: Codable, Equatable, Sendable {
+        /// Uncredited slots still available in this rolling window.
+        public let remaining: Int
+        /// Earliest time at which fresh evidence can authorize another automatic attempt.
+        public let retryAt: Date?
     }
 
-    /// Admits an evidenced requirement after checking recovery intent and shared restart limits.
-    /// `lastCommittedReconnectAt` retains cooldown after productive credit removes an attempt from the cap store.
-    public static func decision(
-        requirement: RecoveryRequirement,
-        protectionEnabled: Bool,
-        onDemandEnabled: Bool,
-        recentReconnectTimes: [Date],
-        lastCommittedReconnectAt: Date? = nil,
-        now: Date = Date()
-    ) -> Decision {
-        let ceiling: Int
-        switch requirement {
-        case .sustainedWedge(let assessment):
-            guard assessment.severity == .needsReconnect,
-                  assessment.primaryAction == .reconnect
-            else {
-                return .noAction
-            }
-            ceiling = maxAttemptsPerWindow
-        case .deviceDNSRecapture:
-            // DNS tiers own their evidence (docs/architecture/dns-tiers.md). A
-            // rescue by another tier says nothing about the failed Device DNS tier.
-            ceiling = maxDeviceDNSRecaptureAttemptsPerWindow
+    /// Compute the first instant satisfying BOTH the shared cooldown and the reason's cap.
+    public static func budget(for reason: RestartReason, recentReconnectTimes: [Date],
+                              lastCommittedReconnectAt: Date?, now: Date) -> Budget {
+        let limit = reason == .deviceDNSRecapture ? maxDeviceDNSRecaptureAttemptsPerWindow : maxAttemptsPerWindow
+        let recent = prunedAttemptTimes(recentReconnectTimes, now: now).sorted()
+        var eligible = now
+        if let latest = [recent.last, lastCommittedReconnectAt.map { min($0, now) }].compactMap({ $0 }).max() {
+            eligible = max(eligible, latest.addingTimeInterval(cooldown))
         }
-
-        // A self-cancel only recovers if Connect-On-Demand is actually armed to
-        // bring the tunnel back. Protection being marked enabled is necessary but
-        // not sufficient: the app persists `protectionEnabled = true` even when
-        // arming on-demand fails (a transient `saveToPreferences` error), so we
-        // additionally require a confirmed on-demand signal. Without it, restarting
-        // would strand the user offline with no automatic recovery.
-        guard protectionEnabled, onDemandEnabled else {
-            return .noAction
+        // Switching from the higher Device limit may require more than one expiry.
+        if recent.count >= limit {
+            eligible = max(eligible, recent[recent.count - limit].addingTimeInterval(attemptWindow))
         }
-
-        let recent = prunedAttemptTimes(recentReconnectTimes, now: now)
-
-        // Productive credit can remove an attempt from the cap store, but cannot
-        // erase the time of the actual process restart. Normalize a future marker
-        // the same way as persisted attempts so a clock regression fails closed.
-        let committedAt = lastCommittedReconnectAt.map { min($0, now) }
-        let latest = [recent.max(), committedAt].compactMap { $0 }.max()
-        if let latest, now.timeIntervalSince(latest) < cooldown {
-            return .throttled
-        }
-
-        if recent.count >= ceiling {
-            return .throttled
-        }
-
-        return .reconnect
+        return Budget(remaining: max(0, limit - recent.count), retryAt: eligible > now ? eligible : nil)
     }
 }

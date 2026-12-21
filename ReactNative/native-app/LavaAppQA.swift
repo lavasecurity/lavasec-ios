@@ -18,6 +18,7 @@ private struct PhoneQAEntry: Identifiable {
     let symbol: String
     var disabled = false
     var destructive = false
+    var switchValue: Bool?
     let action: () -> Void
 }
 
@@ -134,6 +135,26 @@ final class LavaQASession: ObservableObject {
                 UIPasteboard.general.string = domain; copiedDomain = domain
             }
         }))
+        #if LAVA_QA_TOOLS
+        if QADailyLogs.isQABundle {
+            let logs = QADailyLogs.shared
+            result.insert(PhoneQASection(title: "Daily Full logs", entries: [
+                PhoneQAEntry(id: "daily-full-logs", title: "Auto-send Full logs daily",
+                    explanation: logs.status, symbol: "clock", switchValue: logs.enabled) { [weak self] in
+                    guard let self else { return }
+                    if logs.enabled { logs.turnOff(); self.changed(); return }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.current else { return }
+                        do { try await LavaAppBridge.shared.authorize(.appSettings, "Share daily Full logs") } catch { return }
+                        guard self.current, LavaAppBridge.shared.canReadPresentation(.appSettings) else { return }
+                        logs.confirmEnable { [weak self] in
+                            self?.current == true && LavaAppBridge.shared.canReadPresentation(.appSettings)
+                        }
+                    }
+                }
+            ]), at: 0)
+        }
+        #endif
         return result.compactMap { section in
             let entries = section.entries.filter { matches(section.title, $0.title, $0.explanation, $0.id) }
             return entries.isEmpty ? nil : PhoneQASection(title: section.title, entries: entries)
@@ -182,9 +203,13 @@ final class LavaQASession: ObservableObject {
             "probeSuffix": viewModel.qaProbeSuffixDraft, "canaryIP": viewModel.leakCanaryResolverIPDraft,
             "hasResult": viewModel.adminQAStatusMessage != nil,
             "sections": sections.map { section in ["title": section.title.lavaLocalized,
-                "rows": section.entries.map { entry in ["id": entry.id, "title": entry.title.lavaLocalized,
-                    "subtitle": entry.explanation.lavaLocalized, "icon": entry.symbol,
-                    "disabled": entry.disabled, "destructive": entry.destructive] }] }]
+                "rows": section.entries.map { entry -> [String: Any] in
+                    var row: [String: Any] = ["id": entry.id, "title": entry.title.lavaLocalized,
+                        "subtitle": entry.explanation.lavaLocalized, "icon": entry.symbol,
+                        "disabled": entry.disabled, "destructive": entry.destructive]
+                    row["switchValue"] = entry.switchValue
+                    return row
+                }] }]
         if showingResult {
             projection["detail"] = ["id": detailID.uuidString, "kind": "result", "title": "QA result".lavaLocalized,
                 "message": viewModel.adminQAStatusMessage ?? "No result yet.".lavaLocalized]
@@ -219,6 +244,9 @@ final class LavaQASession: ObservableObject {
         case "search": search = input["value"] as? String ?? ""
         case "row":
             guard let id = input["row"] as? String, let entry = sections.flatMap(\.entries).first(where: { $0.id == id }), !entry.disabled else { return }
+            if let currentValue = entry.switchValue {
+                guard let desired = input["value"] as? Bool, desired != currentValue else { return }
+            }
             detailID = UUID(); entry.action()
         case "result": showingResult = true; detailID = UUID()
         case "detail.close": dismissDetail(back: false)

@@ -71,11 +71,11 @@ test('revocation discards private route state while keeping its owning navigatio
 test('the shared DNS editor preserves an all-off draft through routine read revocation',()=>{
   let editor!:ReturnType<typeof useDNSEditor>;
   function Body(){editor=useDNSEditor();return <Text>{editor.draft.tiers[0]?.primary??'empty'}</Text>;}
-  const live={backgroundPrivacyCoverRequired:false,session:initialSession(),account:{status:'Connected'},security:{unavailable:false,readRevision:1,sourceRevision:'source-1',ownerRevision:'owner-1',displayClearRevision:'clear-1'}} as unknown as AppSnapshot;
+  const live={backgroundPrivacyCoverRequired:false,session:initialSession(),security:{unavailable:false,readRevision:1,sourceRevision:'source-1',ownerRevision:'owner-1',displayClearRevision:'clear-1'}} as unknown as AppSnapshot;
   const app={};const view=(snapshot:AppSnapshot)=><ReviewContext.Provider value={{app,live:snapshot} as ReviewState}><Body/></ReviewContext.Provider>;
   const screen=render(view(live));
   act(()=>editor.setDraft({context:'owner',tiers:[{id:'private',name:'Private resolver',primary:'private-resolver.example',secondary:'',transport:'DoH',metadata:''}]}));
-  screen.rerender(view({...live,account:{...live.account,status:'Refreshing'},session:{...live.session,passcode:!live.session.passcode},security:{...live.security,readRevision:2,sourceRevision:'source-2',displayClearRevision:'clear-2'}}));
+  screen.rerender(view({...live,session:{...live.session,passcode:!live.session.passcode},security:{...live.security,readRevision:2,sourceRevision:'source-2',displayClearRevision:'clear-2'}}));
   expect(screen.getByText('private-resolver.example')).toBeTruthy();
 });
 

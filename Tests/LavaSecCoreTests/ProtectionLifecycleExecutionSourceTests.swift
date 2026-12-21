@@ -16,6 +16,19 @@ final class ProtectionLifecycleExecutionSourceTests: XCTestCase {
         XCTAssertTrue(adapter.contains("return { UIApplication.shared.endBackgroundTask(identifier) }"))
     }
 
+    func testBothPairWritesRequireBackgroundTimeBeforeTheirSharedLock() throws {
+        let source = try readSource(.appViewModelPersistence)
+        let writers = source.components(separatedBy: "try writeSharedStateLoggingFenceTrip {")
+        XCTAssertEqual(writers.count, 3)
+        for writer in writers.prefix(2) {
+            XCTAssertTrue(sourceContainsInOrder(["try ProtectionLifecycleExecution.beginSharedWrite()",
+                "defer { endWrite() }", "syncActiveFilterFromConfiguration()"], in: writer))
+        }
+        XCTAssertTrue(sourceContainsInOrder(["try ProtectionLifecycleExecution.beginSharedWrite()",
+            "try SharedFilterStatePersistence.writeConfigurationAndLibrary(",
+            "try await persistPreparedSnapshotArtifacts("], in: source))
+    }
+
     func testDirectRestartAlsoObtainsExecutionTimeBeforeTakingItsRawFence() throws {
         let service = try readSource(.lavaProtectionCommandService)
         let restart = try sourceBlock(in: service,

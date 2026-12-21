@@ -359,8 +359,12 @@ public struct LavaStateSnapshot: Codable, Equatable, Sendable {
 
 /// A count-bounded network activity history that coalesces duplicate appends.
 public struct NetworkActivityLog: Codable, Equatable, Sendable {
-    /// The default maximum number of entries retained by a log.
-    public static let defaultMaximumEntryCount = 300
+    /// The default maximum number of entries retained by a log. Retention is the seven-day window;
+    /// this is only a safety ceiling for the app's in-memory replay. The tunnel never loads the log:
+    /// it appends one journal line per event, and the journal's byte-bounded generations bound
+    /// what any replay can contain (see `NetworkActivityLogPersistence`). A count cap of 300, and
+    /// then 1,000, cut 2.3.1 RC11 QA exports off within a day of a roaming phone's status churn.
+    public static let defaultMaximumEntryCount = 50_000
     /// The default duplicate-coalescing (roll-up) window in seconds. Deliberately LARGER than the
     /// device-DNS fallback recovery smoke-probe cadence (`DeviceDNSFallbackPolicy
     /// .fallbackRecoverySmokeProbeInterval`, 30s) plus iOS wake/timer slop: a sustained recovery
@@ -399,6 +403,44 @@ public struct NetworkActivityLog: Codable, Equatable, Sendable {
         self.duplicateCoalescingWindow = max(0, duplicateCoalescingWindow)
         self.entries = entries.sorted { $0.timestamp > $1.timestamp }
         trimToMaximumEntryCount()
+    }
+
+    /// Adopts entries the caller already holds newest-first, preserving their tie order.
+    private init(sortedNewestFirst entries: [NetworkActivityLogEntry], maximumEntryCount: Int,
+                 duplicateCoalescingWindow: TimeInterval) {
+        self.maximumEntryCount = max(1, maximumEntryCount)
+        self.duplicateCoalescingWindow = max(0, duplicateCoalescingWindow)
+        self.entries = entries
+        trimToMaximumEntryCount()
+    }
+
+    /// Rebuilds a log by applying `occurrences` in append order on top of `seed`. While the log is
+    /// under its entry cap this equals calling ``append(_:)`` once per occurrence, but it works
+    /// oldest-first, so a week of journal lines replays in near-linear time instead of shifting
+    /// the whole newest-first array for every line. The cap is applied once, at the end.
+    /// - pinned: NetworkActivityLogTests.testReplayMatchesSequentialAppend
+    public static func replaying(_ occurrences: [NetworkActivityLogEntry],
+                                 onto seed: NetworkActivityLog = NetworkActivityLog()) -> NetworkActivityLog {
+        var ascending = Array(seed.entries.reversed())
+        let window = seed.duplicateCoalescingWindow
+        for entry in occurrences {
+            var target: Int?
+            var index = ascending.count
+            // Newest-first `append` takes the FIRST match; oldest-first that is the LAST match.
+            while index > 0 {
+                index -= 1
+                let existing = ascending[index]
+                if existing.timestamp < entry.timestamp.addingTimeInterval(-window) { break }
+                if Self.rollsUp(entry, into: existing, window: window) { target = index; break }
+            }
+            let inserted = target.map { ascending.remove(at: $0).rollingUp(with: entry) } ?? entry
+            // Mirror `insertKeepingNewestFirst`: an entry lands before equal timestamps oldest-first.
+            var position = ascending.count
+            while position > 0, ascending[position - 1].timestamp >= inserted.timestamp { position -= 1 }
+            ascending.insert(inserted, at: position)
+        }
+        return NetworkActivityLog(sortedNewestFirst: ascending.reversed(),
+                                  maximumEntryCount: seed.maximumEntryCount, duplicateCoalescingWindow: window)
     }
 
     /// Decodes entries using the current capacity and coalescing defaults.
@@ -513,9 +555,20 @@ public struct NetworkActivityLog: Codable, Equatable, Sendable {
     /// The index of the recent entry a new occurrence should roll up into — same event AND Lava state,
     /// within the (rolling) coalescing window of that entry's latest occurrence — or nil to insert
     /// fresh. Roll-up keeps at most one entry per (event, state) inside the window, so the first match
-    /// is the running rolled-up entry.
+    /// is the running rolled-up entry. Entries are newest-first, so the scan stops at the first entry
+    /// older than the window: nothing beyond it can match.
     private func indexOfRollUpTarget(for entry: NetworkActivityLogEntry) -> Int? {
-        entries.firstIndex { existing in
+        let oldest = entry.timestamp.addingTimeInterval(-duplicateCoalescingWindow)
+        for (index, existing) in entries.enumerated() {
+            if existing.timestamp < oldest { return nil }
+            if Self.rollsUp(entry, into: existing, window: duplicateCoalescingWindow) { return index }
+        }
+        return nil
+    }
+
+    /// The roll-up rule shared by ``append(_:)`` and ``replaying(_:onto:)``.
+    private static func rollsUp(_ entry: NetworkActivityLogEntry, into existing: NetworkActivityLogEntry,
+                                window duplicateCoalescingWindow: TimeInterval) -> Bool {
             existing.event == entry.event
                 && existing.lavaState == entry.lavaState
                 && abs(entry.timestamp.timeIntervalSince(existing.timestamp)) <= duplicateCoalescingWindow
@@ -534,7 +587,6 @@ public struct NetworkActivityLog: Codable, Equatable, Sendable {
                 // window. Past that the occurrence starts a fresh entry and the old aggregate ages out
                 // through `pruneExpired` rather than being revived (Codex, #368).
                 && entry.timestamp.timeIntervalSince(existing.firstOccurrenceTimestamp) <= Self.retentionWindow
-        }
     }
 
     private mutating func trimToMaximumEntryCount() {
@@ -545,25 +597,174 @@ public struct NetworkActivityLog: Codable, Equatable, Sendable {
 }
 
 /// Loads, saves, and coordinates locked mutations of persisted network activity.
+///
+/// Storage is sliced by the UTC day of each row's FIRST occurrence, the field `pruneExpired` keys
+/// retention on, so retention never needs the tunnel to decode history:
+/// - `network-activity-log.YYYYMMDD.jsonl` is that day's journal, one raw occurrence per line,
+///   appended with `O_APPEND`.
+/// - `network-activity-log.YYYYMMDD.json` is a compacted snapshot slice of rolled-up rows.
+/// - `network-activity-log.json` is the pre-journal file. It loads as a snapshot; the writer prunes
+///   it with each daily sweep and the app's first compaction rewrites it into slices.
+///
+/// Writers encode one line per event however much history is retained (`INV-MEM-1`). Creating a
+/// day file sweeps every day whose whole day is past the seven-day cutoff, by file name only, so
+/// nothing inside the window is lost and, even if the app is never opened, a row outlives the
+/// window by less than a day. Readers seed from the slices, replay journal lines through the value
+/// type's roll-up rules, prune precisely, and compact back into slices.
+/// - pinned: NetworkActivityLogTests.testJournalAppendNeverRewritesHistory
+/// - pinned: NetworkActivityLogTests.testWriterRetiresOnlyFullyExpiredDaysWithoutTheApp
 public enum NetworkActivityLogPersistence {
-    /// Loads a log, returning an empty log when no valid file is available.
-    public static func load(from url: URL) -> NetworkActivityLog {
-        guard let data = try? Data(contentsOf: url),
-              let log = try? makeJSONDecoder().decode(NetworkActivityLog.self, from: data)
-        else {
-            return NetworkActivityLog()
-        }
+    /// Bound on one day's journal. A runaway day stops recording rather than growing storage;
+    /// a roaming QA phone wrote well under 2 MB of raw lines per day on 2.3.1 RC11.
+    public static let journalDayByteLimit: Int = 8 * 1024 * 1024
+    /// A read compacts once the journal holds this many lines, keeping the slices authoritative.
+    static let compactionLineThreshold = 500
 
-        return log
+    private enum DayFileKind { case snapshot, journal }
+
+    private struct DayFile {
+        let url: URL
+        let day: Date
+        let kind: DayFileKind
     }
 
-    /// Saves the log atomically at `url`.
+    private static var utcCalendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        return calendar
+    }
+
+    private static func dayFileURL(for url: URL, day date: Date, kind: DayFileKind) -> URL {
+        let parts = utcCalendar.dateComponents([.year, .month, .day], from: date)
+        let stamp = String(format: "%04d%02d%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+        let name = url.deletingPathExtension().lastPathComponent + "." + stamp
+            + (kind == .journal ? ".jsonl" : ".json")
+        return url.deletingLastPathComponent().appendingPathComponent(name)
+    }
+
+    /// Day files for `url`, oldest day first; within a day the snapshot slice precedes the journal.
+    private static func dayFiles(for url: URL) -> [DayFile] {
+        let directory = url.deletingLastPathComponent()
+        let prefix = url.deletingPathExtension().lastPathComponent + "."
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return [] }
+        let calendar = utcCalendar
+        return names.compactMap { name -> DayFile? in
+            guard name.hasPrefix(prefix) else { return nil }
+            let rest = name.dropFirst(prefix.count)
+            let kind: DayFileKind
+            if rest.hasSuffix(".jsonl") { kind = .journal } else if rest.hasSuffix(".json") { kind = .snapshot } else {
+                return nil
+            }
+            let stamp = rest.prefix { $0 != "." }
+            guard stamp.count == 8, stamp.allSatisfy(\.isNumber),
+                  rest.dropFirst(8) == (kind == .journal ? ".jsonl" : ".json"),
+                  let year = Int(stamp.prefix(4)), let month = Int(stamp.dropFirst(4).prefix(2)),
+                  let day = Int(stamp.suffix(2)),
+                  let start = calendar.date(from: DateComponents(year: year, month: month, day: day))
+            else { return nil }
+            return DayFile(url: directory.appendingPathComponent(name), day: start, kind: kind)
+        }
+        .sorted { ($0.day, $0.kind == .snapshot ? 0 : 1) < ($1.day, $1.kind == .snapshot ? 0 : 1) }
+    }
+
+    /// Decoded snapshot slices keyed by path, size and modification date. Slices change only when
+    /// the app compacts, so a refresh re-decodes the journal but not a week of compacted rows.
+    public final class SliceCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var slices: [String: (size: Int, modified: Date, rows: [NetworkActivityLogEntry])] = [:]
+
+        /// An empty cache. The app keeps one for the life of its view model.
+        public init() {}
+
+        fileprivate func rows(at url: URL, decode: (Data) -> [NetworkActivityLogEntry]) -> [NetworkActivityLogEntry] {
+            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let size = (attributes?[.size] as? NSNumber)?.intValue ?? -1
+            let modified = attributes?[.modificationDate] as? Date ?? .distantPast
+            if let hit = lock.withLock({ slices[url.path] }), hit.size == size, hit.modified == modified {
+                return hit.rows
+            }
+            // Cache only a successful read: a transient failure must not hide the slice until it changes.
+            guard let data = try? Data(contentsOf: url) else { return [] }
+            let rows = decode(data)
+            lock.withLock { slices[url.path] = (size, modified, rows) }
+            return rows
+        }
+
+        fileprivate func retain(_ paths: Set<String>) {
+            lock.withLock { slices = slices.filter { paths.contains($0.key) } }
+        }
+    }
+
+    /// Loads slices and journal, returning an empty log when nothing valid is available.
+    public static func load(from url: URL, cache: SliceCache? = nil) -> NetworkActivityLog {
+        replay(at: url, cache: cache).log
+    }
+
+    /// Seeds from the pre-journal file and every snapshot slice, then replays journal lines in day
+    /// order. A damaged file or line is skipped: a torn write cannot hide the lines around it.
+    private static func replay(at url: URL, cache: SliceCache?) -> (log: NetworkActivityLog, journalLines: Int, legacy: Bool) {
+        let decoder = makeJSONDecoder()
+        let decodeRows: (Data) -> [NetworkActivityLogEntry] = {
+            (try? decoder.decode(NetworkActivityLog.self, from: $0))?.entries ?? []
+        }
+        let legacy = try? Data(contentsOf: url)
+        var rows = legacy.map(decodeRows) ?? []
+        var occurrences: [NetworkActivityLogEntry] = []
+        let files = dayFiles(for: url)
+        for file in files {
+            switch file.kind {
+            case .snapshot:
+                rows += cache?.rows(at: file.url, decode: decodeRows)
+                    ?? (try? Data(contentsOf: file.url)).map(decodeRows) ?? []
+            case .journal:
+                guard let data = try? Data(contentsOf: file.url) else { continue }
+                for line in data.split(separator: UInt8(ascii: "\n")) where !line.isEmpty {
+                    if let entry = try? decoder.decode(NetworkActivityLogEntry.self, from: Data(line)) {
+                        occurrences.append(entry)
+                    }
+                }
+            }
+        }
+        cache?.retain(Set(files.filter { $0.kind == .snapshot }.map(\.url.path)))
+        // Compacted rows are already rolled up and never merge with each other; only raw journal
+        // occurrences roll up, onto those rows, as they did when first appended.
+        let log = NetworkActivityLog.replaying(occurrences, onto: NetworkActivityLog(entries: rows))
+        return (log, occurrences.count, legacy != nil)
+    }
+
+    /// Replaces all stored activity with `log`: one snapshot slice per first-occurrence day.
     public static func save(_ log: NetworkActivityLog, to url: URL) throws {
         let directoryURL = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
 
-        let data = try makeJSONEncoder().encode(log)
-        try data.write(to: url, options: [.atomic])
+        let encoder = makeJSONEncoder()
+        let calendar = utcCalendar
+        let byDay = Dictionary(grouping: log.entries) { calendar.startOfDay(for: $0.firstOccurrenceTimestamp) }
+        var written = Set<URL>()
+        for (day, entries) in byDay {
+            let slice = dayFileURL(for: url, day: day, kind: .snapshot)
+            try encoder.encode(NetworkActivityLog(entries: entries)).write(to: slice, options: [.atomic])
+            written.insert(slice.standardizedFileURL)
+        }
+        // The slices now hold every row and journal line. Removing the rest second means a crash in
+        // between can only double-count, never lose, an occurrence.
+        for file in dayFiles(for: url) where !written.contains(file.url.standardizedFileURL) {
+            try? FileManager.default.removeItem(at: file.url)
+        }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// An opaque revision for the app's `FileModificationReadGate`, which compares for equality:
+    /// the newest modification date plus the total stored bytes, in seconds. Every append grows the
+    /// total, so a write is never masked by a clock that stepped backward. Nil when nothing is stored.
+    public static func modificationDate(at url: URL) -> Date? {
+        let stats = ([url] + dayFiles(for: url).map(\.url)).compactMap { file -> (Date, Int)? in
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+                  let modified = attributes[.modificationDate] as? Date else { return nil }
+            return (modified, (attributes[.size] as? NSNumber)?.intValue ?? 0)
+        }
+        guard let newest = stats.map(\.0).max() else { return nil }
+        return newest.addingTimeInterval(TimeInterval(stats.reduce(0) { $0 + $1.1 }))
     }
 
     /// Longest a non-blocking writer retries a contended lock before dropping the write
@@ -580,20 +781,13 @@ public enum NetworkActivityLogPersistence {
     /// lock while suspended, the tunnel uses `tryAppend` and still can't wedge DNS (CON-1).
     public static func append(_ entry: NetworkActivityLogEntry, to url: URL) {
         withExclusiveFileLock(for: url) {
-            var log = load(from: url)
-            // Retention is enforced HERE with the trusted wall clock (`append` itself does no age-prune;
-            // #370), by two mechanisms that together guarantee every entry after the write is in-window:
-            //   1. prune the existing log FIRST, so expired/future rows free their slots before the
-            //      append's count cap could evict a live incoming event instead (Codex, #370); and
-            //   2. GATE the append on `isRetainable`, so a stale/future incoming is neither inserted nor
-            //      rolled into a live matching row (which would drag that row's first occurrence out of
-            //      the window and lose it to the prune). A gated incoming is one the prune would drop.
+            // GATE on `isRetainable` with the trusted wall clock, so a stale/future incoming never
+            // enters the journal to be rolled into a live row on replay (Codex, #370). Expired rows
+            // are pruned on read, where the app compacts, not on every write.
             let now = Date()
-            log.pruneExpired(now: now)
             if NetworkActivityLog.isRetainable(entry, now: now) {
-                log.append(entry)
+                appendJournalLine(entry, to: url, now: now)
             }
-            try? save(log, to: url)
         }
     }
 
@@ -603,65 +797,120 @@ public enum NetworkActivityLogPersistence {
     /// a blocking acquire could wedge every DNS query if iOS suspended the app
     /// mid-critical-section. A dropped diagnostic entry is acceptable — nothing in the
     /// fail-closed/recovery path reads this file. Returns whether the entry was actually WRITTEN —
-    /// `false` on a contention drop OR when the incoming is retention-gated (stale/future); `true` only
-    /// when it was appended and saved. (The sole caller discards the result; both non-writes report
-    /// `false`, consistent with the "was it written" contract.)
+    /// `false` on a contention drop, a retention-gated (stale/future) incoming or a failed write.
+    /// The tunnel encodes one line and never reads the log back.
     @discardableResult
     public static func tryAppend(_ entry: NetworkActivityLogEntry, to url: URL) -> Bool {
         var appended = false
         let lockAcquired = withBoundedExclusiveFileLock(for: url) {
-            var log = load(from: url)
-            // Same trusted-wall-clock retention as `append` (see there): prune the existing log first,
-            // then gate the incoming on `isRetainable` so a stale/future tunnel event can't enter or
-            // poison a live roll-up. Cheap on the tunnel hot path — a filter over the <=300-entry bounded
-            // log under the lock already held.
             let now = Date()
-            log.pruneExpired(now: now)
             if NetworkActivityLog.isRetainable(entry, now: now) {
-                log.append(entry)
-                appended = true
+                appended = appendJournalLine(entry, to: url, now: now)
             }
-            try? save(log, to: url)
         }
-        // Keep the documented contract honest: a retention-gated incoming still runs (prune + save)
-        // under the lock, so `lockAcquired` alone would report a write that never happened.
         return lockAcquired && appended
     }
 
-    /// Removes the persisted log while holding its exclusive file lock.
+    /// Writes one compact JSON line to the journal of the entry's first-occurrence day under the
+    /// caller's lock. Creating a day file first sweeps expired days.
+    @discardableResult
+    private static func appendJournalLine(_ entry: NetworkActivityLogEntry, to url: URL, now: Date) -> Bool {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard var line = try? encoder.encode(entry) else { return false }
+        line.append(UInt8(ascii: "\n"))
+        let journal = dayFileURL(for: url, day: entry.firstOccurrenceTimestamp, kind: .journal)
+        try? FileManager.default.createDirectory(at: journal.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        var info = stat()
+        let exists = stat(journal.path, &info) == 0
+        if exists {
+            guard Int(info.st_size) + line.count <= journalDayByteLimit else { return false }
+        } else {
+            retireExpiredDays(for: url, now: now)
+        }
+        // Read access lets the torn-tail check below inspect the last byte; writes still only append.
+        let descriptor = open(journal.path, O_RDWR | O_APPEND | O_CREAT, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        // A torn earlier write must not swallow this line: start on a fresh line if the file does not
+        // end with one. Replay skips the fragment and keeps this event.
+        var last: UInt8 = UInt8(ascii: "\n")
+        if exists, info.st_size > 0, pread(descriptor, &last, 1, info.st_size - 1) == 1, last != UInt8(ascii: "\n") {
+            line.insert(UInt8(ascii: "\n"), at: 0)
+        }
+        return line.withUnsafeBytes { buffer in
+            var offset = 0
+            while offset < buffer.count {
+                let written = write(descriptor, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
+                if written > 0 { offset += written; continue }
+                if written < 0, errno == EINTR { continue }
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Deletes slices and journal days whose whole UTC day is older than the retention cutoff, or
+    /// that start in the future after a clock correction, using only file names, so nothing still
+    /// inside the window is lost. Precise per-row pruning
+    /// happens on read. The pre-journal file holds at most the old 1,000-row cap, so it is pruned
+    /// and rewritten here, once per sweep rather than on every write as before.
+    private static func retireExpiredDays(for url: URL, now: Date) {
+        let cutoff = now.addingTimeInterval(-NetworkActivityLog.retentionWindow)
+        // A day that starts past the write gate's future tolerance was recorded under a clock that
+        // ran ahead and has since been corrected; `isRetainable` would reject every row in it.
+        let futureBound = now.addingTimeInterval(NetworkActivityLog.futureTimestampTolerance)
+        for file in dayFiles(for: url) where file.day.addingTimeInterval(86_400) <= cutoff || file.day > futureBound {
+            try? FileManager.default.removeItem(at: file.url)
+        }
+        guard let data = try? Data(contentsOf: url) else { return }
+        var legacy = (try? makeJSONDecoder().decode(NetworkActivityLog.self, from: data)) ?? NetworkActivityLog()
+        legacy.pruneExpired(now: now)
+        if legacy.entries.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+        } else if let pruned = try? makeJSONEncoder().encode(legacy), pruned != data {
+            try? pruned.write(to: url, options: [.atomic])
+        }
+    }
+
+    /// Removes every stored file while holding the exclusive file lock.
     public static func clear(at url: URL) {
         withExclusiveFileLock(for: url) {
             try? FileManager.default.removeItem(at: url)
+            for file in dayFiles(for: url) { try? FileManager.default.removeItem(at: file.url) }
         }
     }
 
-    /// Prunes entries older than the retention window from the persisted file,
-    /// under the same exclusive lock the tunnel uses to append — so the on-disk
-    /// log honors the 7-day cap even on an idle device, without racing a write.
+    /// Prunes entries older than the retention window and compacts the journal into the snapshot,
+    /// under the same exclusive lock writers use, so the on-disk log honors the 7-day window even on
+    /// an idle device without racing a write.
     public static func pruneExpired(at url: URL, now: Date = Date()) {
         withExclusiveFileLock(for: url) {
-            var log = load(from: url)
-            if log.pruneExpired(now: now) {
-                try? save(log, to: url)
-            }
+            _ = prunedCompacting(at: url, now: now, cache: nil)
         }
     }
 
-    /// Prunes expired entries and returns the resulting log together with the
-    /// file's modification date, captured under the same exclusive lock. Reading
-    /// the contents and the mtime atomically prevents a concurrent tunnel append
-    /// (landing between a separate load and mtime read) from being silently
-    /// recorded as already-read by the caller's read gate.
-    public static func loadPruned(at url: URL, now: Date = Date()) -> (log: NetworkActivityLog, modifiedAt: Date?) {
+    /// Prunes, compacts when needed, and returns the resulting log together with the latest
+    /// modification date, captured under the same exclusive lock. Reading the contents and the
+    /// mtime atomically prevents a concurrent tunnel append (landing between a separate load and
+    /// mtime read) from being silently recorded as already-read by the caller's read gate.
+    public static func loadPruned(at url: URL, now: Date = Date(),
+                                  cache: SliceCache? = nil) -> (log: NetworkActivityLog, modifiedAt: Date?) {
         withExclusiveFileLock(for: url) {
-            var log = load(from: url)
-            if log.pruneExpired(now: now) {
-                try? save(log, to: url)
-            }
-            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-            let modifiedAt = attributes?[.modificationDate] as? Date
-            return (log, modifiedAt)
+            let log = prunedCompacting(at: url, now: now, cache: cache)
+            return (log, modificationDate(at: url))
         }
+    }
+
+    private static func prunedCompacting(at url: URL, now: Date, cache: SliceCache?) -> NetworkActivityLog {
+        let replayed = replay(at: url, cache: cache)
+        var log = replayed.log
+        let pruned = log.pruneExpired(now: now)
+        if pruned || replayed.legacy || replayed.journalLines >= compactionLineThreshold {
+            try? save(log, to: url)
+        }
+        return log
     }
 
     /// Creates the decoder used for persisted network activity.

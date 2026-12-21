@@ -1,19 +1,11 @@
 import XCTest
 
 final class ReactNativeSnapshotSourceTests: XCTestCase {
-    func testBackupEnablementUsesNativeCapabilitiesAndPreservesUnknownValue() throws {
+    func testFilePickerReturnsToTheAuthorizedRuntimeBeforePresentation() throws {
         let source = try readSource(.reactNativeAppBridge)
-        XCTAssertTrue(source.contains("let backupEnablement = m.backup.enablementPresentation("))
-        XCTAssertTrue(source.contains("isSetupOrRestorePresented: flow.map { [\"backupSetup\", \"backupRestore\"].contains($0.name) } ?? false"))
-        let backup = try sourceBlock(in: source, startingAt: "\"backup\": [\"enablement\": [",
-                                    endingBefore: "], \"configured\":")
-        XCTAssertTrue(backup.contains("\"state\": backupEnablement.state.rawValue"))
-        XCTAssertTrue(backup.contains("\"value\": backupEnablement.value as Any? ?? NSNull()"))
-        for capability in ["canEnable", "canDisable", "canBackUp", "canRestore", "canChangeAutomatic", "canRetryDeletion"] {
-            XCTAssertTrue(backup.contains("\"\(capability)\": backupEnablement.\(capability)"), capability)
-        }
-        XCTAssertFalse(backup.contains("isEncryptedBackupConfigured"))
-        XCTAssertFalse(backup.contains("isAutomaticBackupEnabled"))
+        XCTAssertTrue(sourceContainsInOrder(["try await model.backup.chooseFile()", "try requireCurrentRuntime()",
+            "try await authorize(.appSettings", "canReadPresentation(.appSettings)", "backupFile: file"], in: source))
+        XCTAssertFalse(source.contains("backupEnablement"))
     }
 
     func testFilterCountsReadEachSavedFilterInsteadOfTheOpenEditor() throws {

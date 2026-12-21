@@ -10,7 +10,6 @@ const targetPolicy = new Map([
     {
       productType: "com.apple.product-type.application",
       packageProducts: [
-        "GoogleSignIn",
         "LavaSecAppServices",
         "LavaSecDNS",
         "LavaSecFilterPipeline",
@@ -133,11 +132,6 @@ const forbiddenObjectKinds = new Set([
   "PBXLegacyTarget",
   "PBXShellScriptBuildPhase",
 ]);
-const remotePackageURL = "https://github.com/google/GoogleSignIn-iOS";
-const remotePackageRequirement = {
-  kind: "upToNextMajorVersion",
-  minimumVersion: "9.1.0",
-};
 // project.yml is input to this guard, not its policy source. Keep approved setting
 // keys and executable flag-bearing values here so manifest edits cannot approve themselves.
 const commonTargetBuildSettingKeys = [
@@ -224,17 +218,12 @@ const approvedBuildSettingKeys = new Map([
       "GENERATE_INFOPLIST_FILE",
       "INFOPLIST_FILE",
       "LAVA_DISPLAY_NAME",
-      "LAVA_GOOGLE_IOS_CLIENT_ID",
-      "LAVA_GOOGLE_REVERSED_CLIENT_ID",
-      "LAVA_GOOGLE_SERVER_CLIENT_ID",
       // Chained-upstream keychain sharing (INV-CHAIN-4). Approved for the app and the tunnel
       // ONLY: they are the write and read sides of the shared upstream record, and the widget
       // and the App Intents extension have no use for a VPN private key.
       "LAVA_KEYCHAIN_SHARING_GROUP",
       "LAVA_KEYCHAIN_SHARING_GROUP_ID",
       "LAVA_KEYCHAIN_SHARING_GROUP_PREFIX",
-      "LAVA_SUPABASE_ANON_KEY",
-      "LAVA_SUPABASE_URL",
       "LD_RUNPATH_SEARCH_PATHS",
       "PROVISIONING_PROFILE_SPECIFIER",
       "SWIFT_EMIT_CONST_VALUE_PROTOCOLS",
@@ -327,11 +316,6 @@ const trackedXCConfigPolicy = new Map([
         ["LAVASEC_TUNNEL_PROFILE", ""],
         ["LAVASEC_WIDGET_PROFILE", ""],
         ["LAVASEC_INTENTS_PROFILE", ""],
-        ["LAVA_SUPABASE_URL", ""],
-        ["LAVA_SUPABASE_ANON_KEY", ""],
-        ["LAVA_GOOGLE_IOS_CLIENT_ID", ""],
-        ["LAVA_GOOGLE_REVERSED_CLIENT_ID", ""],
-        ["LAVA_GOOGLE_SERVER_CLIENT_ID", ""],
       ]),
     },
   ],
@@ -340,8 +324,6 @@ const trackedXCConfigPolicy = new Map([
     {
       includes: ["required:Lava.xcconfig", "optional:Lava.QA.local.xcconfig"],
       settings: new Map([
-        ["LAVA_GOOGLE_IOS_CLIENT_ID", ""],
-        ["LAVA_GOOGLE_REVERSED_CLIENT_ID", ""],
       ]),
     },
   ],
@@ -353,7 +335,6 @@ const optionalXCConfigPaths = [
 const approvedGeneratedProjectEntries = [
   "file:project.pbxproj",
   "file:project.xcworkspace/contents.xcworkspacedata",
-  "file:project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
   "file:xcshareddata/xcschemes/LavaSec.xcscheme",
 ];
 
@@ -744,14 +725,11 @@ function validatePackageReferences(project, objects, errors) {
   if (localReferences.length !== 1 || localReferences[0]?.path !== ".") {
     errors.push("generated project must contain exactly one repo-root local package reference");
   }
-  if (remoteReferences.length !== 1 || remoteReferences[0]?.url !== remotePackageURL) {
-    errors.push(`generated project must contain only the approved remote package ${remotePackageURL}`);
-  } else if (canonicalJSON(remoteReferences[0].requirement) !== canonicalJSON(remotePackageRequirement)) {
-    errors.push("generated project must use the approved GoogleSignIn requirement");
+  if (remoteReferences.length !== 0) {
+    errors.push("generated project must not contain remote package references");
   }
   return {
     localIdentifier: localReferences[0]?.identifier,
-    remoteIdentifier: remoteReferences[0]?.identifier,
   };
 }
 
@@ -949,7 +927,7 @@ export function validateGeneratedProject(projectFile, expectedBoundary) {
     }
   }
 
-  const { localIdentifier, remoteIdentifier } = project
+  const { localIdentifier } = project
     ? validatePackageReferences(project, objects, errors)
     : {};
   const targetsByName = new Map();
@@ -1165,11 +1143,7 @@ export function validateGeneratedProject(projectFile, expectedBoundary) {
         continue;
       }
       packageProducts.push(product.productName);
-      if (product.productName === "GoogleSignIn") {
-        if (product.package !== remoteIdentifier) {
-          errors.push("GoogleSignIn must come from the approved remote package reference");
-        }
-      } else if (product.package !== undefined && product.package !== localIdentifier) {
+      if (product.package !== undefined && product.package !== localIdentifier) {
         errors.push(`${name} product ${product.productName} comes from an unapproved package reference`);
       }
     }

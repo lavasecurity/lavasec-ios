@@ -2,35 +2,25 @@ import XCTest
 import LavaSecKit
 
 final class GuardMaterialPresentationTests: XCTestCase {
-    func testDeferredDeviceRepairChangesOnlyTheConnectedAction() {
-        let healthy = GuardStatusPresentation(status: .connected(.healthy))
-        let repair = GuardStatusPresentation(status: .connected(.healthy), offersDeviceDNSRecapture: true)
-        XCTAssertEqual(repair.headline, healthy.headline)
-        XCTAssertEqual(repair.materialIntent, healthy.materialIntent)
-        XCTAssertEqual(repair.tintRole, healthy.tintRole)
-        XCTAssertEqual(repair.mascotState, healthy.mascotState)
-        XCTAssertEqual(repair.allowsPause, healthy.allowsPause)
-        XCTAssertEqual(repair.primaryAction, .reconnect)
-        XCTAssertEqual(repair.actionTone, .recovery)
-        let fallback = GuardStatusPresentation(status: .connected(.usingEncryptedFallback), offersDeviceDNSRecapture: true)
-        XCTAssertEqual(fallback.headline, .status(.connected(.usingEncryptedFallback)))
-        XCTAssertEqual(fallback.primaryAction, .reconnect)
-        XCTAssertEqual(fallback.materialIntent, .recovery)
-    }
-
-    func testDeferredDeviceRepairCannotReplaceANonconnectedLifecycleAction() {
-        for status in [ProtectionStatus.off, .notInstalled, .turningOn, .establishing,
-                       .turningOff, .paused(Date()), .reconnecting, .vpnRecovering,
+    func testOnlyActionableUserRepairsExposeReconnect() {
+        for status in [ProtectionStatus.off, .notInstalled, .turningOn, .establishing, .networkSetupPending,
+                       .turningOff, .paused(Date()), .reconnecting, .vpnRecovering, .connected(.recovering),
+                       .connected(.healthy), .connected(.usingEncryptedFallback), .connected(.usingDeviceDNSFallback),
+                       .connected(.dnsSlow), .connected(.networkUnavailable), .internetUnverified,
                        .vpnUnconfirmed, .chainingFailed, .tunnelReady, .unavailable] {
-            XCTAssertEqual(GuardStatusPresentation(status: status, offersDeviceDNSRecapture: true),
-                           GuardStatusPresentation(status: status), "\(status)")
+            XCTAssertFalse(status.recommendsReconnect, "\(status)")
+            XCTAssertEqual(GuardStatusPresentation(status: status).actions.layout, .single)
+        }
+        for status in [ProtectionStatus.networkSetupBlocked, .connected(.needsReconnect)] {
+            XCTAssertTrue(status.recommendsReconnect)
+            XCTAssertEqual(GuardStatusPresentation(status: status).actions.layout, .reconnectAndTurnOff)
         }
     }
 
     func testCapturedRepairSurvivesHealthRecoveryButNotANewerProtectionIntent() {
         var intent = ProtectionRestoreIntentState(isEnabled: true)
         let request = intent.makeRestoreRequest()
-        let captured = GuardStatusPresentation(status: .connected(.healthy), offersDeviceDNSRecapture: true)
+        let captured = GuardStatusPresentation(status: .connected(.needsReconnect))
         let recovered = GuardStatusPresentation(status: .connected(.healthy))
         XCTAssertEqual(captured.primaryAction, .reconnect)
         XCTAssertEqual(recovered.primaryAction, .turnOff)
@@ -84,15 +74,19 @@ final class GuardMaterialPresentationTests: XCTestCase {
             (.paused(Date()), .neutral, .paused, .resume, .affirmative, false),
             (.reconnecting, .neutral, .transitioning, .turnOff, .recovery, false),
             (.vpnRecovering, .neutral, .transitioning, .turnOff, .recovery, false),
+            (.networkSetupPending, .neutral, .transitioning, .turnOff, .recovery, false),
+            (.rechecking, .neutral, .transitioning, .turnOff, .recovery, false),
+            (.internetUnverified, .neutral, .attention, .turnOff, .quiet, true),
+            (.networkSetupBlocked, .neutral, .attention, .reconnect, .recovery, false),
             (.vpnUnconfirmed, .neutral, .attention, .turnOff, .recovery, false),
             (.tunnelReady, .neutral, .transitioning, .turnOff, .quiet, false),
-            (.chainingFailed, .neutral, .attention, .reconnect, .recovery, false),
+            (.chainingFailed, .neutral, .attention, .turnOff, .recovery, false),
             (.unavailable, .neutral, .transitioning, .turnOff, .recovery, false),
             (.connected(.healthy), .affirmed, .protected, .turnOff, .quiet, true),
             (.connected(.recovering), .neutral, .transitioning, .turnOff, .recovery, true),
             (.connected(.usingDeviceDNSFallback), .neutral, .attention, .turnOff, .recovery, true),
             (.connected(.usingEncryptedFallback), .neutral, .attention, .turnOff, .recovery, true),
-            (.connected(.dnsSlow), .neutral, .attention, .reconnect, .recovery, false),
+            (.connected(.dnsSlow), .neutral, .attention, .turnOff, .recovery, false),
             (.connected(.networkUnavailable), .neutral, .inactive, .turnOff, .recovery, false),
             (.connected(.needsReconnect), .neutral, .attention, .reconnect, .recovery, false)
         ]
@@ -104,6 +98,13 @@ final class GuardMaterialPresentationTests: XCTestCase {
             XCTAssertEqual(error.materialIntent.surface(), .neutral)
             XCTAssertEqual(error.actionTone, .recovery)
             XCTAssertEqual(error.primaryAction, presentation.primaryAction)
+            // A recovery tone can also accompany a single Turn off or Turn on.
+            let layout: P.Actions.Layout = action == .reconnect ? .reconnectAndTurnOff : .single
+            XCTAssertEqual(presentation.actions.primary, action)
+            XCTAssertEqual(presentation.actions.tone, tone)
+            XCTAssertEqual(presentation.actions.layout.rawValue, action == .reconnect ? "reconnectAndTurnOff" : "single")
+            XCTAssertEqual(presentation.actions.layout, layout, "\(status)")
+            XCTAssertEqual(error.actions.layout, layout, "\(status)")
             XCTAssertFalse(error.allowsPause)
             XCTAssertEqual(presentation.materialIntent.surface(), surface, "\(status)")
             XCTAssertEqual(presentation.tintRole, tint, "\(status)")

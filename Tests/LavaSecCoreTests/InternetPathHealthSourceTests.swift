@@ -29,7 +29,7 @@ final class InternetPathHealthSourceTests: XCTestCase {
             endingBefore: "private func invalidateTunnelLifecycle(")
         XCTAssertTrue(lifecycle.contains("self.protectionStatusLifecycleID = UUID().uuidString"))
         XCTAssertTrue(source.contains("providerLifecycleID: protectionStatusLifecycleID"))
-        XCTAssertTrue(source.contains("providerLifecycleID: self.protectionStatusLifecycleID"))
+        XCTAssertTrue(source.contains("var evidence = self.currentProtectionStatusEvidence()"))
         XCTAssertTrue(source.contains("let lifecycleID = dnsStateQueue.sync { protectionStatusLifecycleID }"))
     }
 
@@ -45,6 +45,28 @@ final class InternetPathHealthSourceTests: XCTestCase {
         XCTAssertTrue(expiry.contains("self.refreshProviderStatusPublication()"))
     }
 
+    func testOnlyAnUnchangedCellularRouteCarriesInternetVerification() throws {
+        let source = try readPacketTunnelProviderSource()
+        // Which callbacks count as the same cellular route is PathScopedEvidenceTests' subject.
+        XCTAssertTrue(source.contains(
+            "let keepsVerification = PathScopedEvidence.internetVerification.survives(change)\n"))
+        XCTAssertTrue(source.contains("keepingVerificationAt: keepsVerification ? Date() : nil)"))
+        XCTAssertEqual(source.components(separatedBy: "keepingVerificationAt:").count, 2,
+            "no other reset site may carry verification")
+    }
+
+    func testACarriedCellularCallbackOffersRecoveryThroughTheMeter() throws {
+        let source = try readPacketTunnelProviderSource()
+        XCTAssertTrue(source.contains("let recoveryOfferHeld = latchedDataPathRefusal == .chainedSurrendered\n"))
+        XCTAssertTrue(source.contains("&& !internetPathHealthMonitor.pathCallbackMayOfferRecovery("))
+        let held = try XCTUnwrap(source.range(of: "if recoveryOfferHeld {\n                pumpChainedHandoffRecoveryIfIdle()\n"))
+        let attempt = try XCTUnwrap(source.range(
+            of: "} else if attemptChainedSurrenderAutoRecoveryIfNeeded(completeAbortedOnly: isInitialPathUpdate) {"))
+        XCTAssertLessThan(held.lowerBound, attempt.lowerBound)
+        XCTAssertEqual(source.components(separatedBy: "pathCallbackMayOfferRecovery(").count, 2,
+            "only the path-update site spends the meter")
+    }
+
     func testProviderUsesAuthorityAndCurrentEvidenceAtEveryRecoveryCommitBoundary() throws {
         let source = try readPacketTunnelProviderSource()
         let sampling = try sourceBlock(in: source, startingAt: "func sampleInternetPathHealthIfDue()",
@@ -55,8 +77,8 @@ final class InternetPathHealthSourceTests: XCTestCase {
         let recovery = try sourceBlock(in: source,
             startingAt: "func attemptChainedSurrenderAutoRecoveryIfNeeded(completeAbortedOnly:",
             endingBefore: "func reapplyTunnelNetworkSettings(")
-        XCTAssertTrue(recovery.contains("guard chainedAutoRecoveryRemainsViable(generation: generation, pathEpoch: pathEpoch)"))
-        XCTAssertTrue(recovery.contains("isStillWanted: { self.chainedAutoRecoveryRemainsViable(generation: generation, pathEpoch: pathEpoch) }"))
-        XCTAssertTrue(recovery.contains("self.chainedAutoRecoveryRemainsViable(generation: generation, pathEpoch: pathEpoch)\n                else"))
+        XCTAssertTrue(recovery.contains("guard chainedAutoRecoveryRemainsViable(stamp) else { return false }"))
+        XCTAssertTrue(recovery.contains("isStillWanted: { self.chainedAutoRecoveryRemainsViable(stamp) }"))
+        XCTAssertTrue(recovery.contains("self.chainedAutoRecoveryRemainsViable(stamp)\n                else"))
     }
 }

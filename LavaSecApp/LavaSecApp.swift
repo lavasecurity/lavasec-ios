@@ -1,6 +1,5 @@
 import BackgroundTasks
 import Combine
-import GoogleSignIn
 import Darwin
 import LavaSecKit
 import SwiftUI
@@ -485,6 +484,9 @@ final class LavaNotificationDelegate: NSObject, UIApplicationDelegate, @preconcu
         #if LAVA_QA_TOOLS
         QAMetricKitCollector.start()
         #endif
+        #if LAVA_QA_TOOLS && LAVA_REACT_NATIVE
+        QADailyLogs.shared.start()
+        #endif
         securityPresentationSubscription = LavaProtectionShortcutRuntime.shared.security.objectWillChange.sink { [weak self] _ in
             // Observe the completed controller transaction, not @Published's old value.
             Task { @MainActor [weak self] in self?.privacyShield.reconcileActive(in: application) }
@@ -638,10 +640,6 @@ struct LavaSecApp: App {
         WindowGroup {
             LavaAppWindowRoot()
                 .onOpenURL { url in
-                    guard !GIDSignIn.sharedInstance.handle(url) else {
-                        return
-                    }
-
                     NotificationCenter.default.post(name: .lavaOpenDeepLinkURL, object: url)
                 }
         }
@@ -683,8 +681,6 @@ private struct LavaAppWindowRoot: View {
             .environmentObject(viewModel.backup)
             // The LavaSecurity+ billing scope, peeled the same way (Phase D2).
             .environmentObject(viewModel.plus)
-            // The account/sign-in scope, peeled the same way (Phase D3).
-            .environmentObject(viewModel.account)
             // The diagnostics + bug-report/rage-shake scope, peeled the same way (Phase D4).
             .environmentObject(viewModel.reports)
             // The customization-preferences scope, peeled the same way (Phase D5).

@@ -17,88 +17,26 @@ enum AccountSessionKeychainStoreError: Error, LocalizedError, Sendable {
     }
 }
 
-struct AccountSessionKeychainStore: Sendable {
-    private let legacySessionAccount = "supabase-session"
-    private let sessionAccountPrefix = "supabase-session"
-    private let keychain = GenericKeychainStore(
-        service: "com.lavasec.account-session",
-        unexpectedItemData: AccountSessionKeychainStoreError.unexpectedItemData,
-        unhandledStatus: AccountSessionKeychainStoreError.unhandledStatus
-    )
-
-    func saveSession(_ session: SupabaseIDTokenAuthSession) throws {
-        guard let provider = AccountAuthProvider(providerID: session.user.provider) else {
-            try saveSession(session, account: legacySessionAccount)
-            return
+/// Upgraded installations may still have provider sessions. Remove only those
+/// specific records after protected data is available. Never delete the last
+/// encrypted snapshot or its unlock material as a side effect of an upgrade.
+enum LegacyAccountCleanup {
+    static func retireSessions() {
+        let keychain = GenericKeychainStore(
+            service: "com.lavasec.account-session",
+            unexpectedItemData: AccountSessionKeychainStoreError.unexpectedItemData,
+            unhandledStatus: AccountSessionKeychainStoreError.unhandledStatus
+        )
+        for name in ["supabase-session", "supabase-session-apple", "supabase-session-google"] {
+            try? keychain.delete(account: name)
         }
-
-        try saveSession(session, provider: provider)
-    }
-
-    func saveSession(_ session: SupabaseIDTokenAuthSession, provider: AccountAuthProvider) throws {
-        try saveSession(session, account: sessionAccount(for: provider))
-    }
-
-    func loadSession() throws -> SupabaseIDTokenAuthSession? {
-        try loadSessions().first?.value
-    }
-
-    func loadSession(provider: AccountAuthProvider) throws -> SupabaseIDTokenAuthSession? {
-        try loadSession(account: sessionAccount(for: provider))
-    }
-
-    func loadSessions() throws -> [AccountAuthProvider: SupabaseIDTokenAuthSession] {
-        var sessions: [AccountAuthProvider: SupabaseIDTokenAuthSession] = [:]
-
-        for provider in AccountAuthProvider.allCases {
-            if let session = try loadSession(account: sessionAccount(for: provider)) {
-                sessions[provider] = session
-            }
-        }
-
-        if let legacySession = try loadSession(account: legacySessionAccount),
-           let legacyProvider = AccountAuthProvider(providerID: legacySession.user.provider),
-           sessions[legacyProvider] == nil {
-            sessions[legacyProvider] = legacySession
-            try? saveSession(legacySession, provider: legacyProvider)
-        }
-
-        return sessions
-    }
-
-    func deleteSession() throws {
-        try deleteAllSessions()
-    }
-
-    func deleteSession(provider: AccountAuthProvider) throws {
-        try deleteSession(account: sessionAccount(for: provider))
-    }
-
-    func deleteAllSessions() throws {
-        for provider in AccountAuthProvider.allCases {
-            try deleteSession(provider: provider)
-        }
-        try deleteSession(account: legacySessionAccount)
-    }
-
-    private func saveSession(_ session: SupabaseIDTokenAuthSession, account: String) throws {
-        let data = try JSONEncoder().encode(session)
-        try keychain.saveData(data, account: account)
-    }
-
-    private func loadSession(account: String) throws -> SupabaseIDTokenAuthSession? {
-        guard let data = try keychain.loadData(account: account) else {
-            return nil
-        }
-
-        return try JSONDecoder().decode(SupabaseIDTokenAuthSession.self, from: data)
-    }
-
-    private func deleteSession(account: String) throws {
-        try keychain.delete(account: account)
-    }
-
-    private func sessionAccount(for provider: AccountAuthProvider) -> String {
-        "\(sessionAccountPrefix)-\(provider.rawValue)"
+        // GoogleSignIn 9.1 stored its own session via GTMAppAuth 5.0 with this
+        // exact generic-password service/account pair, separate from Lava's session.
+        let provider = GenericKeychainStore(
+            service: "auth",
+            unexpectedItemData: AccountSessionKeychainStoreError.unexpectedItemData,
+            unhandledStatus: AccountSessionKeychainStoreError.unhandledStatus
+        )
+        try? provider.delete(account: "OAuth")
     }
 }

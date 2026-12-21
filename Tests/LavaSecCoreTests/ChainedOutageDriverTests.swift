@@ -8,6 +8,61 @@ import XCTest
 final class ChainedOutageDriverTests: XCTestCase {
 
 
+    func testDNSIdentityTracksUnpublishedWakeAndRejectsDelayedBackupCredit() throws {
+        let harness = try DriverHarness()
+        harness.session.stubStatistics = .init(transmittedByteCount: 0, receivedByteCount: 1,
+            hasHandshake: true, forwardedNonDNSByteCount: 1, transportGeneration: 1)
+        _ = harness.driver.snapshotStatusEvidence()
+        let original = try XCTUnwrap(harness.driver.dnsContext(provider: "provider"))
+        harness.driver.sleep()
+        harness.driver.confirmSuspensionBoundary()
+        harness.driver.resumeIfSuspended()
+        let resumed = try XCTUnwrap(harness.driver.dnsContext(provider: "provider"))
+        XCTAssertNotEqual(original, resumed)
+        harness.driver.reportTierOneRungRescue(ifCurrent: original)
+        XCTAssertEqual(harness.driver.snapshotCounters().tierOneRungRescueObservationCount, 0)
+        harness.driver.reportTierOneRungRescue(ifCurrent: resumed)
+        XCTAssertEqual(harness.driver.snapshotCounters().tierOneRungRescueObservationCount, 1)
+        harness.driver.retire()
+        XCTAssertNil(harness.driver.dnsContext(provider: "provider"))
+    }
+
+    func testReentrantEndDuringRebindCannotRestoreRetiredDNSIdentity() throws {
+        let harness = try DriverHarness()
+        harness.session.stubStatistics = .init(transmittedByteCount: 1, receivedByteCount: 1,
+            hasHandshake: true, forwardedNonDNSByteCount: 1, transportGeneration: 1)
+        let driver = harness.driver
+        _ = driver.snapshotStatusEvidence()
+        XCTAssertNotNil(driver.dnsContext(provider: "provider"))
+        let expired = try XCTUnwrap(ChainedSessionEndCause(.reconnect(reason: .connectionExpired)))
+        harness.session.onAdoption = { [weak driver] in driver?.sessionEnded(expired) }
+        driver.pathChanged(satisfied: true, interfacesChanged: true)
+        XCTAssertEqual(driver.snapshotCounters().sessionEndCount, 1)
+        XCTAssertEqual(driver.snapshotCounters().rebindCount, 0)
+        XCTAssertNil(driver.dnsContext(provider: "provider"))
+        XCTAssertTrue(driver.isTimingAnOutage())
+    }
+
+    func testDeliveredBackupCanDisarmOnlyItsOwnRetiredDNSHold() throws {
+        for roam in [false, true] {
+            let harness = try DriverHarness()
+            harness.session.stubStatistics = .init(transmittedByteCount: 0, receivedByteCount: 1,
+                hasHandshake: true, forwardedNonDNSByteCount: 1, transportGeneration: 1)
+            let driver = harness.driver
+            _ = driver.snapshotStatusEvidence()
+            let origin = try XCTUnwrap(driver.dnsContext(provider: "provider"))
+            declareTunnelDNSOutage(harness)
+            XCTAssertTrue(driver.isTimingAnOutage())
+            XCTAssertNotEqual(driver.dnsContext(provider: "provider"), origin)
+            if roam { driver.pathChanged(satisfied: true, interfacesChanged: true) }
+            driver.reportTierOneRungRescue(ifCurrent: origin)
+            XCTAssertEqual(driver.snapshotCounters().tierOneRungRescueObservationCount, roam ? 0 : 1)
+            XCTAssertEqual(driver.isTimingAnOutage(), roam)
+            driver.reportTierOneRungRescue(ifCurrent: origin)
+            XCTAssertEqual(driver.snapshotCounters().tierOneRungRescueObservationCount, roam ? 0 : 1)
+        }
+    }
+
     func testRepeatedSleepWakePreservesSessionAndRequiresFreshPeerEvidence() throws {
         let harness = try DriverHarness()
         harness.session.stubStatistics = .init(transmittedByteCount: 0, receivedByteCount: 1,
@@ -201,7 +256,7 @@ final class ChainedOutageDriverTests: XCTestCase {
         XCTAssertEqual(settling.verificationEpoch, leading.verificationEpoch + 1)
         XCTAssertEqual(settling.forwardingBaseline, 41)
         XCTAssertEqual(settling.forwardedNonDNSByteCount, 41)
-        XCTAssertEqual(settling.runtimeCondition, .recovering)
+        XCTAssertEqual(settling.runtimeCondition, .revalidating)
         XCTAssertFalse(settling.setupReady)
         XCTAssertEqual(harness.driver.snapshotCounters().coalescedPathRecoveryCount, 1)
         harness.driver.pathChanged(satisfied: true, interfacesChanged: false)
@@ -213,6 +268,46 @@ final class ChainedOutageDriverTests: XCTestCase {
         harness.session.stubStatistics?.transportGeneration = 3
         harness.session.stubStatistics?.forwardedNonDNSByteCount = 1
         XCTAssertEqual(harness.driver.snapshotStatistics()?.forwardingBaseline, 0)
+    }
+
+    /// A rebind keeps the session, so it is revalidation. Only a timed outage is recovery.
+    func testPendingRebindOnLiveSessionRevalidatesUntilTheOutageClockRuns() throws {
+        let harness = try DriverHarness()
+        harness.session.stubStatistics = ChainedRunnerStatistics(transmittedByteCount: 0,
+            receivedByteCount: 0, hasHandshake: true, forwardedNonDNSByteCount: 100,
+            transportGeneration: 1)
+        let generation = try XCTUnwrap(harness.driver.snapshotStatistics()).sessionGeneration
+        harness.driver.pathChanged(satisfied: true, interfacesChanged: true)
+        XCTAssertFalse(harness.driver.isTimingAnOutage())
+        XCTAssertEqual(harness.driver.snapshotStatusEvidence().runtimeCondition, .revalidating)
+        XCTAssertEqual(harness.driver.snapshotStatistics()?.setupReady, false)
+
+        // The first window misses. The re-anchor retry is still a rebind of the same session.
+        harness.clock.advance(ChainedOutageDriver.rebindConfirmationSeconds)
+        harness.fireDue()
+        XCTAssertFalse(harness.driver.isTimingAnOutage())
+        XCTAssertEqual(harness.driver.snapshotStatusEvidence().runtimeCondition, .revalidating)
+        XCTAssertEqual(harness.driver.snapshotStatistics()?.sessionGeneration, generation)
+
+        // The retry misses too. The outage clock runs and the condition becomes recovery.
+        harness.clock.advance(ChainedOutageDriver.rebindReanchorRetrySeconds)
+        harness.fireDue()
+        XCTAssertTrue(harness.driver.isTimingAnOutage())
+        XCTAssertEqual(harness.driver.snapshotStatusEvidence().runtimeCondition, .recovering)
+    }
+
+    /// The peer's answer on the new path ends the revalidation without a recovery report.
+    func testConfirmedRebindReturnsToNormalWithoutReportingRecovery() throws {
+        let harness = try DriverHarness()
+        harness.session.stubStatistics = ChainedRunnerStatistics(transmittedByteCount: 0,
+            receivedByteCount: 0, hasHandshake: true, forwardedNonDNSByteCount: 100,
+            transportGeneration: 1)
+        harness.driver.pathChanged(satisfied: true, interfacesChanged: true)
+        XCTAssertEqual(harness.driver.snapshotStatusEvidence().runtimeCondition, .revalidating)
+        harness.session.pretendAuthenticatedPeerDatagram()
+        harness.driver.tick()
+        XCTAssertFalse(harness.driver.isTimingAnOutage())
+        XCTAssertEqual(harness.driver.snapshotStatusEvidence().runtimeCondition, .normal)
     }
 
     func testOverlappingQuiescenceNeverPublishesNormalReadiness() throws {
@@ -2547,6 +2642,56 @@ final class ChainedOutageDriverTests: XCTestCase {
         harness.report(.unanswered(nameKey: names.1))
         harness.clock.advance(2)
         harness.fireDue()
+    }
+
+    func testIdleTunnelDNSRequiresTwoRealNamesAndAFreshIndependentObservation() throws {
+        let harness = try DriverHarness()
+        harness.report(.unanswered(nameKey: 1))
+        harness.clock.advance(8)
+        XCTAssertNil(harness.driver.claimTunnelDNSCheck())
+        harness.report(.unanswered(nameKey: 2))
+        XCTAssertNil(harness.driver.claimTunnelDNSCheck())
+        harness.clock.advance(ChainedOutageDriver.tunnelDNSUnservedThresholdSeconds - 8)
+        let token = try XCTUnwrap(harness.driver.claimTunnelDNSCheck())
+        XCTAssertNil(harness.driver.claimTunnelDNSCheck())
+        XCTAssertFalse(harness.driver.isTimingAnOutage())
+        XCTAssertTrue(harness.driver.finishTunnelDNSCheck(token, answered: false))
+        XCTAssertTrue(harness.driver.isTimingAnOutage())
+        XCTAssertFalse(harness.driver.finishTunnelDNSCheck(token, answered: true))
+    }
+
+    func testRejectedOrExpiredIdleCheckCanRetryWithoutCountingSilence() throws {
+        let harness = try DriverHarness()
+        harness.report(.unanswered(nameKey: 1))
+        harness.report(.unanswered(nameKey: 2))
+        harness.clock.advance(ChainedOutageDriver.tunnelDNSUnservedThresholdSeconds)
+        let first = try XCTUnwrap(harness.driver.claimTunnelDNSCheck())
+        harness.driver.abandonTunnelDNSCheck(first)
+        let retry = try XCTUnwrap(harness.driver.claimTunnelDNSCheck())
+        XCTAssertNotEqual(first, retry)
+        harness.driver.abandonTunnelDNSCheck(first)
+        XCTAssertNil(harness.driver.claimTunnelDNSCheck())
+        XCTAssertFalse(harness.driver.finishTunnelDNSCheck(first, answered: false))
+        XCTAssertEqual(harness.driver.snapshotCounters().tunnelDNSUnansweredObservationCount, 2)
+        XCTAssertFalse(harness.driver.isTimingAnOutage())
+        XCTAssertTrue(harness.driver.finishTunnelDNSCheck(retry, answered: true))
+        XCTAssertFalse(harness.driver.finishTunnelDNSCheck(retry, answered: false))
+        XCTAssertNil(harness.driver.claimTunnelDNSCheck())
+    }
+
+    func testIdleCanaryCannotCreateDiversityOrOutliveRealRecovery() throws {
+        let harness = try DriverHarness()
+        harness.report(.unanswered(nameKey: 1))
+        harness.clock.advance(ChainedOutageDriver.tunnelDNSUnservedThresholdSeconds)
+        XCTAssertNil(harness.driver.claimTunnelDNSCheck())
+        harness.report(.answered)
+        harness.report(.unanswered(nameKey: 2))
+        harness.report(.unanswered(nameKey: 3))
+        harness.clock.advance(ChainedOutageDriver.tunnelDNSUnservedThresholdSeconds)
+        let token = try XCTUnwrap(harness.driver.claimTunnelDNSCheck())
+        harness.report(.answered)
+        XCTAssertFalse(harness.driver.finishTunnelDNSCheck(token, answered: false))
+        XCTAssertFalse(harness.driver.isTimingAnOutage())
     }
 
     func testATransientTunnelDNSBlipArmsNothing() throws {

@@ -9,87 +9,31 @@ final class BackupSetupSourceTests: XCTestCase {
         XCTAssertFalse(source.contains("if(s.copied)"))
     }
 
-    func testUnavailableBackupRefreshUsesExistingUnlockAndForegroundOwners() throws {
-        let observer = try sourceBlock(in: try readSource(.appViewModelCore),
-                                       startingAt: "protectedDataAvailableObserver = NotificationCenter.default.addObserver(",
-                                       endingBefore: "        if loadVPNState {")
-        XCTAssertTrue(observer.contains("UIApplication.protectedDataDidBecomeAvailableNotification"))
-        XCTAssertTrue(observer.contains("if UIApplication.shared.isProtectedDataAvailable {\n                        self?.backup.refreshUnavailableBackupStateAfterUnlock()"))
-        let foreground = try sourceBlock(in: try readSource(.appViewModelFocusAutoSwitch),
-                                         startingAt: "func setAppForegroundActive(_ active: Bool)",
-                                         endingBefore: "let defaults = LavaSecAppGroup.sharedDefaults")
-        XCTAssertTrue(foreground.contains("guard !isHeadless else { return }"))
-        XCTAssertTrue(foreground.contains("if active {"))
-        XCTAssertTrue(foreground.contains("if UIApplication.shared.isProtectedDataAvailable {\n                backup.refreshUnavailableBackupStateAfterUnlock()"))
-        XCTAssertTrue(try readSource(.rootView).contains("viewModel.setAppForegroundActive(true)"))
-        XCTAssertFalse(try readSource(.reactNativeAppBridge).contains("refreshUnavailableBackupStateAfterUnlock"), "Recovery belongs to native lifecycle, never the RN polling loop.")
-        let refresh = try sourceBlock(in: try readSource(.backupController),
-                                      startingAt: "func refreshUnavailableBackupStateAfterUnlock()",
-                                      endingBefore: "func loadEncryptedBackupState()")
-        XCTAssertTrue(refresh.contains("guard (!deletionFenceReadable || automaticBackupPreferenceNeedsReload), !isBackupMaintenanceInProgress"))
-        XCTAssertTrue(refresh.contains("!isBackingUpNow, !isUploadingEncryptedBackup, uploadTask == nil"))
-        XCTAssertTrue(refresh.contains("loadEncryptedBackupState()"))
-        XCTAssertTrue(refresh.contains("guard deletionFenceReadable else { return }"))
-        XCTAssertTrue(refresh.contains("isBackupEnabled = false"))
-        XCTAssertTrue(refresh.contains("UserDefaults.standard.bool(forKey: backupEnabledDefaultsKeyName)"))
-        XCTAssertTrue(refresh.contains("backupEnvelopeStore.loadEnvelope() != nil"))
-        XCTAssertTrue(refresh.contains("UserDefaults.standard.object(forKey: automaticBackupEnabledDefaultsKeyName)"))
-        for sideEffect in ["Task {", "await ", "loadAutomaticBackupPreference", "save", "uploadEncryptedBackup", "disableEncryptedBackup", "completeExplicitBackupEnablement"] {
-            XCTAssertFalse(refresh.contains(sideEffect), "Read-only recovery must not perform \(sideEffect).")
-        }
+    func testExportWaitsForFilesAndUsesAnIndependentPasskeyHandle() throws {
+        let setup = try readSource(.backupSetupView)
+        XCTAssertTrue(sourceContainsInOrder(["try await backup.export(", "recoveryPhrase = \"\"", "setupComplete = true"], in: setup))
+        let controller = try readSource(.backupController)
+        XCTAssertTrue(controller.contains("let handle = UUID().uuidString"))
+        XCTAssertTrue(controller.contains("guard !withPasskey || verified != nil"))
+        XCTAssertTrue(controller.contains("coordinator.assertPasskeyPRFOutput("))
     }
 
-    func testSetupUsesPasswordlessDeviceSecretFlow() throws {
-        let setupSource = try readSource(.backupSetupView)
-        let controllerSource = try readSource(.backupController)
-        let keychainSource = try readSource(.backupKeychainStore)
-
-        XCTAssertTrue(setupSource.contains("BackupRecoveryPhrase.generate()"))
-        XCTAssertTrue(setupSource.contains("try await backup.registerBackupPasskey()"))
-        XCTAssertTrue(setupSource.contains("try await backup.turnOnEncryptedBackup(recoveryPhrase: recoveryPhrase)"))
-        XCTAssertFalse(setupSource.contains("BackupPasswordField"))
-        XCTAssertFalse(setupSource.contains("BackupPasswordPolicy.validate"))
-        XCTAssertTrue(controllerSource.contains("BackupDeviceSecret.generate()"))
-        XCTAssertTrue(controllerSource.contains("ZeroKnowledgeBackupEnvelope.makePasswordless"))
-        XCTAssertTrue(controllerSource.contains("backupKeychainStore.saveDeviceSecret(deviceSecret)"))
-        XCTAssertTrue(controllerSource.contains("func registerBackupPasskey() async throws"))
-        XCTAssertTrue(keychainSource.contains("func saveDeviceSecret"))
-        XCTAssertTrue(keychainSource.contains("func loadDeviceSecret"))
-    }
-
-    func testSetupRequiresAbsentDeviceSecretToReplaceOrphanedEnvelope() throws {
-        let source = try readSource(.backupController)
-        let setup = try sourceBlock(
-            in: source,
-            startingAt: "func turnOnEncryptedBackup(recoveryPhrase: String)",
-            endingBefore: "func backUpNow()"
-        )
-        // Account deletion retains the envelope but removes its local unlock key, so an
-        // orphan may be replaced only when the absent-key read succeeds or a completed Off
-        // tombstone already authorized replacement. The guard must run before any new
-        // secret or envelope is written.
-        let orphanGuard = try XCTUnwrap(setup.range(of: "if loadLocalEncryptedBackupEnvelope() != nil {"))
-        let secretRead = try XCTUnwrap(setup.range(of: "let orphaned = try backupKeychainStore.loadDeviceSecret() == nil"))
-        let tombstoneExemption = try XCTUnwrap(setup.range(of: "guard orphaned || deletionIntent?.phase == .disabled else"))
-        let secretWrite = try XCTUnwrap(setup.range(of: "try backupKeychainStore.saveDeviceSecret(deviceSecret)"))
-        XCTAssertLessThan(orphanGuard.lowerBound, secretRead.lowerBound)
-        XCTAssertLessThan(secretRead.lowerBound, tombstoneExemption.lowerBound)
-        XCTAssertLessThan(tombstoneExemption.lowerBound, secretWrite.lowerBound)
-        XCTAssertTrue(setup.contains("EncryptedBackupError.supersededByConcurrentConfigurationChange"))
-    }
-
-    func testSetupClearsOrphanUploadEvidenceBeforePublishingEnvelope() throws {
-        let source = try readSource(.backupController)
-        let setup = try sourceBlock(
-            in: source,
-            startingAt: "func turnOnEncryptedBackup(recoveryPhrase: String)",
-            endingBefore: "func backUpNow()"
-        )
-        // A new setup has no upload receipt: clear an orphan's prior evidence before the
-        // new envelope is published, so a stop before upload cannot report the old one.
-        let clear = try XCTUnwrap(setup.range(of: "backupEnvelopeStore.clearUploadMarker()"))
-        let publish = try XCTUnwrap(setup.range(of: "try backupEnvelopeStore.saveEnvelope(envelope)"))
-        XCTAssertLessThan(clear.lowerBound, publish.lowerBound)
+    func testPRFUsabilityIsDecidedByTheMatchingAssertion() throws {
+        let coordinator = try readSource(.backupPasskeyCoordinator)
+        XCTAssertTrue(coordinator.contains("ASAuthorizationPublicKeyCredentialPRFRegistrationInput.checkForSupport"))
+        XCTAssertFalse(coordinator.contains("registration.prf"))
+        XCTAssertTrue(sourceContainsInOrder([
+            "let assertion = try await performAssertion(request)",
+            "guard assertion.credentialID == credentialIDData",
+            "guard let prf = assertion.prf",
+            "throw BackupPasskeyError.prfUnavailable",
+            "return prf.first.withUnsafeBytes"
+        ], in: coordinator))
+        let controller = try readSource(.backupController)
+        XCTAssertTrue(sourceContainsInOrder([
+            "let output = try await assertCredential(registered)",
+            "guard output.count == 32", "verified = (registered, output)"
+        ], in: controller))
     }
 
     func testPasskeySetupSplitsRegistrationAndValidationIntoSteps() throws {
@@ -97,18 +41,7 @@ final class BackupSetupSourceTests: XCTestCase {
         XCTAssertTrue(source.contains("try await backup.registerBackupPasskey()"))
         XCTAssertTrue(source.contains("try await backup.validateBackupPasskey()"))
         XCTAssertTrue(source.contains("step = .validatePasskey"))
-        XCTAssertTrue(source.contains("guard !Task.isCancelled, !retired, isCurrent(), step == .validatePasskey"))
-    }
-
-    func testRestoreUsesSavedDeviceSecretAndRecoveryPhraseFallback() throws {
-        let source = try readSource(.backupController)
-
-        XCTAssertTrue(source.contains("case .deviceKey"))
-        XCTAssertTrue(source.contains("backupKeychainStore.loadDeviceSecret()"))
-        XCTAssertTrue(source.contains("decryptWithKeychainSecret"))
-        // The candidate normalization behind this call is executable now:
-        // BackupRecoveryPhraseUnlockTests (LavaSecAppServices, Phase D1 peel).
-        XCTAssertTrue(source.contains("decryptWithNormalizedRecoveryPhrase"))
+        XCTAssertTrue(source.contains("guard !busy, step == .validatePasskey, !retired, mayAccessCredentials()"))
     }
 
     func testSetupOffersExplicitPasskeyChoice() throws {
@@ -129,18 +62,11 @@ final class BackupSetupSourceTests: XCTestCase {
         let source = try readSource(.backupSetupView)
         XCTAssertTrue(source.contains("var consent = BackupSetupConsent()"))
         XCTAssertTrue(source.contains("!recoveryPhrase.isEmpty && consent.canFinish"))
-        XCTAssertTrue(source.contains("guard canAdvance, !busy, !retired, isCurrent()"))
+        XCTAssertTrue(source.contains("guard canAdvance, !busy, !retired, mayAccessCredentials()"))
+        XCTAssertTrue(source.contains("authorized: mayAccessCredentials"))
         XCTAssertTrue(source.contains("consent.recordCopy()"))
         XCTAssertFalse(source.contains("consent.savedRecoveryPhrase = true"))
         XCTAssertFalse(source.contains("consent.understandsNoRecovery = true"))
-    }
-
-    func testCompletionRequiresTheCurrentSetupUploadAndUsesAStaticOnlineMessage() throws {
-        let source = try readSource(.backupSetupView)
-        XCTAssertTrue(source.contains("backup.isSetupUploadConfirmed(attemptID: setupAttemptID)"))
-        XCTAssertTrue(source.contains("backup.retrySetupUpload(attemptID: setupAttemptID)"))
-        XCTAssertTrue(source.contains("setupComplete = true"))
-        XCTAssertTrue(try readSource(.reactNativeAccountBackupFlow).contains("Your encrypted backup is set up on this device."))
     }
 
     func testUnknownOrChangedSetupMethodInvalidatesPhraseAndConsentBeforeSelection() throws {
@@ -176,8 +102,8 @@ final class BackupSetupSourceTests: XCTestCase {
 
     func testSetupCopyAvoidsDeviceKeyLabel() throws {
         let source = try readSource(.reactNativeAccountBackupFlow)
-        XCTAssertTrue(source.contains("'This device'"))
-        XCTAssertTrue(source.contains("A local unlock key stays on this device."))
+        XCTAssertFalse(source.contains("'This device'"))
+        XCTAssertFalse(source.contains("A local unlock key stays on this device."))
         XCTAssertFalse(source.contains("'Device key'"))
     }
 
@@ -197,18 +123,6 @@ final class BackupSetupSourceTests: XCTestCase {
         XCTAssertFalse(source.contains("I have saved my recovery phrase in a secure, accessible place."))
     }
 
-    func testBackupKeychainStorageIsDeviceLocal() throws {
-        let source = try readSource(.backupKeychainStore)
-
-        // Backup secrets persist through the shared GenericKeychainStore, which
-        // centralizes the device-local accessibility flag (after-first-unlock,
-        // this-device-only, never iCloud-synced) — pinned behaviorally by
-        // GenericKeychainStoreTests. Here, pin the wiring and that this store
-        // does not opt into keychain synchronization.
-        XCTAssertTrue(source.contains("GenericKeychainStore("))
-        XCTAssertFalse(source.contains("kSecAttrSynchronizable"))
-    }
-
     func testPasskeyChoiceButtonsUseMatchingHeights() throws {
         let source = try readSource(.reactNativeAccountBackupFlow)
         XCTAssertTrue(source.contains("<LavaActionButton title={title} role={role}"))
@@ -223,51 +137,6 @@ final class BackupSetupSourceTests: XCTestCase {
         XCTAssertTrue(source.contains("relyingPartyIdentifier: BackupPasskeyConfiguration.relyingPartyIdentifier"))
         XCTAssertTrue(source.contains("createCredentialRegistrationRequest"))
         XCTAssertTrue(source.contains("ASAuthorizationPlatformPublicKeyCredentialRegistration"))
-    }
-
-    func testPasskeySetupUsesPRFDerivedSlotNotServerEscrow() throws {
-        let coordinatorSource = try readSource(.backupPasskeyCoordinator)
-        let controllerSource = try readSource(.backupController)
-
-        // The passkey slot is derived from the authenticator PRF / hmac-secret output (iOS 18+),
-        // not a server-stored secret. The coordinator requests PRF at registration and reads the
-        // output from an assertion.
-        XCTAssertTrue(coordinatorSource.contains("ASAuthorizationPublicKeyCredentialPRFRegistrationInput"))
-        XCTAssertTrue(coordinatorSource.contains("ASAuthorizationPublicKeyCredentialPRFAssertionInput"))
-        XCTAssertTrue(coordinatorSource.contains("func assertPasskeyPRFOutput("))
-        XCTAssertTrue(coordinatorSource.contains("BackupPasskeyError.prfUnavailable"))
-        // PRF availability is decided by the assertion, not registration-time isSupported (which
-        // is unreliable for iCloud Keychain). The coordinator still exposes the hint, but setup
-        // must NOT hard-gate registration on it — doing so regressed the iCloud Keychain path.
-        XCTAssertTrue(coordinatorSource.contains("registration.prf?.isSupported"))
-        XCTAssertFalse(controllerSource.contains("guard registration.supportsPRF"))
-        // Setup wraps the slot with the PRF output and stores no server recovery secret.
-        XCTAssertTrue(controllerSource.contains("ZeroKnowledgeBackupEnvelope.makeWithPRF"))
-        XCTAssertTrue(controllerSource.contains("pendingBackupPasskeyCredentialID"))
-        XCTAssertFalse(controllerSource.contains("storeRecoverySecret"))
-        XCTAssertFalse(controllerSource.contains("BackupPasskeyRecoveryService"))
-        // Canary: the negative pins above key on these identifiers - if a rename removes
-        // one from the pinned source, those pins pass vacuously. Fail here instead, then
-        // re-anchor both sides to the new name.
-        XCTAssertTrue(coordinatorSource.contains("supportsPRF"))
-    }
-
-    func testRecoveryUsesServerShareInsteadOfStandalonePhraseSlot() throws {
-        let source = try readSource(.backupPasskeyCoordinator)
-        let controllerSource = try readSource(.backupController)
-        // The candidate loop that tries the assisted-recovery slot (phrase + server share)
-        // before the legacy password-style slot moved to LavaSecAppServices with the D1
-        // peel and is executable there (BackupRecoveryPhraseUnlockTests); pin the wiring.
-        let unlockSource = try readSource(.backupRecoveryPhraseUnlock)
-
-        XCTAssertFalse(source.contains("This password manager cannot use Passkey for Lava backup yet."))
-        XCTAssertTrue(unlockSource.contains("decryptWithAssistedRecoveryPhrase"))
-        XCTAssertTrue(controllerSource.contains("serverRecoveryShare"))
-        XCTAssertFalse(controllerSource.contains("decryptWithPasskeySecret(trimmedSecret)"))
-        // Canary: the negative pins above key on these identifiers - if a rename removes
-        // one from the pinned source, those pins pass vacuously. Fail here instead, then
-        // re-anchor both sides to the new name.
-        XCTAssertTrue(controllerSource.contains("trimmedSecret"))
     }
 
     func testPasskeyEscrowServiceIsRemoved() throws {
@@ -337,26 +206,12 @@ final class BackupSetupSourceTests: XCTestCase {
         XCTAssertFalse(try readSource(.backupSetupView).contains("struct BackupSetupView: View"))
     }
 
-    func testSettingsSwitchesSetupActionToBackupNowAfterSetup() throws {
-        let settingsSource = try readSource(.reactNativeAppBridge)
-        let controllerSource = try readSource(.backupController)
 
-        XCTAssertTrue(settingsSource.contains("backup.isEncryptedBackupConfigured"))
-        XCTAssertTrue(settingsSource.contains("await model.backup.backUpNow()"))
-        XCTAssertTrue(controllerSource.contains("var isEncryptedBackupConfigured: Bool"))
-        XCTAssertTrue(controllerSource.contains("func backUpNow() async"))
-    }
-
-    func testSignedInBackupCopyShowsPendingSetupBeforeBackupExists() throws {
-        let source = try readSource(.backupController)
-        // The backup controller still routes its summary through the signed-in-aware
-        // copy (signed-in state read via the hub bridge); the copy itself moved with
-        // EncryptedBackupState into LavaSecCore (asserted behaviorally in
-        // EncryptedBackupStateTests).
-        let stateSource = try readSource(.encryptedBackupState)
-
-        XCTAssertTrue(source.contains("encryptedBackupState.displayText(isAccountSignedIn: hub.isAccountSignedIn)"))
-        XCTAssertTrue(stateSource.contains("Pending setup"))
-        XCTAssertTrue(stateSource.contains("Set up encrypted backup for this account."))
+    func testPickerReleasesRejectedPresentationsAndDisconnectedScenes() throws {
+        let picker = try readSource(.accountBackupSettingsView)
+        XCTAssertTrue(picker.contains("UIScene.didDisconnectNotification"))
+        XCTAssertTrue(picker.contains("picker.presentingViewController"))
+        XCTAssertTrue(picker.contains("guard active === picker, let pending"))
+        XCTAssertTrue(picker.contains("NotificationCenter.default.removeObserver"))
     }
 }

@@ -59,7 +59,7 @@ public struct ProtectionStatusPublicationConnectionProof: Equatable, Sendable {
 
 /// Minimal provider-owned operational truth. Observer activation and missed replies never renew it.
 public struct ProtectionStatusPublication: Codable, Equatable, Sendable {
-    /// Matches the existing confirmed observation cadence; it never starts network probes.
+    /// Provider sampling cadence. Status readers never start network probes.
     public static let heartbeatSeconds: TimeInterval = 5
     /// One missed heartbeat is tolerated. The absolute deadline is exclusive and includes sleep.
     public static let leaseSeconds: TimeInterval = 10
@@ -73,6 +73,34 @@ public struct ProtectionStatusPublication: Codable, Equatable, Sendable {
     public let transportGeneration: UInt64?
     public let verificationEpoch: UInt64?
     public let status: ProtectionStatus
+    /// A legacy publication never grants a manual command.
+    public internal(set) var recovery: ConnectivityRecovery? = nil
+
+    /// Reject expired budgets even during the publication lease. The caller also checks
+    /// the active connection identity and intent immediately before mutating it.
+    public func permitsReconnect(clock: ProtectionStatusPublicationClock.Sample, providerLifecycleID: String?,
+                                 connectedAt: Date?, connectionProof: ProtectionStatusPublicationConnectionProof? = nil) -> Bool {
+        guard recovery?.owner == .user, status.recommendsReconnect,
+              recovery?.budget?.retryAt.map({ $0 > clock.date }) ?? true else { return false }
+        return isValid(clock: clock, providerLifecycleID: providerLifecycleID,
+                       connectedAt: connectedAt, connectionProof: connectionProof)
+    }
+
+    /// Revisions can advance during authentication. A new provider, network or episode
+    /// must never inherit a pending tap from the previous incident.
+    public func continuesReconnect(_ earlier: Self) -> Bool {
+        providerLifecycleID == earlier.providerLifecycleID && bootSessionID == earlier.bootSessionID
+            && revision >= earlier.revision && continuousNanoseconds >= earlier.continuousNanoseconds
+            && recovery?.owner == .user && earlier.recovery?.owner == .user
+            && status.isPendingNetworkSetup == earlier.status.isPendingNetworkSetup
+            && recovery?.scope == earlier.recovery?.scope
+    }
+
+    /// Read-only affordance for surfaces without an NE session. Commands must additionally
+    /// validate the connected epoch at the point of execution.
+    public func displaysReconnect(clock: ProtectionStatusPublicationClock.Sample) -> Bool {
+        permitsReconnect(clock: clock, providerLifecycleID: providerLifecycleID, connectedAt: observedAt)
+    }
 
     /// Admits only this live provider, this connected epoch, and a bounded continuous-clock age.
     public func isValid(clock: ProtectionStatusPublicationClock.Sample,
@@ -102,7 +130,8 @@ public struct ProtectionStatusPublication: Codable, Equatable, Sendable {
     /// shown. This never grants connected ownership, repairs, or positive evidence.
     public func pendingStartupStatus(clock: ProtectionStatusPublicationClock.Sample,
                                      notBefore: Date) -> ProtectionStatus? {
-        guard status.isPendingNetworkSetup, schemaVersion == 1, revision > 0,
+        guard status.isPendingNetworkSetup,
+              status != .networkSetupBlocked || recovery?.owner == .user, schemaVersion == 1, revision > 0,
               !providerLifecycleID.isEmpty, !bootSessionID.isEmpty,
               bootSessionID == clock.bootSessionID, observedAt >= notBefore,
               observedAt <= clock.date, clock.continuousNanoseconds >= continuousNanoseconds,
@@ -134,11 +163,19 @@ public struct ProtectionStatusPublisher: Sendable {
     private var providerLifecycleID: String?
     private var connection: UInt64?
     private var revision: UInt64 = 0
+    private var checkingSince: Double?
     public init() {}
+
+    /// End active checking at the suspension boundary. The next observation can arrive
+    /// before wake or without it, including a DNS-only status read. Never renew a lease here.
+    public mutating func suspendChecking() {
+        checkingSince = nil
+    }
 
     /// Samples real provider state. Identity, transport and verification changes invalidate old proof.
     public mutating func observe(_ evidence: ProtectionStatusEvidence,
-                                 clock: ProtectionStatusPublicationClock.Sample) -> ProtectionStatusPublication? {
+                                 clock: ProtectionStatusPublicationClock.Sample,
+                                 inputs: ConnectivityRecoveryInputs) -> ProtectionStatusPublication? {
         guard let id = evidence.providerLifecycleID, !id.isEmpty, let boot = clock.bootSessionID else { return nil }
         // INV-STATUS-1: reducer deadlines use the same sleep-inclusive clock as the lease.
         // Wall dates remain presentation/health timestamps and cannot fast-forward establishment.
@@ -146,6 +183,7 @@ public struct ProtectionStatusPublisher: Sendable {
         if providerLifecycleID != id {
             state = .init()
             revision = 0
+            checkingSince = nil
             providerLifecycleID = id
             let effects = ChainedConnectLifecyclePolicy.reduce(state: &state,
                 event: .statusChanged(.connected, onDemandConfirmed: true, userInitiated: false,
@@ -169,7 +207,13 @@ public struct ProtectionStatusPublisher: Sendable {
         }
         let projection = state.projection
         let pause = evidence.pauseUntil.flatMap { $0 > clock.date ? $0 : nil }
-        let status: ProtectionStatus = !evidence.lifecycleIsActive ? .unavailable
+        let decision = ConnectivityHealthSupervisor.decide(evidence, inputs: inputs, now: clock.date)
+        var status: ProtectionStatus = !evidence.lifecycleIsActive ? .unavailable
+            : decision.step == .waitForPath ? .connected(.networkUnavailable)
+            : decision.step == .reconnect && evidence.startupPhase == nil ? .connected(.needsReconnect)
+            : (decision.step == .checkDNS || decision.step == .verifyTunnelDNS)
+                && decision.service == .checking && evidence.startupPhase == nil
+                && evidence.chainedFailure != true ? .rechecking
             : evidence.startupPhase?.status ?? .resolve(lifecycle: .connected,
             pauseUntil: pause, chainedEstablishing: projection.claim == .establishing,
             observationUnavailable: projection.claim == .checking,
@@ -180,13 +224,21 @@ public struct ProtectionStatusPublisher: Sendable {
                 authority: .init(chainedIsLatched: evidence.isChained), now: clock.date).verdict(for: .internetPath).level != .healthy,
             setupReady: projection.setupReady,
             runtimeCondition: evidence.runtimeCondition ?? .normal,
-            connectivity: ProtectionConnectivityPolicy.assessment(isConnected: true, health: evidence.health,
-                now: clock.date).severity)
+            connectivity: decision.severity)
+        // A renewed lease proves the provider is alive, never that a check is progressing.
+        // Bound one uninterrupted wait across path churn. Sleep does not spend the wake window.
+        if status == .rechecking, evidence.runtimeCondition != .suspended {
+            let start = checkingSince ?? elapsedNow
+            checkingSince = start
+            if elapsedNow - start >= ProtectionStatusPublication.leaseSeconds { status = .unavailable }
+        } else {
+            checkingSince = nil
+        }
         revision &+= 1
         return .init(schemaVersion: 1, providerLifecycleID: id, revision: revision,
             observedAt: clock.date, bootSessionID: boot, continuousNanoseconds: clock.continuousNanoseconds,
             sessionGeneration: evidence.sessionGeneration, transportGeneration: evidence.transportGeneration,
-            verificationEpoch: evidence.verificationEpoch, status: status)
+            verificationEpoch: evidence.verificationEpoch, status: status, recovery: decision)
     }
 }
 
@@ -214,6 +266,9 @@ public struct ProtectionStatusPublicationReader: Sendable {
         guard let publication, publication.isValid(clock: clock, providerLifecycleID: providerLifecycleID,
             connectedAt: connectedAt, connectionProof: connectionProof) else { return .unavailable }
         if case .paused(let until) = publication.status, until <= clock.date { return .unavailable }
+        if publication.status.recommendsReconnect,
+           !publication.permitsReconnect(clock: clock, providerLifecycleID: providerLifecycleID,
+                                          connectedAt: connectedAt, connectionProof: connectionProof) { return .rechecking }
         return publication.status
     }
 }

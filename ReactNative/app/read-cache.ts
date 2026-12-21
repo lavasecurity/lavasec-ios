@@ -30,8 +30,7 @@ export function mayInteractWithPresentation(app?:AppStore):boolean {
 
 export function readPrivacyScope(snapshot: AppSnapshot): string {
   const ordered = (values?: Record<string, boolean>) => Object.entries(values ?? {}).sort(([a], [b]) => a.localeCompare(b));
-  return JSON.stringify([snapshot.account?.signedIn, snapshot.account?.status, snapshot.account?.detail,
-    snapshot.session?.passcode, ordered(snapshot.session?.protectedActions), ordered(snapshot.session?.logs),
+  return JSON.stringify([snapshot.session?.passcode, ordered(snapshot.session?.protectedActions), ordered(snapshot.session?.logs),
     snapshot.security?.unavailable, snapshot.security?.readRevision, snapshot.security?.sourceRevision,snapshot.security?.ownerRevision,snapshot.security?.displayClearRevision]);
 }
 
@@ -55,12 +54,12 @@ export function readDisplayScope(snapshot:AppSnapshot):string {
 /** Unsaved forms belong to an owner/privacy boundary, independent of ordinary native refresh or clear revisions. */
 export function presentationOwnerScope(snapshot:AppSnapshot):string {
   const ordered=Object.entries(snapshot.session?.protectedActions??{}).sort(([a],[b])=>a.localeCompare(b));
-  const owner=snapshot.security?.ownerRevision??[snapshot.account?.signedIn,snapshot.account?.status,snapshot.account?.detail,snapshot.security?.sourceRevision];
+  const owner=snapshot.security?.ownerRevision??snapshot.security?.sourceRevision;
   return JSON.stringify([owner,mayRetainPresentationFrame(snapshot)?undefined:snapshot.session?.passcode,ordered,snapshot.security?.unavailable]);
 }
 
 /** Ordinary settings scaffolds survive policy edits; actual owner replacement still retires their viewport. */
 export function presentationScaffoldOwnerScope(snapshot:AppSnapshot):string {
-  const owner=snapshot.security?.ownerRevision??[snapshot.account?.signedIn,snapshot.account?.status,snapshot.account?.detail,snapshot.security?.sourceRevision];
+  const owner=snapshot.security?.ownerRevision??snapshot.security?.sourceRevision;
   return JSON.stringify([owner,snapshot.security?.unavailable]);
 }

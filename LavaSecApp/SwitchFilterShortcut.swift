@@ -91,10 +91,13 @@ struct SwitchFilterIntent: AppIntent {
         // signal — superseding the earlier always-silent stance that pointed users at Shortcuts' "Notify
         // When Run". The Focus extension additionally banners refusals ("Couldn't switch") — that path has
         // no dialog and lives with the deferred-launch gap (see `OutcomeFeedback`).
-        let outcome = await FocusSwitchEnvironment.performSwitch(
-            toFilterID: filter.id,
-            feedback: .systemOwnedDialog
-        )
+        let filter = self.filter
+        let outcome = await ProtectionLifecycleExecution.runSharedWrite {
+            await FocusSwitchEnvironment.performSwitch(
+                toFilterID: filter.id,
+                feedback: .systemOwnedDialog
+            )
+        } ?? .disallowed
 
         // Map the engine's outcome to a dialog, PRE-RESOLVED in THIS (app) process to the app's pinned UI
         // language — NOT handed to Shortcuts as a bare `LocalizedStringResource`. A bare resource is resolved
@@ -151,7 +154,7 @@ struct SwitchFilterIntent: AppIntent {
             dialog = IntentDialog(stringLiteral:
                 LavaCoreStrings.localizedFormat("dialog.filterWillApplyAutomatically", languageCode: languageCode, filter.displayName))
         case .disallowed:
-            // Auth-to-edit gate on (or the impossible container-unavailable case). A headless intent can't
+            // Auth gate, unavailable storage or refused execution time. A headless intent can't
             // prompt for auth, so the engine safely no-ops — and the switch DID NOT HAPPEN, so this is an
             // ERROR, not a result: throwing halts any downstream shortcut actions that assumed the switch,
             // Siri speaks the message, the Shortcuts app displays it, and a failed silent automation is

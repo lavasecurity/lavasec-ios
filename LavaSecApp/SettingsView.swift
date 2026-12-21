@@ -61,7 +61,7 @@ enum SettingsRoute: Hashable {
     var securityReason: String {
         switch self {
         case .account:
-            return "Open Account & Backup settings"
+            return "Encrypted Backup"
         case .upgrade:
             return "Open plan settings"
         case .customization:

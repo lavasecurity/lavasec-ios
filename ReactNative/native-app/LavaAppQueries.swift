@@ -254,7 +254,7 @@ extension LavaAppBridge {
         let attributes = source.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path) }
         let modified = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
         let size = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
-        return PresentationCacheScope(owner: model.account.accountAuthState.connections.all.map { $0.session.userID }.sorted().joined(separator: ":"),
+        return PresentationCacheScope(owner: "local",
             resource: json(input), sourceRevision: "\(presentationSourceGeneration):\(modified):\(size)",
             logPolicy: "\(model.configuration.keepFilteringCounts):\(model.configuration.keepDomainDiagnostics):\(model.configuration.keepNetworkActivity):\(presentationClearRevision)",
             authorizationPolicyGeneration: String(security.viewAuthenticationRevision))
@@ -341,8 +341,11 @@ extension LavaAppBridge {
         case "share.query":
             return try await shareCardQuery(input)
         case "network.query":
-            model.refreshNetworkActivityLog(force: true)
-            return model.networkActivityLog.entries.map { entry -> [String: Any] in
+            // The screen polls every few seconds. The read gate's revision changes on every append,
+            // so an unchanged log is not replayed again. The screen shows the newest 1,000 rows;
+            // the local export carries the full seven days.
+            model.refreshNetworkActivityLog()
+            return model.networkActivityLog.entries.prefix(1_000).map { entry -> [String: Any] in
                 let theme = entry.event.activityTheme
                 return ["id": entry.id.uuidString, "title": entry.eventLine, "subtitle": entry.lavaStateLine,
                     "metadata": entry.timestampLine,

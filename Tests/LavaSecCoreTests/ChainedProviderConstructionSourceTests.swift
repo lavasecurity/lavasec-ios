@@ -260,7 +260,7 @@ final class ChainedProviderConstructionSourceTests: XCTestCase {
     /// `ChainedSurrenderRecovery` (persist FIRST, restart always — executable-tested in
     /// the package), the restart is the tunnel cancel, and the whole sink body never
     /// touches `dnsStateQueue` — the engine queue must never wait on the DNS confinement.
-    func testTheSurrenderPersistsBeforeItRestartsAndNeverTouchesTheDNSQueue() throws {
+    func testTheSurrenderPersistsBeforeItRestartsAndNeverWaitsForTheDNSQueue() throws {
         let provider = try readPacketTunnelProviderSource()
         let block = try sourceBlock(
             in: provider,
@@ -268,7 +268,7 @@ final class ChainedProviderConstructionSourceTests: XCTestCase {
             endingBefore: "// MARK: - Chained runtime types (S8.8b)")
         XCTAssertTrue(block.contains("ChainedSurrenderRecovery.perform("))
         let persist = try XCTUnwrap(block.range(of: "recordChainedSurrender("))
-        let restart = try XCTUnwrap(block.range(of: "cancelTunnelWithError(nil)"))
+        let restart = try XCTUnwrap(block.range(of: "commitModeTransition(.surrender, generation: lifecycleGeneration)"))
         XCTAssertTrue(
             persist.lowerBound < restart.lowerBound,
             "the suppression must be durable before the restart begins")
@@ -283,11 +283,11 @@ final class ChainedProviderConstructionSourceTests: XCTestCase {
                     "ChainedStartupFailureMarker.record(",
                     "surrender.markerReason(suppressionPersisted: suppressionPersisted)",
                     "connectivitySignalNotifier.postNotification(",
-                    "cancelTunnelWithError(nil)",
+                    "commitModeTransition(.surrender, generation: lifecycleGeneration)",
                 ], in: block),
             "the app-visible terminal marker and nudge must precede the provider cancellation")
         XCTAssertFalse(
-            block.contains("dnsStateQueue"),
+            block.contains("dnsStateQueue.sync"),
             "the surrender sink runs on the engine queue and must never wait on the DNS "
                 + "confinement (INV-QUEUE-1)")
     }
@@ -335,7 +335,9 @@ final class ChainedProviderConstructionSourceTests: XCTestCase {
             "the chained arm must forward the arrays whole AND stop on a refused batch — "
                 + "a stale loop from a previous lifecycle dies here or competes forever")
         XCTAssertTrue(
-            block.contains("guard isCurrentTunnelLifecycle(lifecycleGeneration) else {"),
+            block.contains("guard acceptDNSOnlyBatch(lifecycleGeneration) else {")
+                && block.contains("guard self.isCurrentTunnelLifecycle(lifecycleGeneration) else { return false }")
+                && block.contains("self.resumeAfterMissedWakeIfNeeded()"),
             "the DNS-only arm must carry its own retirement token — it has no driver to "
                 + "refuse for it, and a stale DNS-only loop in a chained lifecycle "
                 + "discards the data packets it steals")

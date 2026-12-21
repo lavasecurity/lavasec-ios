@@ -935,6 +935,19 @@ final class ResolverHealthEvidenceTests: XCTestCase {
         )
     }
 
+    func testSameKindInterfaceHandoffClearsTheOldFailureButAnEquivalentCallbackDoesNot() {
+        for changed in [false, true] {
+            let state = seededState()
+            let result = ResolverHealthReducer.reduce(state: state, event: .networkPathObserved(
+                .init(previousKind: .wifi, previousIsSatisfied: true, kind: .wifi, isSatisfied: true,
+                      observedAt: later, physicalInterfaceChanged: changed)), projectingOnto: providerOwnedBase())
+            XCTAssertEqual(result.state.session.networkChangeCount, state.session.networkChangeCount + (changed ? 1 : 0))
+            XCTAssertEqual(result.state.episode.consecutiveUpstreamFailureCount,
+                           changed ? 0 : state.episode.consecutiveUpstreamFailureCount)
+            XCTAssertEqual(result.state.session.lastNetworkChangeAt, changed ? later : state.session.lastNetworkChangeAt)
+        }
+    }
+
     private func seededState() -> ResolverHealthEvidenceState {
         ResolverHealthEvidenceState(
             identity: ResolverIdentityEvidence(

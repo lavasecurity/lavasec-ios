@@ -364,24 +364,7 @@ extension PacketTunnelProvider {
             // handshake sampler's QA probe. Copy only the running provider's observations.
             dnsStateQueue.async { [weak self] in
                 guard let self else { completion.complete(nil); return }
-                let now = Date()
-                let chained = self.tunnelLifecycleIsActive && self.currentTunnelDataPathMode().isChainedUpstream
-                let runtime = chained ? self.chainedRuntime?.driver.snapshotStatusEvidence() : nil
-                let stats = self.tunnelStartupDidComplete ? runtime?.statistics : nil
-                let pause = self.protectionPauseStateQueue.sync { self.cachedTemporaryProtectionPauseUntil }
-                var evidence = ProtectionStatusEvidence(sampledAt: now,
-                    lifecycleIsActive: self.tunnelLifecycleIsActive, health: self.health,
-                    pauseUntil: pause, isChained: chained,
-                    sessionGeneration: stats?.sessionGeneration, forwardedBytes: stats?.forwardedNonDNSByteCount,
-                    transportGeneration: stats?.transportGeneration,
-                    setupReady: self.tunnelStartupDidComplete && stats?.setupReady == true,
-                    providerLifecycleID: self.protectionStatusLifecycleID,
-                    verificationEpoch: runtime?.verificationEpoch,
-                    forwardingBaseline: runtime?.forwardingBaseline ?? 0,
-                    runtimeCondition: runtime?.runtimeCondition ?? (chained ? .recovering : .normal),
-                    statusPublication: self.protectionStatusPublication,
-                    chainedFailure: self.latchedDataPathRefusal == .chainedSurrendered
-                        && self.latchedDataPathRefusalGeneration == self.tunnelLifecycleGeneration)
+                var evidence = self.currentProtectionStatusEvidence()
                 evidence.statusPublication = self.sampleProtectionStatusPublication(evidence: evidence)
                 completion.complete(try? JSONEncoder().encode(evidence))
             }

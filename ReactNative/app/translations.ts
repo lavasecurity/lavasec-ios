@@ -1709,7 +1709,7 @@ export const translations: Record<string, Record<string,string>> = {
     "Cryptographic core — Noise handshake and transport encryption — for a user-supplied WireGuard upstream. No logo or provider branding is shown.": "Kryptografischer Kern – Noise-Handshake und Transportverschlüsselung – für einen vom Nutzer bereitgestellten WireGuard-Upstream. Kein Logo oder Anbieterbranding wird angezeigt.",
     "The app fetches the upstream source URL directly and processes the downloaded list locally on this device.": "Die App ruft die Upstream-Quell-URL direkt ab und verarbeitet die heruntergeladene Liste lokal auf diesem Gerät.",
     "Attribution and source identification for a selectable or guardrail DNS blocklist.": "Namensnennung und Quellenangabe für eine auswählbare DNS-Blockliste oder Sicherheitsliste.",
-    "Third-party names identify services, sign-in providers, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "Namen Dritter kennzeichnen Dienste, Anmeldeanbieter, Datenquellen oder Open-Source-Bibliotheken in Lava. Lava Security ist mit diesen Anbietern oder Projekten weder verbunden noch von ihnen unterstützt, gesponsert oder geprüft.",
+    "Third-party names identify services, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "Namen Dritter kennzeichnen Dienste, Datenquellen oder Open-Source-Bibliotheken in Lava. Lava Security ist mit diesen Anbietern oder Projekten weder verbunden noch von ihnen unterstützt, gesponsert oder geprüft.",
     "%1$@ is a third-party source shown for attribution and source identification. License: %2$@. Owner or project: %3$@.": "%1$@ ist eine Drittanbieterquelle zur Namensnennung und Quellenangabe. Lizenz: %2$@. Inhaber oder Projekt: %3$@.",
     "Third-party source project": "Drittanbieter-Quellprojekt",
     "Pause for %d minutes": "Für %d Minuten pausieren",
@@ -1835,7 +1835,13 @@ export const translations: Record<string, Record<string,string>> = {
     "Waiting for network setup": "Warten auf Netzwerkeinrichtung",
     "Network setup is blocked. Lava is checking for recovery automatically.": "Die Netzwerkeinrichtung ist blockiert. Lava prüft automatisch, ob sie fortgesetzt werden kann.",
     "Checking protection": "Schutz wird geprüft",
-    "Lava is checking protection after waking.": "Lava prüft den Schutz nach dem Aufwachen."
+    "Waiting for a network response.": "Warten auf eine Antwort vom Netzwerk.",
+    "Lava is checking protection after waking.": "Lava prüft den Schutz nach dem Aufwachen.",
+    "Export Backup": "Backup exportieren",
+    "Import Backup": "Backup importieren",
+    "Could not open this backup file.": "Diese Backupdatei konnte nicht geöffnet werden.",
+    "Each file has its own eight words. They can unlock it offline.": "Jede Datei hat acht eigene Wörter. Damit lässt sie sich offline entsperren.",
+    "Keep the file and recovery phrase in separate places.": "Bewahre die Datei und die Wiederherstellungsphrase getrennt auf."
   },
   "en": {
     "%@ list wasn’t imported because it’s no longer available.": "%@ list wasn’t imported because it’s no longer available.",
@@ -3546,7 +3552,7 @@ export const translations: Record<string, Record<string,string>> = {
     "Cryptographic core — Noise handshake and transport encryption — for a user-supplied WireGuard upstream. No logo or provider branding is shown.": "Cryptographic core — Noise handshake and transport encryption — for a user-supplied WireGuard upstream. No logo or provider branding is shown.",
     "The app fetches the upstream source URL directly and processes the downloaded list locally on this device.": "The app fetches the upstream source URL directly and processes the downloaded list locally on this device.",
     "Attribution and source identification for a selectable or guardrail DNS blocklist.": "Attribution and source identification for a selectable or guardrail DNS blocklist.",
-    "Third-party names identify services, sign-in providers, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "Third-party names identify services, sign-in providers, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.",
+    "Third-party names identify services, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "Third-party names identify services, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.",
     "%1$@ is a third-party source shown for attribution and source identification. License: %2$@. Owner or project: %3$@.": "%1$@ is a third-party source shown for attribution and source identification. License: %2$@. Owner or project: %3$@.",
     "Third-party source project": "Third-party source project",
     "Pause for %d minutes": "Pause for %d minutes",
@@ -3672,7 +3678,13 @@ export const translations: Record<string, Record<string,string>> = {
     "Waiting for network setup": "Waiting for network setup",
     "Network setup is blocked. Lava is checking for recovery automatically.": "Network setup is blocked. Lava is checking for recovery automatically.",
     "Checking protection": "Checking protection",
-    "Lava is checking protection after waking.": "Lava is checking protection after waking."
+    "Waiting for a network response.": "Waiting for a network response.",
+    "Lava is checking protection after waking.": "Lava is checking protection after waking.",
+    "Export Backup": "Export Backup",
+    "Import Backup": "Import Backup",
+    "Could not open this backup file.": "Could not open this backup file.",
+    "Each file has its own eight words. They can unlock it offline.": "Each file has its own eight words. They can unlock it offline.",
+    "Keep the file and recovery phrase in separate places.": "Keep the file and recovery phrase in separate places."
   },
   "fr": {
     "%@ list wasn’t imported because it’s no longer available.": "%@ liste n’a pas été importée, car elle n’est plus disponible.",
@@ -5383,7 +5395,7 @@ export const translations: Record<string, Record<string,string>> = {
     "Cryptographic core — Noise handshake and transport encryption — for a user-supplied WireGuard upstream. No logo or provider branding is shown.": "Cœur cryptographique — négociation Noise et chiffrement du transport — pour une connexion WireGuard fournie par l’utilisateur. Aucun logo ni marque de fournisseur n’est affiché.",
     "The app fetches the upstream source URL directly and processes the downloaded list locally on this device.": "L’application récupère directement l’URL source et traite la liste téléchargée localement sur cet appareil.",
     "Attribution and source identification for a selectable or guardrail DNS blocklist.": "Attribution et identification de la source d’une liste DNS sélectionnable ou de protection.",
-    "Third-party names identify services, sign-in providers, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "Les noms de tiers identifient les services, fournisseurs de connexion, sources de données ou bibliothèques open source inclus dans Lava. Lava Security n’est ni affilié à ces fournisseurs ou projets, ni approuvé, sponsorisé ou examiné par eux.",
+    "Third-party names identify services, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "Les noms de tiers identifient les services, sources de données ou bibliothèques open source inclus dans Lava. Lava Security n’est ni affilié à ces fournisseurs ou projets, ni approuvé, sponsorisé ou examiné par eux.",
     "%1$@ is a third-party source shown for attribution and source identification. License: %2$@. Owner or project: %3$@.": "%1$@ est une source tierce affichée pour l’attribution et l’identification de la source. Licence : %2$@. Propriétaire ou projet : %3$@.",
     "Third-party source project": "Projet source tiers",
     "Pause for %d minutes": "Mettre en pause pendant %d minutes",
@@ -5509,7 +5521,13 @@ export const translations: Record<string, Record<string,string>> = {
     "Waiting for network setup": "En attente de configuration réseau",
     "Network setup is blocked. Lava is checking for recovery automatically.": "La configuration réseau est bloquée. Lava vérifie automatiquement si elle peut reprendre.",
     "Checking protection": "Vérification de la protection",
-    "Lava is checking protection after waking.": "Lava vérifie la protection après la sortie de veille."
+    "Waiting for a network response.": "En attente d’une réponse du réseau.",
+    "Lava is checking protection after waking.": "Lava vérifie la protection après la sortie de veille.",
+    "Export Backup": "Exporter la sauvegarde",
+    "Import Backup": "Importer une sauvegarde",
+    "Could not open this backup file.": "Impossible d’ouvrir ce fichier de sauvegarde.",
+    "Each file has its own eight words. They can unlock it offline.": "Chaque fichier a ses propres huit mots pour le déverrouiller hors ligne.",
+    "Keep the file and recovery phrase in separate places.": "Conservez le fichier et la phrase de récupération séparément."
   },
   "ja": {
     "%@ list wasn’t imported because it’s no longer available.": "%@件のリストは提供が終了したため、インポートされませんでした。",
@@ -7220,7 +7238,7 @@ export const translations: Record<string, Record<string,string>> = {
     "Cryptographic core — Noise handshake and transport encryption — for a user-supplied WireGuard upstream. No logo or provider branding is shown.": "ユーザーが指定したWireGuard接続先の暗号化コア（Noiseハンドシェイクと通信暗号化）です。ロゴやプロバイダーのブランド表示はありません。",
     "The app fetches the upstream source URL directly and processes the downloaded list locally on this device.": "アプリはソースURLから直接取得し、ダウンロードしたリストをこのデバイスで処理します。",
     "Attribution and source identification for a selectable or guardrail DNS blocklist.": "選択可能なDNSブロックリストまたは安全対策用リストの帰属と出典を示します。",
-    "Third-party names identify services, sign-in providers, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "第三者の名称は、Lavaに含まれるサービス、サインインプロバイダー、データソース、オープンソースライブラリを示します。Lava Securityはこれらのプロバイダーやプロジェクトと提携しておらず、承認、支援、審査を受けていません。",
+    "Third-party names identify services, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "第三者の名称は、Lavaに含まれるサービス、データソース、オープンソースライブラリを示します。Lava Securityはこれらのプロバイダーやプロジェクトと提携しておらず、承認、支援、審査を受けていません。",
     "%1$@ is a third-party source shown for attribution and source identification. License: %2$@. Owner or project: %3$@.": "%1$@は帰属と出典を示すために表示する第三者ソースです。ライセンス：%2$@。所有者またはプロジェクト：%3$@。",
     "Third-party source project": "第三者ソースプロジェクト",
     "Pause for %d minutes": "%d分間一時停止",
@@ -7346,7 +7364,13 @@ export const translations: Record<string, Record<string,string>> = {
     "Waiting for network setup": "ネットワーク設定を待機中",
     "Network setup is blocked. Lava is checking for recovery automatically.": "ネットワーク設定が進んでいません。Lavaは復旧できるか自動的に確認しています。",
     "Checking protection": "保護を確認中",
-    "Lava is checking protection after waking.": "Lavaはスリープ解除後の保護状態を確認しています。"
+    "Waiting for a network response.": "ネットワークからの応答を待っています。",
+    "Lava is checking protection after waking.": "Lavaはスリープ解除後の保護状態を確認しています。",
+    "Export Backup": "バックアップを書き出す",
+    "Import Backup": "バックアップを読み込む",
+    "Could not open this backup file.": "このバックアップファイルを開けませんでした。",
+    "Each file has its own eight words. They can unlock it offline.": "ファイルごとに異なる8つの単語で、オフラインでもロックを解除できます。",
+    "Keep the file and recovery phrase in separate places.": "ファイルと復旧フレーズは別々の場所に保管してください。"
   },
   "zh-Hans": {
     "%@ list wasn’t imported because it’s no longer available.": "%@ 个列表已不再提供，因此未导入。",
@@ -9057,7 +9081,7 @@ export const translations: Record<string, Record<string,string>> = {
     "Cryptographic core — Noise handshake and transport encryption — for a user-supplied WireGuard upstream. No logo or provider branding is shown.": "用于用户提供的 WireGuard 上游连接的密码学核心，包括 Noise 握手与传输加密。不显示标志或提供商品牌。",
     "The app fetches the upstream source URL directly and processes the downloaded list locally on this device.": "App 直接从上游来源 URL 下载列表，并在此设备上处理。",
     "Attribution and source identification for a selectable or guardrail DNS blocklist.": "标识可选用或安全防护 DNS 拦截列表的归属与来源。",
-    "Third-party names identify services, sign-in providers, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "第三方名称用于标识 Lava 中的服务、登录提供商、数据来源或开源库。Lava Security 与这些提供商或项目无关联，也未获其背书、赞助或审核。",
+    "Third-party names identify services, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "第三方名称用于标识 Lava 中的服务、数据来源或开源库。Lava Security 与这些提供商或项目无关联，也未获其背书、赞助或审核。",
     "%1$@ is a third-party source shown for attribution and source identification. License: %2$@. Owner or project: %3$@.": "%1$@ 是用于标识归属与来源的第三方来源。许可：%2$@。所有者或项目：%3$@。",
     "Third-party source project": "第三方来源项目",
     "Pause for %d minutes": "暂停 %d 分钟",
@@ -9183,7 +9207,13 @@ export const translations: Record<string, Record<string,string>> = {
     "Waiting for network setup": "正在等待网络设置",
     "Network setup is blocked. Lava is checking for recovery automatically.": "网络设置受阻。Lava 正在自动检查是否可以恢复。",
     "Checking protection": "正在检查保护状态",
-    "Lava is checking protection after waking.": "Lava 正在检查唤醒后的保护状态。"
+    "Waiting for a network response.": "正在等待网络响应。",
+    "Lava is checking protection after waking.": "Lava 正在检查唤醒后的保护状态。",
+    "Export Backup": "导出备份",
+    "Import Backup": "导入备份",
+    "Could not open this backup file.": "无法打开此备份文件。",
+    "Each file has its own eight words. They can unlock it offline.": "每个文件都有独立的八个恢复词，可用于离线解锁。",
+    "Keep the file and recovery phrase in separate places.": "请将文件和恢复短语分开保存。"
   },
   "zh-Hant": {
     "%@ list wasn’t imported because it’s no longer available.": "%@ 個清單已不再提供，因此未匯入。",
@@ -10894,7 +10924,7 @@ export const translations: Record<string, Record<string,string>> = {
     "Cryptographic core — Noise handshake and transport encryption — for a user-supplied WireGuard upstream. No logo or provider branding is shown.": "用於使用者提供的 WireGuard 上游連線的密碼學核心，包括 Noise 交握與傳輸加密。不顯示標誌或提供者品牌。",
     "The app fetches the upstream source URL directly and processes the downloaded list locally on this device.": "App 直接從上游來源 URL 下載清單，並在此裝置上處理。",
     "Attribution and source identification for a selectable or guardrail DNS blocklist.": "標示可選用或安全防護 DNS 封鎖清單的出處與來源。",
-    "Third-party names identify services, sign-in providers, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "第三方名稱用於標示 Lava 中的服務、登入提供者、資料來源或開源程式庫。Lava Security 與這些提供者或專案無關聯，亦未獲其背書、贊助或審核。",
+    "Third-party names identify services, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "第三方名稱用於標示 Lava 中的服務、資料來源或開源程式庫。Lava Security 與這些提供者或專案無關聯，亦未獲其背書、贊助或審核。",
     "%1$@ is a third-party source shown for attribution and source identification. License: %2$@. Owner or project: %3$@.": "%1$@ 是用於標示出處與來源的第三方來源。授權條款：%2$@。擁有者或專案：%3$@。",
     "Third-party source project": "第三方來源專案",
     "Pause for %d minutes": "暫停 %d 分鐘",
@@ -11020,7 +11050,13 @@ export const translations: Record<string, Record<string,string>> = {
     "Waiting for network setup": "正在等待網路設定",
     "Network setup is blocked. Lava is checking for recovery automatically.": "網路設定受阻。Lava 正在自動檢查是否可以恢復。",
     "Checking protection": "正在檢查保護狀態",
-    "Lava is checking protection after waking.": "Lava 正在檢查喚醒後的保護狀態。"
+    "Waiting for a network response.": "正在等待網路回應。",
+    "Lava is checking protection after waking.": "Lava 正在檢查喚醒後的保護狀態。",
+    "Export Backup": "匯出備份",
+    "Import Backup": "匯入備份",
+    "Could not open this backup file.": "無法開啟此備份檔案。",
+    "Each file has its own eight words. They can unlock it offline.": "每個檔案都有專屬的八個復原詞，可用於離線解鎖。",
+    "Keep the file and recovery phrase in separate places.": "請將檔案和復原詞分開保管。"
   },
   "es": {
     "%@ list wasn’t imported because it’s no longer available.": "No se importó %@ lista porque ya no está disponible.",
@@ -12731,7 +12767,7 @@ export const translations: Record<string, Record<string,string>> = {
     "Cryptographic core — Noise handshake and transport encryption — for a user-supplied WireGuard upstream. No logo or provider branding is shown.": "Núcleo criptográfico — negociación Noise y cifrado de transporte — para una conexión WireGuard proporcionada por el usuario. No se muestra ningún logotipo ni marca del proveedor.",
     "The app fetches the upstream source URL directly and processes the downloaded list locally on this device.": "La app obtiene la URL de origen directamente y procesa la lista descargada en este dispositivo.",
     "Attribution and source identification for a selectable or guardrail DNS blocklist.": "Atribución e identificación de la fuente de una lista DNS seleccionable o de protección.",
-    "Third-party names identify services, sign-in providers, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "Los nombres de terceros identifican servicios, proveedores de inicio de sesión, fuentes de datos o bibliotecas de código abierto incluidos en Lava. Lava Security no está afiliado, avalado, patrocinado ni revisado por estos proveedores o proyectos.",
+    "Third-party names identify services, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "Los nombres de terceros identifican servicios, fuentes de datos o bibliotecas de código abierto incluidos en Lava. Lava Security no está afiliado, avalado, patrocinado ni revisado por estos proveedores o proyectos.",
     "%1$@ is a third-party source shown for attribution and source identification. License: %2$@. Owner or project: %3$@.": "%1$@ es una fuente de terceros que se muestra para atribución e identificación. Licencia: %2$@. Propietario o proyecto: %3$@.",
     "Third-party source project": "Proyecto de origen de terceros",
     "Pause for %d minutes": "Pausar durante %d minutos",
@@ -12857,7 +12893,13 @@ export const translations: Record<string, Record<string,string>> = {
     "Waiting for network setup": "Esperando la configuración de red",
     "Network setup is blocked. Lava is checking for recovery automatically.": "La configuración de red está bloqueada. Lava comprueba automáticamente si puede continuar.",
     "Checking protection": "Comprobando la protección",
-    "Lava is checking protection after waking.": "Lava comprueba la protección después de salir del reposo."
+    "Waiting for a network response.": "Esperando una respuesta de la red.",
+    "Lava is checking protection after waking.": "Lava comprueba la protección después de salir del reposo.",
+    "Export Backup": "Exportar copia de seguridad",
+    "Import Backup": "Importar copia de seguridad",
+    "Could not open this backup file.": "No se pudo abrir este archivo de copia de seguridad.",
+    "Each file has its own eight words. They can unlock it offline.": "Cada archivo tiene ocho palabras propias para desbloquearlo sin conexión.",
+    "Keep the file and recovery phrase in separate places.": "Guarda el archivo y la frase de recuperación por separado."
   },
   "ko": {
     "%@ list wasn’t imported because it’s no longer available.": "%@개 목록은 더 이상 제공되지 않아 가져오지 않았습니다.",
@@ -14568,7 +14610,7 @@ export const translations: Record<string, Record<string,string>> = {
     "Cryptographic core — Noise handshake and transport encryption — for a user-supplied WireGuard upstream. No logo or provider branding is shown.": "사용자가 제공한 WireGuard 업스트림을 위한 암호화 코어로 Noise 핸드셰이크와 전송 암호화를 제공합니다. 로고나 제공자 브랜드는 표시하지 않습니다.",
     "The app fetches the upstream source URL directly and processes the downloaded list locally on this device.": "앱은 업스트림 소스 URL에서 직접 가져와 다운로드한 목록을 이 기기에서 로컬로 처리합니다.",
     "Attribution and source identification for a selectable or guardrail DNS blocklist.": "선택 가능하거나 안전 보호용 DNS 차단 목록의 저작자와 출처를 표시합니다.",
-    "Third-party names identify services, sign-in providers, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "타사 이름은 Lava에 포함된 서비스, 로그인 제공자, 데이터 소스 또는 오픈 소스 라이브러리를 나타냅니다. Lava Security는 이러한 제공자나 프로젝트와 제휴하지 않으며 이들의 승인, 후원 또는 검토를 받지 않았습니다.",
+    "Third-party names identify services, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "타사 이름은 Lava에 포함된 서비스, 데이터 소스 또는 오픈 소스 라이브러리를 나타냅니다. Lava Security는 이러한 제공자나 프로젝트와 제휴하지 않으며 이들의 승인, 후원 또는 검토를 받지 않았습니다.",
     "%1$@ is a third-party source shown for attribution and source identification. License: %2$@. Owner or project: %3$@.": "%1$@은 저작자와 출처 표시를 위해 제공되는 타사 소스입니다. 라이선스: %2$@. 소유자 또는 프로젝트: %3$@.",
     "Third-party source project": "타사 소스 프로젝트",
     "Pause for %d minutes": "%d분 동안 일시 정지",
@@ -14694,7 +14736,13 @@ export const translations: Record<string, Record<string,string>> = {
     "Waiting for network setup": "네트워크 설정 대기 중",
     "Network setup is blocked. Lava is checking for recovery automatically.": "네트워크 설정을 진행할 수 없습니다. Lava가 복구 가능한지 자동으로 확인하고 있습니다.",
     "Checking protection": "보호 확인 중",
-    "Lava is checking protection after waking.": "Lava가 잠자기 해제 후 보호 상태를 확인하고 있습니다."
+    "Waiting for a network response.": "네트워크 응답을 기다리는 중입니다.",
+    "Lava is checking protection after waking.": "Lava가 잠자기 해제 후 보호 상태를 확인하고 있습니다.",
+    "Export Backup": "백업 내보내기",
+    "Import Backup": "백업 가져오기",
+    "Could not open this backup file.": "이 백업 파일을 열 수 없습니다.",
+    "Each file has its own eight words. They can unlock it offline.": "파일마다 고유한 단어 8개로 오프라인에서도 잠금을 해제할 수 있습니다.",
+    "Keep the file and recovery phrase in separate places.": "파일과 복구 문구는 따로 보관하세요."
   },
   "pt-BR": {
     "%@ list wasn’t imported because it’s no longer available.": "%@ lista não foi importada porque não está mais disponível.",
@@ -16405,7 +16453,7 @@ export const translations: Record<string, Record<string,string>> = {
     "Cryptographic core — Noise handshake and transport encryption — for a user-supplied WireGuard upstream. No logo or provider branding is shown.": "Núcleo criptográfico — handshake Noise e criptografia de transporte — para uma conexão WireGuard fornecida pelo usuário. Nenhum logotipo ou marca do provedor é exibido.",
     "The app fetches the upstream source URL directly and processes the downloaded list locally on this device.": "O app acessa diretamente a URL de origem e processa a lista baixada localmente neste dispositivo.",
     "Attribution and source identification for a selectable or guardrail DNS blocklist.": "Atribuição e identificação da fonte de uma lista DNS selecionável ou de proteção.",
-    "Third-party names identify services, sign-in providers, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "Os nomes de terceiros identificam serviços, provedores de login, fontes de dados ou bibliotecas de código aberto incluídos no Lava. O Lava Security não é afiliado, aprovado, patrocinado ou revisado por esses provedores ou projetos.",
+    "Third-party names identify services, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "Os nomes de terceiros identificam serviços, fontes de dados ou bibliotecas de código aberto incluídos no Lava. O Lava Security não é afiliado, aprovado, patrocinado ou revisado por esses provedores ou projetos.",
     "%1$@ is a third-party source shown for attribution and source identification. License: %2$@. Owner or project: %3$@.": "%1$@ é uma fonte de terceiros exibida para atribuição e identificação. Licença: %2$@. Proprietário ou projeto: %3$@.",
     "Third-party source project": "Projeto de origem de terceiros",
     "Pause for %d minutes": "Pausar por %d minutos",
@@ -16531,7 +16579,13 @@ export const translations: Record<string, Record<string,string>> = {
     "Waiting for network setup": "Aguardando a configuração de rede",
     "Network setup is blocked. Lava is checking for recovery automatically.": "A configuração de rede está bloqueada. O Lava verifica automaticamente se pode continuar.",
     "Checking protection": "Verificando a proteção",
-    "Lava is checking protection after waking.": "O Lava verifica a proteção após sair do repouso."
+    "Waiting for a network response.": "Aguardando uma resposta da rede.",
+    "Lava is checking protection after waking.": "O Lava verifica a proteção após sair do repouso.",
+    "Export Backup": "Exportar backup",
+    "Import Backup": "Importar backup",
+    "Could not open this backup file.": "Não foi possível abrir este arquivo de backup.",
+    "Each file has its own eight words. They can unlock it offline.": "Cada arquivo tem oito palavras próprias para desbloqueá-lo offline.",
+    "Keep the file and recovery phrase in separate places.": "Guarde o arquivo e a frase de recuperação em locais separados."
   },
   "it": {
     "%@ list wasn’t imported because it’s no longer available.": "%@ lista non è stata importata perché non è più disponibile.",
@@ -18242,7 +18296,7 @@ export const translations: Record<string, Record<string,string>> = {
     "Cryptographic core — Noise handshake and transport encryption — for a user-supplied WireGuard upstream. No logo or provider branding is shown.": "Nucleo crittografico — handshake Noise e crittografia del trasporto — per una connessione WireGuard fornita dall’utente. Non viene mostrato alcun logo o marchio del provider.",
     "The app fetches the upstream source URL directly and processes the downloaded list locally on this device.": "L’app recupera direttamente l’URL della fonte e tratta la lista scaricata localmente su questo dispositivo.",
     "Attribution and source identification for a selectable or guardrail DNS blocklist.": "Attribuzione e identificazione della fonte di una lista DNS selezionabile o di protezione.",
-    "Third-party names identify services, sign-in providers, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "I nomi di terzi identificano servizi, provider di accesso, fonti dati o librerie open source incluse in Lava. Lava Security non è affiliato, approvato, sponsorizzato o esaminato da questi provider o progetti.",
+    "Third-party names identify services, data sources, or open-source libraries included in Lava. Lava Security is not affiliated with, endorsed by, sponsored by, or reviewed by these providers or projects.": "I nomi di terzi identificano servizi, fonti dati o librerie open source incluse in Lava. Lava Security non è affiliato, approvato, sponsorizzato o esaminato da questi provider o progetti.",
     "%1$@ is a third-party source shown for attribution and source identification. License: %2$@. Owner or project: %3$@.": "%1$@ è una fonte di terzi mostrata per attribuzione e identificazione. Licenza: %2$@. Proprietario o progetto: %3$@.",
     "Third-party source project": "Progetto di origine di terzi",
     "Pause for %d minutes": "Pausa per %d minuti",
@@ -18368,6 +18422,12 @@ export const translations: Record<string, Record<string,string>> = {
     "Waiting for network setup": "In attesa della configurazione di rete",
     "Network setup is blocked. Lava is checking for recovery automatically.": "La configurazione di rete è bloccata. Lava verifica automaticamente se può riprendere.",
     "Checking protection": "Verifica della protezione",
-    "Lava is checking protection after waking.": "Lava verifica la protezione dopo il risveglio."
+    "Waiting for a network response.": "In attesa di una risposta dalla rete.",
+    "Lava is checking protection after waking.": "Lava verifica la protezione dopo il risveglio.",
+    "Export Backup": "Esporta backup",
+    "Import Backup": "Importa backup",
+    "Could not open this backup file.": "Impossibile aprire questo file di backup.",
+    "Each file has its own eight words. They can unlock it offline.": "Ogni file ha otto parole dedicate per sbloccarlo offline.",
+    "Keep the file and recovery phrase in separate places.": "Conserva il file e la frase di recupero separatamente."
   }
 };

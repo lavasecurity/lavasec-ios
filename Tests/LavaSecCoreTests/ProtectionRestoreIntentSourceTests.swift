@@ -148,7 +148,7 @@ final class ProtectionRestoreIntentSourceTests: XCTestCase {
 
         XCTAssertTrue(actions.contains("await disableProtection(persistsExplicitIntent: true)"))
         XCTAssertTrue(actions.contains("await enableProtection(persistsExplicitIntent: true)"))
-        XCTAssertTrue(actions.contains("await reconnectProtectionNow(persistsExplicitIntent: true)"))
+        XCTAssertTrue(actions.contains("await reconnectProtectionNow(persistsExplicitIntent: true, recoveryAuthorization:"))
         XCTAssertTrue(enable.contains("persistsExplicitIntent: Bool = false"))
         XCTAssertTrue(reconnect.contains("persistsExplicitIntent: Bool = false"))
 

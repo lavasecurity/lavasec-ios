@@ -1,4 +1,31 @@
-# Reviewed backup restore
+# Encrypted backup files
+
+Settings offers Export Backup and Import Backup. The app authorizes both actions
+locally. It has no Lava sign-in, backup service, upload queue or remote lookup.
+The Files destination is the user's choice. A third-party file provider may sync
+the encrypted document or need a connection to retrieve it.
+
+## Export and unlock
+
+Each export uses a fresh content key and a new eight-word recovery phrase.
+The user must acknowledge saving the phrase. An optional passkey adds a second
+way to unwrap the same key. Registration uses a distinct random handle to avoid
+replacing a credential used by an earlier file. A separate assertion must return
+the matching credential and a PRF result before export can proceed.
+
+`PortableBackupFile` authenticates the version 2 header and key slots with
+the AES-GCM payload. The file includes salts and an optional passkey credential
+identifier. It excludes the phrase, passkey secret and PRF result. Inputs are
+bounded to 8 MiB. The app writes only ciphertext to a protected temporary file,
+then removes it when the picker returns. Cancellation allows a retry.
+
+The passkey provider handles credential availability and synchronization.
+Keep the associated domain for `lavasecurity.app`. A locally available file
+and its original phrase suffice for offline import, even if passkey access is
+unavailable. Keep the phrase separate from the file. Android portable v1 and
+legacy remote envelopes require separate migration.
+
+## Review and apply
 
 `BackupRestorePlan` in AppServices owns resolver validation, the effective restored pair
 and its before/after review. It normalizes the whole library and projects its active filter
@@ -7,25 +34,11 @@ for filter changes, including custom source definitions replaced under an existi
 Custom names resolve from the reviewed filter, and changed accepted-content versions get
 a separate notice because they can change which cached rules are usable.
 
-`BackupController` owns the transient envelope and unlock material. **Review Backup** only
-unlocks and prepares a review. **Restore Backup** consumes that review once, validates its
-current basis and calls the hub's persistence owner under a maintenance lease. The reviewed
-envelope and any new unlock key remain in memory during that asynchronous write. Closing
-the review discards it. A cancelled unlock cannot leave a later review pending.
-
-After a durable configuration write, the controller rechecks account, lifecycle,
-replacement token, deletion intent and the exact previous local backup state. A changed
-account, pre-commit failure or newer local backup discards the review without persisting its
-ciphertext or key. This also holds after relaunch: no uncommitted envelope exists to be
-mistaken for enabled backup. The controller reconciles normalized configuration in memory,
-then commits the local key/envelope and explicit enablement without another suspension.
-A synchronous commit failure restores the prior envelope and upload evidence before any
-fallible key rollback. Configuration already committed by the hub is not rolled back. The hub returns a distinct
-completion when the pair landed but later artifact publication failed; the controller still
-commits its working key/envelope and the UI says “Backup restored” with “Filtering could
-not update.” Cancellation before apply prevents the write; cancellation after a durable
-pair cannot discard its working key for the same account. Account replacement still
-prevents the old review from enabling backup for the new account.
+`BackupController` authorizes a single confirmation for the prepared review.
+Unlocking or closing a review never replaces settings. The hub reports a distinct
+outcome if the reviewed configuration and library were durably written but the
+filtering artifacts could not be published. The UI must retain that result even
+when the app was temporarily covered during the write.
 
 Every restore method follows this boundary. Changed DNS settings require a separate
 acknowledgement. Invalid primary/fallback endpoints, including dormant saved values, are
@@ -43,15 +56,10 @@ cannot disappear among unchanged entries. Confirmation checks the in-memory pair
 configuration generation. The shared writer repeats the generation fence under its lock,
 so an extension commit cannot be overwritten between review and persistence.
 
-No phrase-derived verifier is stored on a server. Account access plus a phished recovery
-phrase cannot be distinguished cryptographically from legitimate recovery; the validated,
-explicit review is the binding defense. Backup metadata is not trusted device provenance.
-
-`BackupRestorePlanTests` exercises validation, changes, stale confirmation and the actual
-write fence. The executable native controller harness covers account changes, failed writes, relaunch
-and local-backup ownership. App source checks cover commit order, separate UI actions, cancellation and
-recording/DNS presentation. Simulator compilation verifies target wiring; it does not
-establish physical-device consent, VoiceOver or VPN behavior.
+File metadata cannot prove who created the backup. Review the effective
+changes before accepting them. `BackupRestorePlanTests` covers validation,
+stale confirmation and the write fence. Device acceptance includes Files,
+VoiceOver, passkey recovery and VPN behavior.
 
 ## Import replacement
 
@@ -64,16 +72,9 @@ the app rechecks the target and reconciled subset and requires a fresh review if
 The existing active/inactive persistence and current-active-target guards remain the writers.
 The unused onboarding-only direct-replacement mode has been removed.
 
-## Confirmed account-deletion cleanup
+## Upgrades
 
-Account removal acknowledges its Keychain preparation before the server request.
-New preparations include a unique operation ID. If the server succeeds but the
-Keychain becomes unreadable or rejects promotion to local cleanup, the controller
-retains that confirmation in memory and attempts a supplemental local receipt.
-Reload accepts the receipt only beside the exact readable version-3 preparation,
-with matching account and operation IDs. It grants local cleanup only, never an
-upload, enablement, or another account's remote deletion. This keeps partial key
-retirement retryable after sign-out and, when the receipt is retained, relaunch.
-Missing/corrupt proof or failure of all persistent confirmation writes remains
-conservatively fenced after restart; defaults never replace the primary durable
-fence. Completed Off and a later operation cannot inherit an old receipt.
+After protected data becomes available, retire obsolete login sessions.
+Preserve prior encrypted snapshots and recovery material. Release depends on
+a separate migration window for users with remote-only data. Backend retirement
+and deletion require separate approval.

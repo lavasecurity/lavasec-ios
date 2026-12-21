@@ -12,17 +12,17 @@ final class GuardRetryLayoutSourceTests: XCTestCase {
         XCTAssertFalse(source.contains("ActivityDateTodayButton"))
     }
 
-    func testReconnectStateDoesNotAddSecondaryActionRow() throws {
-        let rootViewSource = try readSource(.rootView)
-
-        XCTAssertFalse(
-            rootViewSource.contains("showsProtectionTurnOffSecondaryAction"),
-            "Guard retry should change the primary button in place instead of adding a secondary action row."
-        )
-        XCTAssertFalse(
-            rootViewSource.contains("viewModel.turnOffProtection()"),
-            "Guard retry should not add an extra turn-off row beneath the primary button."
-        )
+    func testGuardBridgeProjectsAcceptedActionsWithoutAHostOwnedStopRow() throws {
+        let app = try readSource(.appViewModelCore)
+        XCTAssertTrue(app.contains("protectionActionPresentation.pendingActions ?? guardStatusPresentation.actions"))
+        XCTAssertTrue(app.contains("switch protectionActions.primary"))
+        XCTAssertTrue(app.contains("protectionActions.tone.rawValue"))
+        let bridge = try readSource(.reactNativeAppBridge)
+        XCTAssertTrue(bridge.contains("\"actionLayout\": m.protectionActions.layout.rawValue"))
+        XCTAssertFalse(bridge.contains("blockedStopTitle"), "Localized copy cannot select controls.")
+        let host = try readSource(.rootView)
+        XCTAssertFalse(host.contains("showsProtectionTurnOffSecondaryAction"))
+        XCTAssertFalse(host.contains("viewModel.turnOffProtection()"))
     }
 
     func testReconnectStateDoesNotAddDuplicatePanelMessage() throws {

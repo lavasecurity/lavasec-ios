@@ -441,7 +441,7 @@ final class ModuleBoundarySourceTests: XCTestCase {
             majorVersion: 9.1.0
 
         """
-        let approved = packages + """
+        let formerLogin = packages + """
         targets:
           LavaSec:
             type: application
@@ -450,7 +450,7 @@ final class ModuleBoundarySourceTests: XCTestCase {
               - package: GoogleSignIn
                 product: GoogleSignIn
         """
-        XCTAssertNoThrow(try YAMLBoundaryParser(source: approved).xcodeTargets())
+        XCTAssertThrowsError(try YAMLBoundaryParser(source: formerLogin).xcodeTargets())
 
         let unapproved = packages + """
         targets:

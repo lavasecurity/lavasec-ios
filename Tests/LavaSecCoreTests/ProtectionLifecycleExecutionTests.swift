@@ -7,6 +7,73 @@ final class ProtectionLifecycleExecutionTests: XCTestCase {
     private enum FenceKind: CaseIterable { case exclusive, owned, descendant }
     private enum Sentinel: Error { case original }
 
+    func testSharedWriteRefusesUnavailableOrExpiredTimeBeforeTakingLock() async throws {
+        for admitted in [false, true] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            fixture.admitted = admitted
+            fixture.expireDuringBegin = true
+            XCTAssertThrowsError(try ProtectionLifecycleExecution.beginSharedWrite(begin: fixture.begin)) { error in
+                XCTAssertEqual(error as? ProtectionLifecycleExecution.Failure, .backgroundExecutionUnavailable)
+            }
+            XCTAssertEqual(fixture.ends, admitted ? 1 : 0)
+        }
+    }
+
+    func testSharedWriteHoldsExecutionUntilUnlockOnSuccessAndFailure() async throws {
+        for fails in [false, true] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            do {
+                func publish() async throws -> Int {
+                    let end = try ProtectionLifecycleExecution.beginSharedWrite(begin: fixture.begin)
+                    defer { end() }
+                    XCTAssertTrue(fixture.active)
+                    let fence = try XCTUnwrap(ProtectionLifecycleMutationFence.acquire(lockFileURL: fixture.url, wait: false))
+                    defer { fence.release() }
+                    fixture.expire?()
+                    await Task.yield()
+                    XCTAssertEqual(fixture.ends, 0)
+                    if fails { throw Sentinel.original }
+                    return 42
+                }
+                let result = try await publish()
+                XCTAssertFalse(fails)
+                XCTAssertEqual(result, 42)
+            } catch Sentinel.original { XCTAssertTrue(fails) }
+            XCTAssertEqual(fixture.ends, 1)
+            XCTAssertFalse(fixture.active)
+        }
+    }
+
+    func testSharedWritePreservesCommitAfterCancellation() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let gate = CallbackGate()
+        let work = Task { @MainActor in
+            await ProtectionLifecycleExecution.runSharedWrite(begin: fixture.begin) {
+                await gate.wait()
+                XCTAssertTrue(fixture.active)
+                return "committed"
+            }
+        }
+        await gate.waitUntilStarted()
+        fixture.expire?()
+        work.cancel()
+        XCTAssertEqual(fixture.ends, 0)
+        gate.release()
+        let result = await work.value
+        XCTAssertEqual(result, "committed")
+        XCTAssertEqual(fixture.ends, 1)
+
+        fixture.admitted = false
+        let denied = await ProtectionLifecycleExecution.runSharedWrite(begin: fixture.begin) {
+            XCTFail("A refused Shortcut must not acquire the switch lock")
+            return "committed"
+        }
+        XCTAssertNil(denied)
+    }
+
     func testEveryFenceObtainsExecutionTimeBeforeLockingAndUnlocksBeforeEndingIt() async throws {
         for kind in FenceKind.allCases {
             let fixture = try Fixture()

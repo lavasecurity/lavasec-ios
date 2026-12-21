@@ -221,6 +221,7 @@ struct ResolverNetworkPathObservation: Equatable, Sendable {
     /// (task #56). Defaults false so every existing construction keeps today's full-reset behavior and
     /// all existing effect-array pins stay green.
     var chainedTunnelledDNSCarryUnchanged = false
+    var physicalInterfaceChanged = false
 }
 
 struct ResolverRuntimeResetObservation: Equatable, Sendable {
@@ -478,6 +479,7 @@ enum ResolverHealthReducer {
             let meaningfullyChanged =
                 observation.previousKind != observation.kind
                 || observation.previousIsSatisfied != observation.isSatisfied
+                || observation.physicalInterfaceChanged
 
             if isInitial {
                 effects = [

@@ -19,6 +19,123 @@ import LavaSecKit
 extension PacketTunnelProvider {
     // MARK: - Smoke probe scheduling & result application
 
+    // One T0 executor, two distinct permissions. Only a driver claim may confirm
+    // an existing outage. Idle verification can produce positive evidence only.
+    // pinned: PacketTunnelDNSRuntimeSourceTests.testIdleCanaryReleasesItsClaimOnAllAbortedWork
+    func requestChainedDNSCheckIfDue() {
+        dispatchPrecondition(condition: .onQueue(dnsStateQueue))
+        guard let runtime = chainedRuntime, tunnelStartupDidComplete,
+              latestMonitoredPathIsSatisfied, let decision = protectionStatusPublication?.recovery,
+              decision.scope == recoveryScopeID else { return }
+        switch decision.step {
+        case .verifyTunnelDNS:
+            runChainedDNSCheck(driver: runtime.driver, decision: decision, token: nil)
+        case .checkTunnelDNS:
+            runtime.engineQueue.enqueue { [weak self, weak driver = runtime.driver] in
+                guard let self, let driver, let token = driver.claimTunnelDNSCheck() else { return }
+                self.dnsStateQueue.async { [weak self] in
+                    guard let self else { driver.abandonTunnelDNSCheck(token); return }
+                    self.runChainedDNSCheck(driver: driver, decision: decision, token: token)
+                }
+            }
+        default: break
+        }
+    }
+
+    private func runChainedDNSCheck(driver: ChainedOutageDriver, decision: ConnectivityRecovery, token: UInt64?) {
+        let evidence = currentProtectionStatusEvidence()
+        guard chainedRuntime?.driver === driver, let context = TunnelDNSContext(evidence),
+              recoveryDecision(now: Date()) == decision,
+              let route = currentTunnelledPlainDNSRoute(),
+              let serial = token ?? tunnelVerification.claim(in: context) else {
+            if let token { driver.abandonTunnelDNSCheck(token) }
+            return
+        }
+        // Every exit settles the claim exactly once. A driver claim returns to the driver.
+        // An idle check that ends without a current verdict only returns its pacing slot:
+        // a check fenced out by path churn is not evidence that DNS went unanswered.
+        // pinned: PacketTunnelDNSRuntimeSourceTests.testIdleCanaryReleasesItsClaimOnAllAbortedWork
+        let abandon: @Sendable () -> Void = { [weak self] in
+            if let token { driver.abandonTunnelDNSCheck(token); return }
+            guard let self else { return }
+            self.dnsStateQueue.async { self.tunnelVerification.release(serial) }
+        }
+        let path = dnsFallbackPathEpoch
+        let generation = resolverRuntimeGeneration
+        let tierContext = currentResolverTierContextIdentity()
+        let sequence = resolverTierObservationSequence
+        let query = DNSResolverSmokeProbe.query(transactionID: UInt16.random(in: 0...UInt16.max),
+            domain: DNSResolverSmokeProbe.probeDomain(forSequence: Int(truncatingIfNeeded: serial)))
+        let lifetime = DNSResolutionLifetime(deadline: MonotonicDeadline(after: 2)) { [weak self] in
+            guard let self else { return false }
+            let check = {
+                self.chainedRuntime?.driver === driver && self.tunnelLifecycleIsActive
+                    && self.dnsFallbackPathEpoch == path && self.resolverRuntimeGeneration == generation
+                    && self.tunnelDataPathLatchEpoch == route.originatingLatchEpoch
+                    && self.latestMonitoredPathIsSatisfied && self.recoveryScopeID == decision.scope
+                    && self.protectionStatusPublication?.recovery == decision
+                    && (token == nil || self.hasTunnelOnlyDNS)
+            }
+            if DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true { return check() }
+            return self.dnsStateQueue.sync(execute: check)
+        }
+        runBoundedResolverWork(retainedBytes: query.count + 256, deadline: lifetime.deadline, discard: abandon) {
+            [weak self] finish in
+            defer { finish(); abandon() }
+            guard let self, lifetime.isAdmitted else { return }
+            var answered = false
+            _ = self.resolveTunnelledPlainDNS(query, route: route, lifetime: lifetime) { verdict in
+                guard let observation = verdict.observation, lifetime.runtimeIsCurrent else { return }
+                // A server error can disprove silence without verifying usable DNS.
+                if let token, !driver.finishTunnelDNSCheck(token, answered: observation == .answered) { return }
+                let usable = DNSResolverSmokeProbe.acceptsResolutionResponse(verdict.result.response, matching: query)
+                guard observation == .answered, usable else { return }
+                answered = true
+                self.dnsStateQueue.async {
+                    guard lifetime.isAdmitted, self.resolverTierObservationSequence == sequence,
+                          TunnelDNSContext(self.currentProtectionStatusEvidence()) == context,
+                          self.recoveryDecision(now: Date()) == decision,
+                          token != nil || decision.service == .checking
+                            || self.tunnelAnswerProbationSince != nil else { return }
+                    guard self.currentResolverTierContextIdentity() == tierContext,
+                          self.resolverTierContextIdentity == nil || self.resolverTierContextIdentity == tierContext else { return }
+                    self.resolverTierContextIdentity = tierContext
+                    self.endTunnelAnswerProbation(outcome: "verified")
+                    self.dnsServiceEvidence = .verified(.tierZero, .upstream)
+                    self.tunnelAnswerContext = context
+                    // A driver token is not an idle serial. A confirmed driver answer ends idle
+                    // backoff like a client answer does, without settling an unrelated idle claim.
+                    self.tunnelVerification.answered(token == nil ? serial : nil)
+                    self.publishProtectionStatus()
+                }
+            }
+            // The confirmation runs before resolveTunnelledPlainDNS returns. Spend backoff
+            // only for a check that is still current and produced no usable answer. Queue
+            // order puts this after the answer above; the deferred release then finds no claim.
+            guard token == nil, !answered else { return }
+            self.dnsStateQueue.async {
+                guard lifetime.runtimeIsCurrent else { return }
+                self.tunnelVerification.unanswered(serial)
+                // The one check an unproven answer was owed found no usable DNS on this path.
+                // pinned: TunnelAnswerProbationSourceTests.testAnUnansweredCheckRetiresAnUnprovenAnswer
+                if self.tunnelAnswerProbationSince != nil {
+                    self.endTunnelAnswerProbation(outcome: "unanswered")
+                    self.dnsServiceEvidence = .checking
+                    self.publishProtectionStatus()
+                }
+            }
+        }
+    }
+
+    /// Ends an unproven answer's probation. The caller decides what the answer becomes.
+    func endTunnelAnswerProbation(outcome: String) {
+        dispatchPrecondition(condition: .onQueue(dnsStateQueue))
+        guard tunnelAnswerProbationSince != nil else { return }
+        tunnelAnswerProbationSince = nil
+        LavaSecDeviceDebugLog.append(component: "tunnel", event: "tunnel-answer-probation",
+            details: ["phase": "end", "outcome": outcome])
+    }
+
     func scheduleResolverSmokeProbeIfNeeded(reason: String) {
         guard DispatchQueue.getSpecific(key: dnsStateQueueSpecificKey) == true else {
             dnsStateQueue.async { [weak self] in
@@ -478,9 +595,10 @@ extension PacketTunnelProvider {
         // Existing permitted probes can confirm the same Device tier. Only real stamped
         // transport results contribute; the outer synthetic timeout carries no tier evidence.
         // A probe has no client, so even a valid answer is liveness without service credit.
-        let tierEvidence = (primaryResult.tierEvidence + (fallbackResult?.tierEvidence ?? []))
-            .map { $0.recordingClientDeadlineExpired() }
-        recordResolverTierEvidence(tierEvidence, at: occurredAt)
+        let tierEvidence = primaryResult.tierEvidence + (fallbackResult?.tierEvidence ?? [])
+        let selected = primarySucceeded ? primaryResult.selectedResponseTier
+            : (fallbackSucceeded ? fallbackResult?.selectedResponseTier : nil)
+        recordResolverTierEvidence(tierEvidence, at: occurredAt, selected: selected, probe: true)
         applyResolverHealthTransition(transition)
     }
 
@@ -645,13 +763,7 @@ extension PacketTunnelProvider {
                 creditProductiveSelfReconnectIfPending(now: occurredAt)
 
             case .evaluateSelfReconnect(let occurredAt):
-                let assessment = ProtectionConnectivityPolicy.assessment(
-                    isConnected: true,
-                    health: health,
-                    now: occurredAt
-                )
-                selfReconnectIfPolicyAllows(assessment: assessment, now: occurredAt)
-
+                selfReconnectIfPolicyAllows(now: occurredAt)
             case .scheduleFallbackRecoveryProbe:
                 scheduleFallbackRecoverySmokeProbeIfNeeded()
 

@@ -631,7 +631,8 @@ extension AppViewModel {
         lifecycleMutationFenceIsOwned: Bool = false,
         protectionTeardownIsOwned: Bool = false,
         continueIfCurrent: (@MainActor () -> Bool)? = nil,
-        requiresActiveSession: Bool = false
+        requiresActiveSession: Bool = false,
+        recoveryAuthorization: (@MainActor () -> Bool)? = nil
     ) async {
         // A fenced caller may have transferred teardown before any asynchronous
         // revalidation. Release it even when that revalidation refuses the restart.
@@ -665,7 +666,8 @@ extension AppViewModel {
                         lifecycleMutationFenceIsOwned: true,
                         protectionTeardownIsOwned: true,
                         continueIfCurrent: continueIfCurrent,
-                        requiresActiveSession: requiresActiveSession
+                        requiresActiveSession: requiresActiveSession,
+                        recoveryAuthorization: recoveryAuthorization
                     )
                 }
             } catch {
@@ -681,7 +683,7 @@ extension AppViewModel {
             return
         }
 
-        guard validateChainedConfigurationForStart() else { return }
+        guard recoveryAuthorization?() ?? true, validateChainedConfigurationForStart() else { return }
 
         if persistsExplicitIntent {
             // A user-selected reconnect is a fresh explicit ON. Commit it under the same fence
@@ -690,6 +692,8 @@ extension AppViewModel {
             // read-only with respect to user intent.
             do {
                 try persistExplicitProtectionIntent(isEnabled: true)
+                userProtectionIntent.recordUserIntent(isEnabled: true)
+                appendAppNetworkActivity(.reconnectProtection)
             } catch {
                 vpnMessage = Self.vpnErrorMessage(
                     prefix: "Could not reconnect protection".lavaLocalized,

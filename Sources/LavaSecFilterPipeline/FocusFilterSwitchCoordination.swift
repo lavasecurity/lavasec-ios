@@ -212,22 +212,37 @@ public struct FocusSwitchDiagnosticRecord: Codable, Equatable, Sendable {
     /// on Release (no QA device log): it distinguishes e.g. "deferred because the target wasn't warm" from
     /// "deferred because a foreground write superseded it", etc.
     package let reason: String
+    package let source: String?
+    package let requestedAt: Date?
+    package let previousFilterID: String?
+    package let configurationGeneration: Int?
 
     package init(
         outcome: String,
         targetFilterID: String,
         at: Date,
         reason: String = "",
-        clearGeneration: Int = 0
+        clearGeneration: Int = 0,
+        source: String? = nil,
+        requestedAt: Date? = nil,
+        previousFilterID: String? = nil,
+        configurationGeneration: Int? = nil
     ) {
         self.outcome = outcome
         self.targetFilterID = targetFilterID
         self.at = at
         self.reason = reason
         self.clearGeneration = clearGeneration
+        self.source = source
+        self.requestedAt = requestedAt
+        self.previousFilterID = previousFilterID
+        self.configurationGeneration = configurationGeneration
     }
 
-    private enum CodingKeys: String, CodingKey { case outcome, targetFilterID, at, reason, clearGeneration }
+    private enum CodingKeys: String, CodingKey {
+        case outcome, targetFilterID, at, reason, clearGeneration
+        case source, requestedAt, previousFilterID, configurationGeneration
+    }
 
     // Custom decode so a record persisted by an OLDER build (no `reason` key) still decodes (reason: "")
     // instead of failing — keeps the diagnostic forward/backward compatible.
@@ -239,14 +254,19 @@ public struct FocusSwitchDiagnosticRecord: Codable, Equatable, Sendable {
         at = try c.decode(Date.self, forKey: .at)
         reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
         clearGeneration = try c.decodeIfPresent(Int.self, forKey: .clearGeneration) ?? 0
+        source = try c.decodeIfPresent(String.self, forKey: .source)
+        requestedAt = try c.decodeIfPresent(Date.self, forKey: .requestedAt)
+        previousFilterID = try c.decodeIfPresent(String.self, forKey: .previousFilterID)
+        configurationGeneration = try c.decodeIfPresent(Int.self, forKey: .configurationGeneration)
     }
 }
 
-/// Single-record store for the last Focus-switch attempt over the shared app-group defaults. Written by
+/// Bounded switch history and latest outcome slots in shared app-group defaults. Written by
 /// the engine on every `performSwitch` (always-on, NOT QA-gated, so it exists in Release), read by the
 /// bug-report builder.
 public enum FocusSwitchDiagnostics {
     package static let defaultsKeyName = "lavasec.focus.lastSwitchDiagnostic"
+    package static let historyKeyName = "lavasec.focus.recentSwitches"
     package static let clearedAtKeyName = "lavasec.focus.diagnosticsClearedAt"
     package static let clearGenerationKeyName = "lavasec.focus.diagnosticsClearGeneration"
 
@@ -281,6 +301,35 @@ public enum FocusSwitchDiagnostics {
     ) {
         guard keepingLocalRecords else { return }
         write(record, forKey: defaultsKeyName, in: defaults)
+        appendHistory(record, in: defaults)
+    }
+
+    /// Append a successful manual or pending-marker apply without replacing the last intent.
+    /// Caller holds the same persisted-consent lock as the headless writer.
+    public static func recordForegroundCommit(
+        targetFilterID: String, previousFilterID: String, generation: Int, manual: Bool,
+        event: FocusSwitchDiagnosticEvent, keepingLocalRecords: Bool, in defaults: UserDefaults
+    ) {
+        guard keepingLocalRecords else { return }
+        appendHistory(FocusSwitchDiagnosticRecord(
+            outcome: "committed", targetFilterID: targetFilterID, at: Date(), reason: "committed",
+            clearGeneration: event.clearGeneration, source: manual ? "manual" : "foreground-replay",
+            requestedAt: event.at, previousFilterID: previousFilterID, configurationGeneration: generation
+        ), in: defaults)
+    }
+
+    private static func appendHistory(_ record: FocusSwitchDiagnosticRecord, in defaults: UserDefaults) {
+        guard isVisible(record, in: defaults) else { return }
+        let entries = Array(recent(in: defaults).suffix(15)) + [record]
+        guard let data = try? JSONEncoder().encode(entries) else { return }
+        defaults.set(data, forKey: historyKeyName)
+    }
+
+    /// Oldest to newest, restricted to the current clear generation. Read under persisted consent.
+    public static func recent(in defaults: UserDefaults) -> [FocusSwitchDiagnosticRecord] {
+        guard let data = defaults.data(forKey: historyKeyName),
+              let records = try? JSONDecoder().decode([FocusSwitchDiagnosticRecord].self, from: data) else { return [] }
+        return records.suffix(16).filter { isVisible($0, in: defaults) }
     }
 
     /// Runs `body` with the user's standing consent, resolved ONCE and held for the duration.
@@ -431,6 +480,7 @@ public enum FocusSwitchDiagnostics {
     public static func clear(in defaults: UserDefaults) {
         defaults.removeObject(forKey: defaultsKeyName)
         defaults.removeObject(forKey: failureKeyName)
+        defaults.removeObject(forKey: historyKeyName)
     }
 
     /// Records a synchronous clear cut-over and erases every Focus diagnostic slot.
@@ -499,15 +549,18 @@ public enum FocusSwitchDiagnostics {
         forKey key: String, in defaults: UserDefaults
     ) -> FocusSwitchDiagnosticRecord? {
         guard let record = read(forKey: key, in: defaults) else { return nil }
+        return isVisible(record, in: defaults) ? record : nil
+    }
+
+    private static func isVisible(_ record: FocusSwitchDiagnosticRecord, in defaults: UserDefaults) -> Bool {
         let currentGeneration = currentClearGeneration(in: defaults)
-        guard record.clearGeneration >= currentGeneration else { return nil }
+        guard record.clearGeneration >= currentGeneration else { return false }
         // New records are ordered by generation, not Date. This keeps them visible after a wall-clock
         // correction while the date remains useful for the bug report. Legacy records (generation 0)
         // are only visible before the first timestamped clear, and the date fallback preserves the
         // old behavior if a future migration ever leaves a zero-generation record behind.
-        guard currentGeneration == 0 else { return record }
-        guard let clearedAt = clearWatermark(in: defaults) else { return record }
-        return record.at > clearedAt ? record : nil
+        guard currentGeneration == 0, let clearedAt = clearWatermark(in: defaults) else { return true }
+        return record.at > clearedAt
     }
 
     /// Returns the last valid Focus-switch diagnostic record, when present.

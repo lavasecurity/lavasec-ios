@@ -23,12 +23,20 @@ components.each { |file| app['sources'] << {'path' => "ReactNative/ios/LavaSecUI
 %w[LavaShareCardSurfaceView.h LavaShareCardSurfaceView.mm LavaShareQrView.h LavaShareQrView.mm LavaShareCardCapture.swift].each do |file|
   app['sources'] << {'path' => "ReactNative/ios/LavaSecUIReview/#{file}"}
 end
-%w[LavaAppQA.swift LavaAppPasscode.swift LavaAppPreparation.swift LavaAppImport.swift LavaAppAccountBackup.swift LavaBackupCredentialsContent.swift LavaAppGuard.swift LavaAppHost.swift LavaAppPresentation.swift LavaAppFlowAlerts.swift LavaAppBridge.swift LavaAppSettings.swift LavaAppQueries.swift LavaAppShareCard.swift LavaAppFilters.swift LavaAppFlows.swift LavaAppFeedback.swift LavaAppWireGuardEditor.swift LavaAppOnboarding.swift LavaAppModule.h LavaAppModule.mm AppearanceBridge.swift].each do |file|
+%w[LavaAppQA.swift QADailyLogs.swift LavaAppPasscode.swift LavaAppPreparation.swift LavaAppImport.swift LavaAppAccountBackup.swift LavaBackupCredentialsContent.swift LavaAppGuard.swift LavaAppHost.swift LavaAppPresentation.swift LavaAppFlowAlerts.swift LavaAppBridge.swift LavaAppSettings.swift LavaAppQueries.swift LavaAppShareCard.swift LavaAppFilters.swift LavaAppFlows.swift LavaAppFeedback.swift LavaAppWireGuardEditor.swift LavaAppOnboarding.swift LavaAppModule.h LavaAppModule.mm AppearanceBridge.swift].each do |file|
   app['sources'] << {'path' => "ReactNative/native-app/#{file}"}
 end
 app['sources'] << {'path' => 'ReactNative/.artifacts/LavaUIReview.js', 'buildPhase' => 'resources'}
 app['sources'] << {'path' => 'ReactNative/assets/ExploreNarration', 'type' => 'folder', 'buildPhase' => 'resources'}
 app['sources'] << {'path' => 'ReactNative/native-app/ReactNativeNotices.txt', 'buildPhase' => 'resources'}
+# Give only the QA archive a third processing identifier. Derive its plist
+# from the shipping source so URL schemes, privacy keys and version stay in sync.
+qa_plist = 'ReactNative/.artifacts/LavaQA-Info.plist'
+FileUtils.mkdir_p(File.dirname(qa_plist))
+FileUtils.cp('LavaSecApp/Info.plist', qa_plist)
+abort('QA task plist failed') unless system('/usr/libexec/PlistBuddy', '-c',
+  'Add :BGTaskSchedulerPermittedIdentifiers: string com.lavasec.dev.qa.daily-full-logs', qa_plist)
+app['settings']['configs']['QA']['INFOPLIST_FILE'] = qa_plist
 app['settings']['base'].merge!({
   'SWIFT_OBJC_INTERFACE_HEADER_NAME' => 'LavaSecUIReview-Swift.h',
   'SWIFT_OBJC_BRIDGING_HEADER' => 'ReactNative/ios/LavaSecUIReview/BridgingHeader.h',
@@ -42,8 +50,7 @@ app['settings']['base'].merge!({
 spec['targets']['LavaRNShareCardTests'] = {
   'type' => 'bundle.unit-test', 'platform' => 'iOS',
   'sources' => [{'path' => 'ReactNative/native-app/tests/share-card/LavaRNShareCardTests.swift'}],
-  'dependencies' => [{'target' => 'LavaSec'}, {'package' => 'LavaSecPackage', 'product' => 'LavaSecKit'},
-                     {'package' => 'GoogleSignIn', 'product' => 'GoogleSignIn'}],
+  'dependencies' => [{'target' => 'LavaSec'}, {'package' => 'LavaSecPackage', 'product' => 'LavaSecKit'}],
   'settings' => {'base' => {
     'PRODUCT_NAME' => 'LavaRNShareCardTests',
     'BUNDLE_LOADER' => '$(TEST_HOST)',

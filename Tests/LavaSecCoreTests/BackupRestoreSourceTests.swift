@@ -17,71 +17,14 @@ final class BackupRestoreSourceTests: XCTestCase {
         XCTAssertTrue(restore.contains("recoveryInput.setPastedPhrase(value)"))
     }
 
-    func testRestoreDefaultsToDeviceUnlock() throws {
-        let source = try readSource(.backupRestoreView)
-        XCTAssertTrue(source.contains("var mode: BackupRestoreMode = .deviceKey"))
-        XCTAssertTrue(source.contains("case deviceKey"))
-        XCTAssertTrue(source.contains("mode.requiresTypedSecret"))
-    }
-
-    func testRecoveryRestoreUsesNormalizedPhraseFromSlots() throws {
-        let source = try readSource(.backupRestoreView)
-        // BackupRecoveryPhraseTests executes normalization and manual-edit
-        // invalidation. Here, bind the displayed fields and submitted secret to
-        // that same native input policy, rather than duplicating its algorithm.
-        XCTAssertTrue(source.contains("var recoveryInput = BackupRecoveryPhraseInput()"))
-        XCTAssertTrue(source.contains("recoveryInput.setWord(value, at: index)"))
-        let secret = try sourceBlock(in: source, startingAt: "var restoreSecret: String {", endingBefore: "var canContinue:")
-        XCTAssertTrue(secret.contains("guard mode == .recoveryCode else { return \"\" }"))
-        XCTAssertTrue(secret.contains("return recoveryInput.secret"))
-    }
-
-    func testDeviceRestoreUsesKeychainCopy() throws {
-        let source = try readSource(.reactNativeAccountBackupFlow)
-        XCTAssertTrue(source.contains("Use this device's keychain"))
-    }
-
-    func testRestoreModesUseDevicePasskeyAndRecoveryWithoutLegacyPassword() throws {
-        let restoreSource = try readSource(.backupRestoreView)
-        let controllerSource = try readSource(.backupController)
-
-        XCTAssertTrue(restoreSource.contains("case deviceKey"))
-        XCTAssertTrue(restoreSource.contains("case passkey"))
-        XCTAssertTrue(restoreSource.contains("case recoveryCode"))
-        XCTAssertTrue(restoreSource.contains("\"This Device\""))
-        XCTAssertTrue(restoreSource.contains("\"Passkey\""))
-        XCTAssertTrue(restoreSource.contains("\"Recovery\""))
-        XCTAssertTrue(controllerSource.contains("case .passkey"))
-        XCTAssertFalse(restoreSource.contains("case password"))
-        XCTAssertFalse(restoreSource.contains("\"Legacy\""))
-        XCTAssertFalse(restoreSource.contains("passwordSecret"))
-        XCTAssertFalse(restoreSource.contains("Backup password"))
-        XCTAssertFalse(controllerSource.contains("decryptWithPassword(trimmedSecret)"))
-        // Canary: the negative pins above key on these identifiers - if a rename removes
-        // one from the pinned source, those pins pass vacuously. Fail here instead, then
-        // re-anchor both sides to the new name.
-        XCTAssertTrue(controllerSource.contains("trimmedSecret"))
-    }
-
-    func testPasskeyRestoreUsesPRFNotServerEscrow() throws {
-        let coordinatorSource = try readSource(.backupPasskeyCoordinator)
-        let restoreSource = try readSource(.backupRestoreView)
-        let controllerSource = try readSource(.backupController)
-        // The recovery-phrase slot fallback moved to LavaSecAppServices with the D1 peel
-        // (executable in BackupRecoveryPhraseUnlockTests); pin the wiring there.
-        let unlockSource = try readSource(.backupRecoveryPhraseUnlock)
-
-        // Restore derives the slot key from a local authenticator PRF assertion — no
-        // server-returned recovery secret, no recovery service.
-        XCTAssertTrue(coordinatorSource.contains("func assertPasskeyPRFOutput("))
-        XCTAssertTrue(coordinatorSource.contains("ASAuthorizationPublicKeyCredentialPRFAssertionInput"))
-        XCTAssertTrue(coordinatorSource.contains("assertion.prf"))
-        XCTAssertTrue(controllerSource.contains("decryptWithPasskeyPRFOutput"))
-        XCTAssertFalse(controllerSource.contains("decryptWithPasskeySecret"))
-        XCTAssertFalse(controllerSource.contains("authorizePasskeyBackupRestore"))
-        XCTAssertTrue(unlockSource.contains("decryptWithAssistedRecoveryPhrase"))
-        XCTAssertTrue(restoreSource.contains("case .deviceKey, .passkey:"))
-        XCTAssertTrue(try readSource(.reactNativeAccountBackupFlow).contains("Use your saved passkey"))
+    func testMatchingPasskeyComesFirstAndRecoveryIsAlwaysAvailable() throws {
+        let restore = try readSource(.backupRestoreView)
+        XCTAssertTrue(restore.contains("file.passkey == nil ? [.recoveryCode] : [.passkey, .recoveryCode]"))
+        XCTAssertTrue(restore.contains("mode = methods[0]"))
+        let controller = try readSource(.backupController)
+        XCTAssertTrue(controller.contains("try file.unlock(prfOutput: output)"))
+        XCTAssertTrue(controller.contains("try file.unlock(phrase: secret)"))
+        XCTAssertTrue(controller.contains("saltInput: credential.salt"))
     }
 
     func testRestoreShowsStatusIndicatorPanelInsteadOfMessageLine() throws {

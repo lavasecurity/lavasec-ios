@@ -186,7 +186,7 @@ extension PacketTunnelProvider {
     /// That is also why a DNS query brokered through the tunnel came back empty with no error
     /// anywhere: there was nothing to say the upstream never answered.
     ///
-    /// Rides the EXISTING 60 s focus-poll tick — no new timer, and nothing on the DNS path.
+    /// Runs on the 60 s focus poll and once before QA/debug teardown, without a new timer.
     /// Counters only: no endpoint, no hostname, no peer key.
     func emitChainedSessionLivenessIfChained() {
         guard let runtime = chainedRuntime else { return }

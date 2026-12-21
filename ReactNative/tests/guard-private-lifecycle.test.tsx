@@ -2,7 +2,7 @@
 jest.mock('../review/QAFlowAdapter.ios',()=>({QAFlowAdapter:()=>null}));
 import {useLayoutEffect,useSyncExternalStore} from 'react';
 import {AppState,type AppStateStatus} from 'react-native';
-import {act,fireEvent,render,screen} from '@testing-library/react-native';
+import {act,fireEvent,render,screen,within} from '@testing-library/react-native';
 import {AppStore} from '../app/store';
 import type {AppSnapshot} from '../app/contract';
 import type {Spec} from '../specs/NativeLavaApp';
@@ -30,7 +30,7 @@ test('retained onboarding Guard preview clears native values under its backgroun
     security:{ownerRevision:'guard-preview-owner',readRevision:1},look:'original',
     session:{...initialSession(),passcode:true,activeFilterID:'private-filter'},
     filters:[{id:'private-filter',name:'Native private filter',count:'12'}],
-    protection:{title:'Native private status',subtitle:'Native private subtitle',action:'Native private action',mood:'awake',disabled:false,canPause:true,
+    protection:{title:'Native private status',subtitle:'Native private subtitle',action:'Native private action',actionLayout:'reconnectAndTurnOff',mood:'awake',disabled:false,canPause:true,
       today:{countsEnabled:true,allowed:10,blocked:5}},
   } as unknown as AppSnapshot;
   let publish!:(value:string)=>void;
@@ -55,6 +55,9 @@ test('retained onboarding Guard preview clears native values under its backgroun
     const body=screen.UNSAFE_getByType(GuardScreen),scroll=screen.getByTestId('screen.scroll');
     expect(screen.getByLabelText('Protection status')).toHaveProp('accessibilityValue',expect.objectContaining({text:expect.stringMatching(/^Protection off\./)}));
     expect(screen.getByText(/Native private filter/)).toBeTruthy();
+    const buttons=within(screen.getByTestId('guard.panel')).getAllByRole('button');
+    expect(buttons.map(button=>button.props.accessibilityLabel)).toEqual(['Turn On']);
+    expect(screen.getByTestId('guard.pause-menu')).toHaveProp('actions',[]);
     expect(screen.UNSAFE_getByType(GuardSummaries).props.today).toMatchObject({allowed:10,blocked:5});
     emitState('background');
     expect(app.getSnapshot().snapshot).toBeNull();

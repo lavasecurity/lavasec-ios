@@ -207,7 +207,11 @@ final class ProtectionLifecycleRestartSourceTests: XCTestCase {
         )
 
         XCTAssertLessThan(fenceIndex, transactionIndex)
-        XCTAssertLessThan(transactionIndex, leaseIndex)
+        let read = try XCTUnwrap(claim.range(of: "intent.resolvedIntent(fallingBackTo: legacyEnabled)")?.lowerBound)
+        let current = try XCTUnwrap(claim.range(of: "current.continuesReconnect(grant)")?.lowerBound)
+        XCTAssertLessThan(transactionIndex, read)
+        XCTAssertLessThan(read, current)
+        XCTAssertLessThan(current, leaseIndex)
         XCTAssertLessThan(
             leaseIndex,
             intentIndex,

@@ -19,107 +19,124 @@ import LavaSecKit
 extension PacketTunnelProvider {
     // MARK: - Self-reconnect & guarded teardown
 
-    // Restart the tunnel to recover wedged DNS, rate-limited so a network that
-    // simply can't resolve can't drive a restart loop. The restart kills this
-    // process, so attempt history is persisted (in the app group) and read back on
-    // the next launch for the cross-restart backoff. Only fires when protection is
-    // enabled — Connect-On-Demand is what brings the tunnel back after the cancel.
+    var hasTunnelOnlyDNS: Bool {
+        guard case .chainedUpstream(let upstream) = currentTunnelDataPathMode() else { return false }
+        return !hasPhysicalTierOne(upstream)
+    }
 
-    func selfReconnectIfPolicyAllows(assessment: ProtectionConnectivityAssessment, now: Date) {
-        // Preparation owns its own waiting; diagnostic failures cannot restart an unfinished provider.
-        guard tunnelStartupDidComplete else { return }
-        guard !hasRequestedSelfReconnect else {
-            return
-        }
-
-        // THE PHYSICAL-PATH RECOVERY ACTOR STANDS DOWN WHILE CHAINED IS LATCHED (S6).
-        // Before the tunnel-DNS carry, no organic evidence could reach the reconnect
-        // machinery while chained — every resolution was refused and classified
-        // `.declinedByPolicy` — so this funnel was unreachable by construction. The carry
-        // makes tunnelled timeouts classify `.totalFailure("timeout")`, which crosses
-        // `ProtectionConnectivityPolicy`'s three-failure threshold FASTER than the
-        // driver's own `tunnelDNSUnservedThresholdSeconds` under active browsing, and an
-        // ungated funnel would then tear the whole extension down mid-ladder: a second,
-        // uncoordinated recovery actor racing the one the chained design appointed.
-        // Chained health lives in `ChainedOutageDriver` — its ladder is bounded, its
-        // surrender path persists a suppression and restarts deliberately — and a restart
-        // from HERE resets that driver's per-lifecycle accounting while fixing nothing a
-        // session rebuild would not. Gated at the funnel so both entries (the organic
-        // effects path and the wedge-probe re-entry) are covered.
-        // pinned: TunnelDataPathLatchSourceTests.testTheSelfReconnectActorStandsDownWhileChained
-        guard dnsHealthAuthority().physicalReconnectMayAct else {
-            let signature = "chained-latched"
-            let changed = signature != lastSelfReconnectSuppressionSignature
-            let cooldownElapsed = lastSelfReconnectSuppressionLogAt.map {
-                now.timeIntervalSince($0) >= Self.selfReconnectSuppressionLogInterval
-            } ?? true
-            if changed || cooldownElapsed {
-                lastSelfReconnectSuppressionSignature = signature
-                lastSelfReconnectSuppressionLogAt = now
-                LavaSecDeviceDebugLog.append(
-                    component: "tunnel", event: "self-reconnect-suppressed",
-                    details: ["reason": "chained-latched"])
+    // Capture facts on one queue. No keychain or defaults work on the ordinary serving path.
+    func recoveryInputs(now: Date, proposed: ConnectivityRecovery.Transition? = nil) -> ConnectivityRecoveryInputs {
+        dispatchPrecondition(condition: .onQueue(dnsStateQueue))
+        var inputs = ConnectivityRecoveryInputs(scope: recoveryScopeID)
+        inputs.pathSatisfied = latestMonitoredPathIsSatisfied && currentResolverHealthSchedulingView().networkPathIsSatisfied
+        inputs.service = dnsServiceEvidence
+        inputs.tunnelAnswerContext = tunnelAnswerContext
+        inputs.tunnelAnswerProbationSince = tunnelAnswerProbationSince
+        inputs.transition = proposed ?? pendingRecoveryTransition
+        inputs.tunnelOnly = hasTunnelOnlyDNS
+        if case .uncovered(let device) = inputs.service {
+            inputs.hasDeviceTier = hasConfiguredDeviceDNSTier
+            if let device, let evidence = latestResolverTierEvidence[device],
+               resolverTierContextIdentity == currentResolverTierContextIdentity(),
+               resolverTierHealth.deviceDNSRecaptureIsConfirmed(for: device),
+               deviceDNSTierRecaptureIsEligible(evidence) {
+                inputs.confirmedDevice = device
             }
-            return
+            inputs.deviceCaptureOnCurrentRoute = deviceDNSCaptureProvenance.wasCaptured(
+                onRoute: resolverBackoffPathEpoch)
+        } else if inputs.transition == nil {
+            return inputs
         }
+        inputs.repairPermitted = tunnelStartupDidComplete && selfReconnectProtectionIsWanted()
+            && !isResidentFailClosedDueToUnavailableSnapshot()
+        inputs.onDemand = Self.isOnDemandConfirmedEnabled()
+        inputs.attempts = Self.loadSelfReconnectAttemptTimes()
+        inputs.lastCommitted = Self.loadLastCommittedSelfReconnectAt(now: now)
+        return inputs
+    }
 
-        // A fail-closed caused by an unavailable/unbuildable snapshot blocks all DNS, so
-        // the smoke probe always fails — but restarting the extension cannot rebuild a
-        // snapshot the config can't compile. Restarting would only flicker the VPN (the
-        // exact loop that bricked Guard after a stale-pinned-hash refresh). Stay stable
-        // fail-closed; recovery comes from the app re-publishing a buildable snapshot, not
-        // a restart. (Runs on dnsStateQueue; the read takes snapshotQueue, a leaf lock that
-        // never reaches back to dnsStateQueue, so the cross-queue read can't deadlock.)
+    func recoveryDecision(now: Date, proposed: ConnectivityRecovery.Transition? = nil) -> ConnectivityRecovery {
+        ConnectivityHealthSupervisor.decide(currentProtectionStatusEvidence(now: now),
+            inputs: recoveryInputs(now: now, proposed: proposed), now: now)
+    }
+
+    // The single cancellation site. Specialist admission (including durable limits) and
+    // reservation are required in the same DNS queue turn. Never block the engine queue.
+    @discardableResult
+    func commitRecovery(_ expected: ConnectivityRecovery.Step, generation: UInt64,
+                        bootFence: ProtectionLifecycleMutationFenceHandle? = nil,
+                        reserve: () -> Void = {}) -> Bool {
+        dispatchPrecondition(condition: .onQueue(dnsStateQueue))
+        var fence: ProtectionLifecycleMutationFenceHandle?
+        switch expected {
+        case .changeMode(.boot):
+            // The boot specialist holds this through its durable refusal check.
+            guard bootFence != nil else { return false }
+        case .restart, .changeMode:
+            guard let container = LavaSecAppGroup.containerURL,
+                  let acquired = try? ProtectionLifecycleMutationFence.acquire(lockFileURL:
+                    container.appendingPathComponent(LavaSecAppGroup.protectionLifecycleMutationLockFilename),
+                    wait: false) else {
+                if case .restart = expected { hasRequestedSelfReconnect = false }
+                return false
+            }
+            fence = acquired
+        default: return false
+        }
+        defer { fence?.release() }
+        guard tunnelLifecycleIsActive, generation == tunnelLifecycleGeneration,
+              committedRecoveryGeneration != generation,
+              recoveryDecision(now: Date()).step == expected else {
+            if case .restart = expected { hasRequestedSelfReconnect = false }
+            return false
+        }
+        committedRecoveryGeneration = generation
+        reserve()
+        // Every cancel leaves a stamp, so the next start can log how long no provider ran.
+        // pinned: ProviderGapSourceTests.testEveryCommittedCancelLeavesAStampTheNextReadyStartLogs
+        LavaSecAppGroup.sharedDefaults.set(
+            ProviderGapStamp(wallSeconds: Date().timeIntervalSince1970,
+                uptimeSeconds: ProcessInfo.processInfo.systemUptime, reason: "\(expected)",
+                bootID: ProviderGapStamp.currentBootID).storedValue,
+            forKey: LavaSecAppGroup.providerGapStampDefaultsKeyName)
+        cancelTunnelWithError(nil)
+        return true
+    }
+
+    @discardableResult
+    func commitModeTransition(_ transition: ConnectivityRecovery.Transition, generation: UInt64,
+                              bootFence: ProtectionLifecycleMutationFenceHandle? = nil,
+                              reserve: () -> Void = {}) -> Bool {
+        dispatchPrecondition(condition: .onQueue(dnsStateQueue))
+        guard tunnelLifecycleIsActive, generation == tunnelLifecycleGeneration,
+              committedRecoveryGeneration != generation else { return false }
+        pendingRecoveryTransition = transition
+        let committed = commitRecovery(.changeMode(transition), generation: generation,
+                                       bootFence: bootFence, reserve: reserve)
+        // A terminal engine cannot restart itself. Retry that cleanup on heartbeat or path return.
+        // Boot and restoration re-enter through the specialist to obtain fresh evidence.
+        if committed || transition != .surrender { pendingRecoveryTransition = nil }
+        return committed
+    }
+
+    func selfReconnectIfPolicyAllows(now: Date) {
+        guard tunnelStartupDidComplete, !hasRequestedSelfReconnect else { return }
+        guard dnsHealthAuthority().physicalReconnectMayAct else { return }
         guard !isResidentFailClosedDueToUnavailableSnapshot() else {
-            LavaSecDeviceDebugLog.append(component: "tunnel", event: "self-reconnect-suppressed-snapshot-unavailable", details: [
-                "reason": health.lastFailureReason ?? "snapshot-unavailable"
-            ])
+            LavaSecDeviceDebugLog.append(component: "tunnel", event: "self-reconnect-suppressed-snapshot-unavailable",
+                details: ["reason": health.lastFailureReason ?? "snapshot-unavailable"])
             return
         }
-
-        // Aggregate health cannot distinguish fixed-tier failure, local refusal and Device
-        // silence. An enabled Device tier always defers to its confirmation owner; absent
-        // eligible Device evidence deliberately withholds process cancellation (INV-DNS-4).
-        // pinned: ResolverTierRecoverySourceTests.testLegacyDeviceRecoveryUsesTheSameConfirmation
         if hasConfiguredDeviceDNSTier {
             reconsiderDeviceDNSTierRecovery(now: now)
             return
         }
-
         let rawAttempts = Self.loadSelfReconnectAttemptTimes()
-        // Normalize and self-heal the persisted store before deciding. prunedAttemptTimes
-        // clamps future-dated entries (from a backward clock jump) to `now`; if we only
-        // persisted on a reconnect, a future-dated entry would survive in defaults and
-        // re-clamp to the advancing `now` on every evaluation, throttling self-reconnect
-        // until wall time caught up to the bad timestamp. Persisting the normalized list
-        // now rewrites the bad entry once so it ages out of the window normally.
         let attempts = TunnelSelfReconnectPolicy.prunedAttemptTimes(rawAttempts, now: now)
-        if attempts != rawAttempts {
-            Self.saveSelfReconnectAttemptTimes(attempts)
-        }
-        let restartReason: TunnelSelfReconnectPolicy.RestartReason = .wedge
-        let protectionIsWanted = selfReconnectProtectionIsWanted()
-        let decision = TunnelSelfReconnectPolicy.decision(
-            assessment: assessment,
-            protectionEnabled: protectionIsWanted,
-            onDemandEnabled: Self.isOnDemandConfirmedEnabled(),
-            recentReconnectTimes: attempts,
-            reason: restartReason,
-            lastCommittedReconnectAt: Self.loadLastCommittedSelfReconnectAt(now: now),
-            now: now
-        )
-        guard decision == .reconnect else {
-            // Surface *why* a wedge did not trigger a restart — the most common
-            // "it said reconnect needed but never recovered" case. Un-gated and
-            // privacy-safe (no queried domain is recorded), so Release/TestFlight
-            // feedback reports carry the suppression reason. The lighter
-            // wedge-recovery re-probe still runs regardless of this decision.
-            //
-            // A persistent wedge calls this on every failed query/tick, so dedup the
-            // line: log only when the suppression signature changes or the cooldown
-            // elapses, to keep one wedge from flooding (and evicting) the capped log.
-            let reason = health.lastFailureReason ?? "dns-wedged"
-            let signature = "\(decision)|\(restartReason)|\(reason)|\(protectionIsWanted)|\(Self.isOnDemandConfirmedEnabled())"
+        if rawAttempts != attempts { Self.saveSelfReconnectAttemptTimes(attempts) }
+        let decision = recoveryDecision(now: now)
+        guard decision.step == .restart(.wedge) else {
+            let signature = String(describing: decision.step)
             let changed = signature != lastSelfReconnectSuppressionSignature
             let cooldownElapsed = lastSelfReconnectSuppressionLogAt.map {
                 now.timeIntervalSince($0) >= Self.selfReconnectSuppressionLogInterval
@@ -127,23 +144,13 @@ extension PacketTunnelProvider {
             if changed || cooldownElapsed {
                 lastSelfReconnectSuppressionSignature = signature
                 lastSelfReconnectSuppressionLogAt = now
-                LavaSecDeviceDebugLog.append(component: "tunnel", event: "self-reconnect-suppressed", details: [
-                    "decision": String(describing: decision),
-                    "restartReason": "\(restartReason)",
-                    "protectionEnabled": "\(protectionIsWanted)",
-                    "onDemandConfirmed": "\(Self.isOnDemandConfirmedEnabled())",
-                    "attemptsInWindow": "\(attempts.count)",
-                    "reason": reason
-                ])
+                LavaSecDeviceDebugLog.append(component: "tunnel", event: "self-reconnect-suppressed",
+                    details: ["decision": signature, "attemptsInWindow": String(attempts.count)])
             }
             return
         }
-
-        lastSelfReconnectSuppressionSignature = nil
-        lastSelfReconnectSuppressionLogAt = nil
         hasRequestedSelfReconnect = true
-
-        performGuardedSelfReconnectTeardown(reason: restartReason, attempts: attempts, now: now)
+        performGuardedSelfReconnectTeardown(reason: .wedge, now: now)
     }
 
     // MARK: - Device DNS tier repair
@@ -171,6 +178,8 @@ extension PacketTunnelProvider {
         }
         guard let context = resolverTierContextIdentity else { return }
         let generation = resolverRuntimeGeneration
+        let path = dnsFallbackPathEpoch
+        let scope = recoveryScopeID
         let token = UUID()
         let addresses = deviceDNSResolverAddresses.filter { !latchedChainedAllowedIPsCover($0) }
         guard !addresses.isEmpty else { return }
@@ -187,6 +196,7 @@ extension PacketTunnelProvider {
             guard let self else { return false }
             let check = {
                 self.resolverTierConfirmation?.id == token
+                    && self.dnsFallbackPathEpoch == path
                     && self.resolverTierContextIdentity == context
                     && self.currentResolverTierContextIdentity() == context
                     && self.resolverRuntimeGeneration == generation
@@ -219,11 +229,11 @@ extension PacketTunnelProvider {
                 originatingLatchEpoch: evidence.originatingLatchEpoch)
                 .recordingClientDeadlineExpired()
             let observation = self.recordResolverTierReply(
-                rawObservation, contextIdentity: context, runtimeGeneration: generation)
+                rawObservation, lifetime: lifetime, contextIdentity: context, runtimeGeneration: generation)
             self.dnsStateQueue.async { [weak self] in
                 guard let self, self.resolverTierConfirmation?.id == token else { return }
                 self.resolverTierConfirmation = nil
-                guard self.resolverTierContextIdentity == context,
+                guard self.dnsFallbackPathEpoch == path, self.resolverTierContextIdentity == context,
                       self.currentResolverTierContextIdentity() == context,
                       self.resolverRuntimeGeneration == generation,
                       self.resolverTierEvidenceIsCurrent(observation) else {
@@ -233,7 +243,15 @@ extension PacketTunnelProvider {
                 self.logDeviceDNSTierConfirmation(
                     evidence: observation, decision: "completed", sequence: sequence)
                 // A canary proves reachability, never delivered client service or restart credit.
-                self.recordResolverTierEvidence([observation], at: Date())
+                self.recordResolverTierEvidence([observation], at: Date(), confirmationOnly: true)
+                if scope == self.recoveryScopeID,
+                   self.dnsServiceEvidence == .uncovered(device: evidence.tier),
+                   !self.resolverTierHealth.deviceDNSConfirmationNeeded(for: evidence.tier),
+                   !self.resolverTierHealth.deviceDNSRecaptureIsConfirmed(for: evidence.tier),
+                   DNSResolverSmokeProbe.acceptsResolutionResponse(result.response, matching: query) {
+                    self.dnsServiceEvidence = .verified(evidence.tier, .device)
+                    self.publishProtectionStatus()
+                }
                 if self.resolverTierHealth.deviceDNSConfirmationNeeded(for: evidence.tier) {
                     self.reconsiderDeviceDNSTierRecoveryAfterConfirmation(now: Date())
                 }
@@ -290,34 +308,31 @@ extension PacketTunnelProvider {
 
         let attempts = TunnelSelfReconnectPolicy.prunedAttemptTimes(Self.loadSelfReconnectAttemptTimes(), now: now)
         Self.saveSelfReconnectAttemptTimes(attempts)
-        let protectionIsWanted = selfReconnectProtectionIsWanted()
-        let decision = TunnelSelfReconnectPolicy.decision(
-            requirement: .deviceDNSRecapture,
-            protectionEnabled: protectionIsWanted,
-            onDemandEnabled: Self.isOnDemandConfirmedEnabled(),
-            recentReconnectTimes: attempts,
-            lastCommittedReconnectAt: Self.loadLastCommittedSelfReconnectAt(now: now),
-            now: now)
+        let decision = recoveryDecision(now: now)
         let status: DNSResolverTierHealthSnapshot.RecoveryStatus
-        switch decision {
-        case .reconnect: status = .eligible
-        case .throttled: status = .throttled
-        case .noAction: status = .unavailable
+        switch decision.step {
+        case .restart(.deviceDNSRecapture): status = .eligible
+        case .cooldown, .reconnect: status = .throttled
+        default: status = .waiting
         }
         resolverTierHealth.setRecoveryStatus(status, for: evidence.tier)
-        let signature = "\(evidence.tier.rawValue)|\(decision)|\(deviceDNSRecoveryReason(evidence))|\(protectionIsWanted)"
+        let signature = "\(evidence.tier.rawValue)|\(decision.step)|\(deviceDNSRecoveryReason(evidence))"
         if lastResolverTierRecoveryLogSignature != signature {
             lastResolverTierRecoveryLogSignature = signature
+            // `internetState` is what the physical internet check said when this was decided.
+            // The tree does not consult it for this restart; the field lets a log count
+            // restarts taken while the network itself was not yet proven up.
             LavaSecDeviceDebugLog.append(component: "tunnel", event: "dns-tier-recovery", details: [
                 "tier": evidence.tier.rawValue,
                 "recoveryKind": "recaptureDeviceDNS",
-                "decision": "\(decision)",
-                "protectionEnabled": "\(protectionIsWanted)",
+                "decision": "\(decision.step)",
                 "reason": deviceDNSRecoveryReason(evidence),
+                "internetState": health.internetPath?.state.rawValue ?? "none",
+                "captureOnRoute": "\(deviceDNSCaptureProvenance.wasCaptured(onRoute: resolverBackoffPathEpoch))",
                 "attemptsInWindow": "\(attempts.count)"])
         }
-        guard decision == .reconnect else {
-            if decision == .throttled {
+        guard decision.step == .restart(.deviceDNSRecapture) else {
+            if decision.budget?.retryAt != nil {
                 scheduleResolverTierRecaptureRetry(now: now, attempts: attempts)
             }
             return
@@ -328,7 +343,7 @@ extension PacketTunnelProvider {
             runtimeGeneration: resolverRuntimeGeneration, observationSequence: observationSequence)
         hasRequestedSelfReconnect = true
         performGuardedSelfReconnectTeardown(
-            reason: .deviceDNSRecapture, attempts: attempts, now: now, tierGrant: grant)
+            reason: .deviceDNSRecapture, now: now, tierGrant: grant)
     }
 
     func deviceDNSTierRecaptureIsEligible(_ evidence: ResolverTierEvidence) -> Bool {
@@ -339,9 +354,7 @@ extension PacketTunnelProvider {
         case .dnsOnly:
             physicalRungPermitted = !protocolConfiguration.includeAllNetworks
         case .chainedUpstream(let upstream):
-            physicalRungPermitted = !protocolConfiguration.includeAllNetworks && !upstream.containsFullTunnel
-                && ChainedResolverEgressPolicy.permitsTierOneFallbackOnPhysicalInterface(
-                    chainedIsLatched: true, routingPolicy: upstream.routingPolicy)
+            physicalRungPermitted = hasPhysicalTierOne(upstream)
         }
         let staleCapture = exhaustedMaskedDNSHandoffEpoch.flatMap { handoff in
             deviceDNSCaptureProvenance.captureEpoch.map { $0 < handoff }
@@ -369,15 +382,9 @@ extension PacketTunnelProvider {
         guard resolverTierRecoveryRetry == nil, let context = resolverTierContextIdentity else { return }
         // One timer for the ladder, at the next shared-budget opportunity. Wake retires the
         // old grant and requests fresh confirmation; elapsed time is never failure evidence.
-        var delay = minimumDelay
-        let committed = Self.loadLastCommittedSelfReconnectAt(now: now)
-        if let mostRecent = (attempts + (committed.map { [$0] } ?? [])).max() {
-            delay = max(delay, TunnelSelfReconnectPolicy.cooldown - now.timeIntervalSince(mostRecent))
-        }
-        if attempts.count >= TunnelSelfReconnectPolicy.maxDeviceDNSRecaptureAttemptsPerWindow,
-           let oldest = attempts.min() {
-            delay = max(delay, TunnelSelfReconnectPolicy.attemptWindow - now.timeIntervalSince(oldest))
-        }
+        let budget = TunnelSelfReconnectPolicy.budget(for: .deviceDNSRecapture,
+            recentReconnectTimes: attempts, lastCommittedReconnectAt: Self.loadLastCommittedSelfReconnectAt(now: now), now: now)
+        let delay = max(minimumDelay, budget.retryAt?.timeIntervalSince(now) ?? 0)
         let retry = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.resolverTierRecoveryRetry = nil
@@ -428,7 +435,6 @@ extension PacketTunnelProvider {
     // owner. Revalidate the exact grant on a fresh DNS queue turn before committing a cancel.
     private func performGuardedSelfReconnectTeardown(
         reason: TunnelSelfReconnectPolicy.RestartReason,
-        attempts: [Date],
         now: Date,
         tierGrant: DeviceDNSTierRecaptureGrant? = nil
     ) {
@@ -447,11 +453,14 @@ extension PacketTunnelProvider {
         // On an unsatisfied path, release the latch and re-arm the lighter wedge-recovery
         // probe instead of cancelling blind — and do NOT burn a cap attempt for a teardown
         // that never ran (the cap-strand that otherwise compounds into a longer off).
+        let generation = tunnelLifecycleGeneration
+        let pathEpoch = dnsFallbackPathEpoch
         dnsStateQueue.async { [weak self] in
-            guard let self, self.hasRequestedSelfReconnect, self.tunnelLifecycleIsActive else {
+            guard let self, self.hasRequestedSelfReconnect, self.tunnelLifecycleIsActive,
+                  self.tunnelLifecycleGeneration == generation else {
                 return
             }
-            guard self.tunnelStartupDidComplete else {
+            guard self.tunnelStartupDidComplete, self.dnsFallbackPathEpoch == pathEpoch else {
                 self.hasRequestedSelfReconnect = false
                 return
             }
@@ -466,7 +475,6 @@ extension PacketTunnelProvider {
             let currentAttempts = TunnelSelfReconnectPolicy.prunedAttemptTimes(
                 Self.loadSelfReconnectAttemptTimes(), now: revalidatedNow)
             let protectionIsWanted = self.selfReconnectProtectionIsWanted()
-            let revalidatedDecision: TunnelSelfReconnectPolicy.Decision
             if let tierGrant {
                 guard self.resolverTierContextIdentity == tierGrant.contextIdentity,
                       self.currentResolverTierContextIdentity() == tierGrant.contextIdentity,
@@ -487,60 +495,11 @@ extension PacketTunnelProvider {
                     }
                     return
                 }
-                revalidatedDecision = TunnelSelfReconnectPolicy.decision(
-                    requirement: .deviceDNSRecapture,
-                    protectionEnabled: protectionIsWanted,
-                    onDemandEnabled: Self.isOnDemandConfirmedEnabled(),
-                    recentReconnectTimes: currentAttempts,
-                    lastCommittedReconnectAt: Self.loadLastCommittedSelfReconnectAt(now: revalidatedNow),
-                    now: revalidatedNow)
-            } else {
-                // Configuration may have changed since the legacy decision. Device recovery
-                // always returns to its typed confirmation owner, including on this final turn.
-                if reason == .deviceDNSRecapture || self.hasConfiguredDeviceDNSTier {
-                    self.hasRequestedSelfReconnect = false
-                    self.reconsiderDeviceDNSTierRecovery(now: revalidatedNow)
-                    return
-                }
-                // The legacy aggregate path still requires sustained wedge evidence.
-                let assessment = ProtectionConnectivityPolicy.assessment(
-                    isConnected: true, health: self.health, now: revalidatedNow)
-                revalidatedDecision = TunnelSelfReconnectPolicy.decision(
-                    assessment: assessment,
-                    protectionEnabled: protectionIsWanted,
-                    onDemandEnabled: Self.isOnDemandConfirmedEnabled(),
-                    recentReconnectTimes: currentAttempts,
-                    reason: reason,
-                    lastCommittedReconnectAt: Self.loadLastCommittedSelfReconnectAt(now: revalidatedNow),
-                    now: revalidatedNow)
-            }
-            guard revalidatedDecision == .reconnect else {
+            } else if reason == .deviceDNSRecapture || self.hasConfiguredDeviceDNSTier
+                        || !self.dnsHealthAuthority().physicalReconnectMayAct {
                 self.hasRequestedSelfReconnect = false
-                LavaSecDeviceDebugLog.append(component: "tunnel", event: "self-reconnect-suppressed", details: [
-                    "decision": "\(revalidatedDecision)",
-                    "restartReason": "\(reason)",
-                    "protectionEnabled": "\(protectionIsWanted)",
-                    "onDemandConfirmed": "\(Self.isOnDemandConfirmedEnabled())",
-                    "attemptsInWindow": "\(currentAttempts.count)",
-                    "reason": "final-admission"
-                ])
-                if let tierGrant {
-                    self.resolverTierHealth.setRecoveryStatus(
-                        revalidatedDecision == .throttled ? .throttled : .unavailable,
-                        for: tierGrant.evidence.tier)
-                    self.projectResolverTierHealth()
-                    if revalidatedDecision == .throttled {
-                        self.scheduleResolverTierRecaptureRetry(now: revalidatedNow, attempts: currentAttempts)
-                    }
-                }
                 return
             }
-            // Re-check the freshest delivered path AND health. The teardown is issued in THIS
-            // same synchronous dnsStateQueue block — no main-queue hop — so the path cannot
-            // flip between this guard and the cancel, and the persisted attempt is never
-            // burned for a skipped teardown. cancelTunnelWithError is
-            // async to iOS, and setTunnelNetworkSettings is already invoked off-main here, so
-            // an off-main cancel is safe and keeps the path check + teardown atomic.
             let schedulingView = self.currentResolverHealthSchedulingView()
             guard self.latestMonitoredPathIsSatisfied, schedulingView.networkPathIsSatisfied else {
                 self.hasRequestedSelfReconnect = false
@@ -557,52 +516,63 @@ extension PacketTunnelProvider {
                 return
             }
 
-            let updatedAttempts = currentAttempts + [revalidatedNow]
-            Self.saveSelfReconnectAttemptTimes(updatedAttempts)
-            LavaSecAppGroup.sharedDefaults.set(
-                revalidatedNow.timeIntervalSince1970, forKey: "tunnel.lastCommittedSelfReconnectAt")
-            // Persist a restart-survivable "a self-reconnect was committed at `now`" marker
-            // BEFORE the cancel (which kills the process). The NEXT launch's first confirmed
-            // primary recovery credits this attempt back (creditProductiveSelfReconnectIfPending),
-            // so a productive restart nets ~0 against the cap while a true loop — which never
-            // reaches a post-restart recovery — accrues to the ceiling. Must be persisted, NOT
-            // tracked via the coordinator's in-memory reconnect episode, which the cancel
-            // wipes (the relaunched process would never credit otherwise).
-            Self.saveLastSelfReconnectAt(revalidatedNow)
-            LavaSecAppGroup.sharedDefaults.set(
-                reason == .deviceDNSRecapture, forKey: "tunnel.selfReconnectRequiresDeviceDNSCredit")
-            if let tierGrant {
-                self.resolverTierHealth.setRecoveryStatus(.restarting, for: tierGrant.evidence.tier)
-                self.projectResolverTierHealth()
-                self.persistHealthIfNeeded(force: true)
+            let committed = self.commitRecovery(.restart(reason), generation: generation) {
+                let updatedAttempts = currentAttempts + [revalidatedNow]
+                Self.saveSelfReconnectAttemptTimes(updatedAttempts)
+                LavaSecAppGroup.sharedDefaults.set(
+                    revalidatedNow.timeIntervalSince1970, forKey: "tunnel.lastCommittedSelfReconnectAt")
+                // Persist a restart-survivable "a self-reconnect was committed at `now`" marker
+                // BEFORE the cancel (which kills the process). The NEXT launch's first confirmed
+                // primary recovery credits this attempt back (creditProductiveSelfReconnectIfPending),
+                // so a productive restart nets ~0 against the cap while a true loop — which never
+                // reaches a post-restart recovery — accrues to the ceiling. Must be persisted, NOT
+                // tracked via the coordinator's in-memory reconnect episode, which the cancel
+                // wipes (the relaunched process would never credit otherwise).
+                Self.saveLastSelfReconnectAt(revalidatedNow)
+                LavaSecAppGroup.sharedDefaults.set(
+                    reason == .deviceDNSRecapture, forKey: "tunnel.selfReconnectRequiresDeviceDNSCredit")
+                if let tierGrant {
+                    self.resolverTierHealth.setRecoveryStatus(.restarting, for: tierGrant.evidence.tier)
+                    self.projectResolverTierHealth()
+                    self.persistHealthIfNeeded(force: true)
+                }
+                let committedReason = tierGrant.map { self.deviceDNSRecoveryReason($0.evidence) }
+                    ?? self.health.lastFailureReason ?? "dns-wedged"
+                // Durable GAP evidence, decoupled from the rate-limiter's stores (which forget by
+                // design: the credit deletes the recovered attempt, the marker above is one-shot,
+                // the report prunes to the 600 s window). Start stamped here; the ended marker is
+                // CLEARED so the pair can only ever describe THIS gap — the relaunched process
+                // stamps it at startTunnel when it is serving again. Never read by
+                // TunnelSelfReconnectPolicy, so the cap/cooldown inputs are untouched.
+                Self.openSelfReconnectGap(at: revalidatedNow)
+                // Ledger record BEFORE the cancel below kills the process (synchronous write —
+                // the async hop would not survive cancelTunnelWithError; CON-1). Bounded by the
+                // non-blocking lock, and at teardown there is no ongoing DNS to stall.
+                Self.recordIncident(
+                    .selfReconnectCommitted,
+                    reason: committedReason,
+                    now: revalidatedNow,
+                    synchronous: true
+                )
+
+                LavaSecDeviceDebugLog.append(component: "tunnel", event: "self-reconnect", details: [
+                    "reason": committedReason,
+                    "restartReason": "\(reason)",
+                    "protectionEnabled": "\(protectionIsWanted)",
+                    "attemptsInWindow": "\(updatedAttempts.count)"
+                ])
             }
-            let committedReason = tierGrant.map { self.deviceDNSRecoveryReason($0.evidence) }
-                ?? self.health.lastFailureReason ?? "dns-wedged"
-            // Durable GAP evidence, decoupled from the rate-limiter's stores (which forget by
-            // design: the credit deletes the recovered attempt, the marker above is one-shot,
-            // the report prunes to the 600 s window). Start stamped here; the ended marker is
-            // CLEARED so the pair can only ever describe THIS gap — the relaunched process
-            // stamps it at startTunnel when it is serving again. Never read by
-            // TunnelSelfReconnectPolicy, so the cap/cooldown inputs are untouched.
-            Self.openSelfReconnectGap(at: revalidatedNow)
-            // Ledger record BEFORE the cancel below kills the process (synchronous write —
-            // the async hop would not survive cancelTunnelWithError; CON-1). Bounded by the
-            // non-blocking lock, and at teardown there is no ongoing DNS to stall.
-            Self.recordIncident(
-                .selfReconnectCommitted,
-                reason: committedReason,
-                now: revalidatedNow,
-                synchronous: true
-            )
-
-            LavaSecDeviceDebugLog.append(component: "tunnel", event: "self-reconnect", details: [
-                "reason": committedReason,
-                "restartReason": "\(reason)",
-                "protectionEnabled": "\(protectionIsWanted)",
-                "attemptsInWindow": "\(updatedAttempts.count)"
-            ])
-
-            self.cancelTunnelWithError(nil)
+            // A busy lifecycle mutation can end without another DNS request.
+            // Re-probe instead of retaining a grant or spending an attempt.
+            if !committed, self.committedRecoveryGeneration != generation,
+               self.recoveryDecision(now: Date()).step == .restart(reason) {
+                if tierGrant != nil {
+                    self.scheduleResolverTierRecaptureRetry(now: revalidatedNow, attempts: currentAttempts,
+                                                           minimumDelay: ProtectionStatusPublication.heartbeatSeconds)
+                } else {
+                    self.scheduleResolverWedgeRecoveryProbeIfNeeded()
+                }
+            }
         }
     }
 
@@ -820,6 +790,26 @@ extension PacketTunnelProvider {
         )
     }
 
+    /// Logs and clears the stamp the previous provider left at its cancel. Called at the
+    /// startTunnel READY point, like the self-reconnect gap below, so the gap ends when this
+    /// provider is serving. `awakeMs` is absent when the uptime readings are not comparable.
+    static func logProviderGapIfStamped() {
+        let defaults = LavaSecAppGroup.sharedDefaults
+        guard let stamp = ProviderGapStamp(
+            storedValue: defaults.object(forKey: LavaSecAppGroup.providerGapStampDefaultsKeyName)) else { return }
+        defaults.removeObject(forKey: LavaSecAppGroup.providerGapStampDefaultsKeyName)
+        let closed = stamp.closed(nowWallSeconds: Date().timeIntervalSince1970,
+            nowUptimeSeconds: ProcessInfo.processInfo.systemUptime,
+            nowBootID: ProviderGapStamp.currentBootID)
+        if let awake = closed.awakeMilliseconds {
+            LavaSecDeviceDebugLog.append(component: "tunnel", event: "provider-gap-closed", details: [
+                "reason": stamp.reason, "gapMs": "\(closed.gapMilliseconds)", "awakeMs": "\(awake)"])
+        } else {
+            LavaSecDeviceDebugLog.append(component: "tunnel", event: "provider-gap-closed", details: [
+                "reason": stamp.reason, "gapMs": "\(closed.gapMilliseconds)"])
+        }
+    }
+
     // Closes the Guard-off window a committed self-reconnect opened. Called from the
     // startTunnel READY point (settings installed, packets flowing — fail-closed counts as
     // serving, no leak either way), never at entry: a failed settings install leaves the gap
@@ -910,11 +900,7 @@ extension PacketTunnelProvider {
 
     #if LAVA_QA_TOOLS
     func logQAConnectivityAssessmentIfNeeded(reason: String, now: Date) {
-        let assessment = ProtectionConnectivityPolicy.assessment(
-            isConnected: true,
-            health: health,
-            now: now
-        )
+        let assessment = recoveryDecision(now: now).assessment
         let severity = assessment.severity
         let isProblem = severity == .needsReconnect
             || severity == .networkUnavailable

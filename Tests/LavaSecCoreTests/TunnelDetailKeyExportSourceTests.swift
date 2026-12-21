@@ -77,6 +77,9 @@ final class TunnelDetailKeyExportSourceTests: XCTestCase {
     /// collection boundary rather than declaring them intrinsically unsafe. Exporting them needs a
     /// separate explicit scope decision. Keep each purpose visible instead of exempting an emitter.
     private static let withheldLocalInvestigationKeys: Set<String> = [
+        // The QA comparison stays in the device log. No additional bug report fields.
+        "routeCase", "httpsFamily", "effectiveFamily", "supportsV4", "supportsV6",
+        "usesCellular", "pathReason", "wakeAgeMs", "pathAgeMs",
         "processID",                    // QA update investigation: correlate local provider lifetimes only.
         "seconds",                      // Local QA peer-outage injection duration, not production telemetry.
         "sentDrops",                    // Datagrams deliberately discarded by the local QA injector.

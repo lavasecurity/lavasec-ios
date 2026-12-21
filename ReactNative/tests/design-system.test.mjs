@@ -16,3 +16,15 @@ test('the shared lifecycle cover owns paint while the same render pattern remain
   assert.deepEqual(inspectDesignModule(cover,'PresentationCover.tsx'),[]);
   assert.ok(inspectDesignModule(cover,'LeafScreen.tsx').length>0);
 });
+
+test('Guard delegates its whole primary column to one closed ProtectionHero',()=>{
+  const check=primary=>inspectScreen(`export function GuardScreen(){return <StoryColumns primary={${primary}} secondary={<Tools/>}/>;}`,'screens.tsx');
+  assert.deepEqual(check('<ProtectionHero protection={live.protection} onCommand={command}/>'),[]);
+  for(const bypass of ['<ProtectionHero action={<Custom/>}/>','<ProtectionHero><Extra/></ProtectionHero>',
+    '<View><ProtectionHero/><Extra/></View>','<CustomPanel/>']){
+    assert.ok(check(bypass).length>0,bypass);
+  }
+  const extra='function GuardScreen(){return <StoryColumns primary={<ProtectionHero/>} secondary={<LavaActionButton/>}/>;}';
+  assert.ok(inspectScreen(extra,'screens.tsx').length>0);
+  assert.ok(inspectScreen('const Panel=()=> <GuardMaterial/>;','Leaf.tsx').length>0);
+});

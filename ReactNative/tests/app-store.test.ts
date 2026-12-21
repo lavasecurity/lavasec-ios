@@ -108,16 +108,16 @@ test('a foreground dismissal guard reaches UIKit before queued feedback sampling
     expect(store.getSnapshot().snapshot?.revision).toBe(10);
   }finally{sampling.resolve(response(2));disconnect();}
 });
-test('foreground Close retires its visit during pending account deletion without releasing queued settings',async()=>{
+test('foreground Close retires its visit during a pending restore without releasing queued settings',async()=>{
   const {store,native,disconnect}=setup(),deletion=deferred<string>(),settings=deferred<string>();
   native.command.mockImplementation(async request=>{
     const type=JSON.parse(request).type;
     return type==='accountBackup.command'?deletion.promise:type==='settings.set'?settings.promise:response(10);
   });
-  const pending=store.command({type:'accountBackup.command',id:'account-visit',command:{action:'account.delete'}});
+  const pending=store.command({type:'accountBackup.command',id:'backup-visit',command:{action:'restore.confirm'}});
   await Promise.resolve();
   const queued=store.command({type:'settings.set',key:'haptics',value:false});
-  const cleanup={type:'foreground.dismiss' as const,id:'account-visit'};
+  const cleanup={type:'foreground.dismiss' as const,id:'backup-visit'};
   const retiring=store.command(cleanup);
   try{
     await Promise.resolve();await Promise.resolve();
@@ -742,7 +742,7 @@ test('account backup uses the existing foreground cleanup admission without reco
     expect(native.command.mock.calls.map(([request])=>JSON.parse(request))).toEqual([{type:'foreground.dismiss',id:'retained-backup'}]);
     expect(store.getSnapshot().snapshot).toBeNull();
     await expect(store.command({type:'accountBackup.command',id:'retained-backup',command:{action:'setup.validate'}})).rejects.toThrow('Read access changed.');
-    await expect(store.command({type:'accountBackup.command',id:'retained-backup',command:{action:'account.delete'}})).rejects.toThrow('Read access changed.');
+    await expect(store.command({type:'accountBackup.command',id:'retained-backup',command:{action:'restore.confirm'}})).rejects.toThrow('Read access changed.');
     await expect(store.command({type:'stats.query'})).rejects.toThrow('Read access changed.');
     expect(native.command).toHaveBeenCalledTimes(1);
   }finally{disconnect();events.restore();}
@@ -839,7 +839,7 @@ test('fresh authorized mount preparation runs beneath the warm cover while inter
     expect(store.getPresentationHydration().required).toBe(true);
     native.command.mockImplementation(async()=>JSON.stringify({snapshot:JSON.parse(policySnapshot(3,true)),result:null}));
     const preparing:import('../app/contract').AppCommand[]=[{type:'filter.review',id:'one'},{type:'filter.open',id:'one'},
-      {type:'backup.refresh'},{type:'purchase.refresh'},{type:'discovery.seen',target:'ios27Patch.page'},{type:'sudoku.new'}];
+      {type:'purchase.refresh'},{type:'discovery.seen',target:'ios27Patch.page'},{type:'sudoku.new'}];
     for(const command of preparing)await store.command(command);
     expect(native.command).toHaveBeenCalledTimes(preparing.length);
     await expect(store.command({type:'settings.set',key:'haptics',value:false})).rejects.toThrow('Read access changed.');

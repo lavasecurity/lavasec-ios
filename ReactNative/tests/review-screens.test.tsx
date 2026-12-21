@@ -33,12 +33,6 @@ import {PresentationHydration} from '../app/presentation-hydration';
 jest.setTimeout(15_000);
 
 const expectedNumber = new Intl.NumberFormat();
-const backupEnablement=(value:boolean|null,signedIn=true,overrides:Partial<NonNullable<AppSnapshot['backup']['enablement']>>={})=>({
-  state:value===null?'unavailable' as const:value?'on' as const:'off' as const,value,
-  canEnable:signedIn&&value===false,canDisable:signedIn&&value===true,
-  canBackUp:signedIn&&value===true,canRestore:signedIn&&value===true,
-  canChangeAutomatic:signedIn&&value===true,canRetryDeletion:false,...overrides,
-});
 
 test('the shared switch holds one pending tap and rolls back to the authoritative value after rejection',async()=>{
   let reject!:(error:Error)=>void;
@@ -192,7 +186,7 @@ test.each(['en','zh-Hant'])('Guard verification stays neutral with a localized q
 test('chained forwarding failure uses the neutral Guard material and orange retry action',()=>{
   const detail='Protected. Reconnect to retry VPN chaining.';
   const live={protection:{rules:12,title:'VPN forwarding stopped',subtitle:detail,
-    materialIntent:'recovery',actionTone:'recovery',action:'Reconnect',mood:'concerned'}} as unknown as AppSnapshot;
+    materialIntent:'recovery',actionTone:'recovery',actionLayout:'reconnectAndTurnOff',action:'Reconnect',mood:'concerned'}} as unknown as AppSnapshot;
   const result=render(<Provider live={live}><GuardScreen /></Provider>);
   expect(screen.getByTestId('guard.material')).toBeOnTheScreen();
   expect(screen.getByRole('button',{name:'Reconnect'})).toHaveStyle({backgroundColor:colors.lavaOrangeSelectedFill});
@@ -201,20 +195,21 @@ test('chained forwarding failure uses the neutral Guard material and orange retr
 });
 
 test.each([
-  {title:'DNS is slow',subtitle:'Reconnect or change your DNS provider.',action:'Reconnect',needsDNSProviderChange:true},
+  {title:'DNS is slow',subtitle:'Reconnect or change your DNS provider.',action:'Reconnect',actionLayout:'reconnectAndTurnOff',needsDNSProviderChange:true},
   {title:'Protection Off',subtitle:'Configuration needed',action:'Turn on',needsVPNSetup:true},
   {title:'Protection Off',subtitle:'Configuration needed',action:'Turn on',needsDNSProviderChange:true,needsVPNSetup:true},
 ])('Guard recovery keeps $title as plain status text with its primary action',async protection=>{
   const command=jest.fn().mockResolvedValue(null);
   const app={command} as unknown as AppStore;
-  const live={protection:{rules:12,mood:'concerned',...protection}} as unknown as AppSnapshot;
+  const live={protection:{rules:12,mood:'concerned',actionLayout:'single',...protection}} as unknown as AppSnapshot;
   render(<Provider live={live} app={app}><GuardScreen /></Provider>);
   await act(async()=>{});
   expect(screen.getAllByText(protection.subtitle)).toHaveLength(1);
   expect(screen.getByLabelText('Protection status')).toHaveAccessibilityValue({text:`${localized(protection.title)}. ${localized(protection.subtitle)}`});
   expect(screen.queryAllByRole('link')).toHaveLength(0);
   fireEvent.press(screen.getByRole('button',{name:protection.action}));
-  expect(command).toHaveBeenCalledWith({type:'protection.toggle'});
+  expect(command).toHaveBeenCalledWith(protection.actionLayout==='reconnectAndTurnOff'
+    ?{type:'protection.toggle',blockedAction:'reconnect'}:{type:'protection.toggle'});
   expect(mockNavigate).not.toHaveBeenCalled();
 });
 
@@ -282,113 +277,16 @@ test('domain decisions keep blocked and allowed drafts independent and deduplica
   expect(previewDiff(baseline,allowed).allowedAdded).toEqual(['ads.example.com']);
 });
 
-test('Account preserves both sign-in providers and native signed-out backup gating', () => {
-  render(<Provider><AccountScreen /></Provider>);
-  expect(screen.getByRole('button',{name:'Sign in with Google'})).toBeEnabled();
-  expect(screen.getByRole('button',{name:'Sign in with Apple'})).toBeEnabled();
-  expect(screen.getByRole('switch',{name:'Enable backup'})).toBeDisabled();
-  expect(screen.queryByRole('button',{name:'Set up encrypted backup'})).toBeNull();
-  expect(screen.queryByRole('button',{name:'Restore backup'})).toBeNull();
-  expect(screen.queryByRole('switch',{name:'Automatic backup'})).toBeNull();
-});
-
-test('signing out displays backup Off while retaining its saved state for sign-in', () => {
-  const command=jest.fn();const app={command} as unknown as AppStore;
-  const live={account:{signedIn:true},backup:{enablement:backupEnablement(true),configured:true,automatic:true,busy:false}} as AppSnapshot;
-  const view=render(<Provider live={live} app={app}><AccountScreen /></Provider>);
-  expect(screen.getByRole('switch',{name:'Enable backup'})).toHaveProp('value',true);
-  // Keep the same native backup snapshot to reproduce retained configuration
-  // during account sign-out, including capabilities that have not refreshed yet.
-  view.rerender(<Provider live={{...live,account:{...live.account,signedIn:false}}} app={app}><AccountScreen /></Provider>);
-  expect(screen.getByRole('switch',{name:'Enable backup'})).toBeDisabled();
-  expect(screen.getByRole('switch',{name:'Enable backup'})).toHaveProp('value',false);
-  expect(screen.getByText('Ready after sign-in')).toBeOnTheScreen();
-  for(const name of ['Back Up Now','Restore Backup','Backup maintenance'])expect(screen.queryByRole('button',{name:localized(name)})).toBeNull();
-  expect(screen.queryByRole('switch',{name:'Automatic backup'})).toBeNull();
+test('encrypted files stay available without a Lava account or a remote status request',async()=>{
+  const command=jest.fn().mockResolvedValue(undefined);
+  const app={command} as unknown as AppStore;
+  render(<Provider app={app}><AccountScreen /></Provider>);
   expect(command).not.toHaveBeenCalled();
-  view.rerender(<Provider live={live} app={app}><AccountScreen /></Provider>);
-  expect(screen.getByRole('switch',{name:'Enable backup'})).toHaveProp('value',true);
-  expect(screen.queryByRole('button',{name:'Backup maintenance'})).toBeNull();
-  expect(screen.getByRole('switch',{name:'Automatic backup'})).toBeOnTheScreen();
-});
-
-test('backup opt-in opens setup without claiming enablement on command completion or cancellation',async()=>{
-  const command=jest.fn(async()=>undefined);const app={command} as unknown as AppStore;
-  const live={account:{signedIn:true},backup:{enablement:backupEnablement(false),configured:false,busy:false}} as AppSnapshot;
-  const view=render(<Provider live={live} app={app}><AccountScreen/></Provider>);
-  const toggle=()=>screen.getByRole('switch',{name:'Enable backup'});
-  expect(toggle()).toBeEnabled();expect(toggle()).toHaveProp('value',false);
-  expect(screen.queryByRole('button',{name:'Restore backup'})).toBeNull();
-  expect(screen.queryByRole('button',{name:'Back up now'})).toBeNull();
-  await act(async()=>fireEvent(toggle(),'valueChange',true));
-  expect(command).toHaveBeenCalledWith({type:'native.flow',flow:'backupSetup'});
-  expect(toggle()).toHaveProp('value',false);
-  view.rerender(<Provider app={app} live={{...live,backup:{...live.backup,enablement:backupEnablement(false,true,{state:'setup',canEnable:false,canRestore:false})}}}><AccountScreen/></Provider>);
-  expect(toggle()).toBeDisabled();expect(toggle()).toHaveProp('value',false);
-  view.rerender(<Provider app={app} live={live}><AccountScreen/></Provider>);
-  expect(toggle()).toBeEnabled();expect(toggle()).toHaveProp('value',false);
-});
-
-test('turning backup off preserves On until confirmed deletion, including cancelled and failed attempts',async()=>{
-  const command=jest.fn(async()=>undefined);const app={command} as unknown as AppStore;
-  const alert=jest.spyOn(Alert,'alert').mockImplementation(()=>{});
-  const live={account:{signedIn:true},backup:{enablement:backupEnablement(true),configured:true,busy:false,automatic:false}} as AppSnapshot;
-  try{
-    const view=render(<Provider live={live} app={app}><AccountScreen/></Provider>);
-    const toggle=()=>screen.getByRole('switch',{name:'Enable backup'});
-    fireEvent(toggle(),'valueChange',false);
-    expect(toggle()).toHaveProp('value',true);expect(command).not.toHaveBeenCalled();
-    alert.mock.calls.at(-1)![2]!.find(button=>button.style==='cancel')!.onPress?.();
-    expect(toggle()).toHaveProp('value',true);
-    fireEvent(toggle(),'valueChange',false);
-    await act(async()=>alert.mock.calls.at(-1)![2]!.find(button=>button.style==='destructive')!.onPress!());
-    expect(command.mock.calls).toEqual([[{type:'backup.disable'}]]);
-    expect(toggle()).toHaveProp('value',true);
-    view.rerender(<Provider app={app} live={{...live,backup:{...live.backup,enablement:backupEnablement(null,true,{state:'deletionPending',canRetryDeletion:true}),deletionPending:true,needsAttention:true,detail:'Deletion was not confirmed. Try again.'}}}><AccountScreen/></Provider>);
-    expect(screen.queryByRole('switch',{name:'Enable backup'})).toBeNull();
-    expect(screen.getByText('Deletion was not confirmed. Try again.')).toBeOnTheScreen();
-    expect(screen.getByRole('button',{name:'Turn off & delete backup'})).toBeEnabled();
-    expect(screen.queryByRole('button',{name:'Restore backup'})).toBeNull();
-    view.rerender(<Provider app={app} live={{...live,backup:{...live.backup,enablement:backupEnablement(false),configured:false}}}><AccountScreen/></Provider>);
-    expect(toggle()).toHaveProp('value',false);expect(screen.getByText('No backup')).toBeOnTheScreen();
-  }finally{alert.mockRestore();}
-});
-
-test('a missing native enablement contract cannot turn a failed configured state into an actionable switch',()=>{
-  const live={account:{signedIn:true},backup:{configured:true,busy:false,needsAttention:true,detail:'Backup is unavailable.'}} as AppSnapshot;
-  render(<Provider live={live}><AccountScreen/></Provider>);
-  expect(screen.queryByRole('switch',{name:'Enable backup'})).toBeNull();
-  expect(screen.queryByRole('button',{name:'Restore backup'})).toBeNull();
-  expect(screen.queryByRole('button',{name:'Back up now'})).toBeNull();
-  expect(screen.getByText('Backup is unavailable.')).toBeOnTheScreen();
-});
-
-test('automatic upload scheduling remains independent from backup enablement',async()=>{
-  const command=jest.fn(async()=>undefined);const app={command} as unknown as AppStore;
-  const live={account:{signedIn:true},backup:{enablement:backupEnablement(true),configured:true,busy:false,automatic:true}} as AppSnapshot;
-  const view=render(<Provider live={live} app={app}><AccountScreen/></Provider>);
-  await act(async()=>fireEvent(screen.getByRole('switch',{name:'Automatic backup'}),'valueChange',false));
-  expect(command.mock.calls).toEqual([[{type:'settings.set',key:'backup.automatic',value:false}]]);
-  view.rerender(<Provider live={{...live,backup:{...live.backup,automatic:false}}} app={app}><AccountScreen/></Provider>);
-  expect(screen.getByRole('switch',{name:'Enable backup'})).toHaveProp('value',true);
-  expect(screen.getByRole('button',{name:'Back up now'})).toBeEnabled();
-});
-
-test('account status is one line in every state and both signed-in rows open the account sheet',async()=>{
-  const command=jest.fn(async()=>undefined);const app={command} as unknown as AppStore;
-  const live={account:{signedIn:false,status:'Not signed in',detail:'Signed out.',message:'Signed out.'},backup:{enablement:backupEnablement(false,false),configured:false,busy:false}} as AppSnapshot;
-  const view=render(<Provider live={live} app={app}><AccountScreen/></Provider>);
-  expect(screen.getByText('Not signed in')).toBeOnTheScreen();
-  expect(screen.queryByText('Signed out.')).toBeNull();
-  view.rerender(<Provider live={{...live,account:{...live.account,busy:true,detail:'Opening Apple sign-in…',message:'Opening Apple sign-in…'}}} app={app}><AccountScreen/></Provider>);
-  expect(screen.getByText(localized('Signing in'))).toBeOnTheScreen();
-  expect(screen.queryByText('Opening Apple sign-in…')).toBeNull();
-  view.rerender(<Provider live={{...live,account:{...live.account,signedIn:true,appleConnected:true,appleTitle:'Signed in with Apple'}}} app={app}><AccountScreen/></Provider>);
-  expect(screen.getByText('Signed in')).toBeOnTheScreen();
-  expect(screen.getAllByText('Signed in with Apple')).toHaveLength(1);
-  await act(async()=>fireEvent.press(screen.getByTestId('account.status')));
-  await act(async()=>fireEvent.press(screen.getByRole('button',{name:'Signed in with Apple'})));
-  expect(command.mock.calls).toEqual([[{type:'native.flow',flow:'account'}],[{type:'native.flow',flow:'account'}]]);
+  expect(screen.queryByText('Sign in with Apple')).toBeNull();
+  expect(screen.queryByText('Automatic Backup')).toBeNull();
+  await act(async()=>fireEvent.press(screen.getByRole('button',{name:localized('Export Backup')})));
+  await act(async()=>fireEvent.press(screen.getByRole('button',{name:localized('Import Backup')})));
+  expect(command.mock.calls).toEqual([[{type:'native.flow',flow:'backupSetup'}],[{type:'native.flow',flow:'backupRestore'}]]);
 });
 
 test('a paid subscriber retains management and restore while fresh entitlements load',async()=>{
@@ -1974,7 +1872,7 @@ test.each([false,true])('Settings keeps utility destinations concise with protec
     settingsSummary:{dns:'dynamic DNS',privacy:'dynamic logs',security:'dynamic security'}} as unknown as AppSnapshot;
   render(<Provider live={live}><SettingsScreen/></Provider>);
   for(const summary of ['Manage your account and encrypted backup','Explore Lava Plus','Choose how Lava looks up websites','Manage local logs and privacy','Control access to Lava','Connection and protection events'])expect(screen.queryByText(summary)).toBeNull();
-  for(const title of ['Account & Backup','Customization','Privacy & Data','Security','Feedback','Legal Notices'])expect(screen.getByText(localized(title))).toBeOnTheScreen();
+  for(const title of ['Encrypted Backup','Customization','Privacy & Data','Security','Feedback','Legal Notices'])expect(screen.getByText(localized(title))).toBeOnTheScreen();
   expect(screen.getByTestId('connection.dns')).toBeOnTheScreen();
   for(const summary of Object.values(live.settingsSummary))expect(screen.queryByText(summary)).toBeNull();
   expect(screen.getByText('Lava 1.5.0 (build 123) · 006e019d2ab2')).toBeOnTheScreen();
@@ -1997,33 +1895,6 @@ test.each([['fr',false],['fr',true],['ja',false],['ja',true]] as const)('filter 
   } finally {configurePresentation();}
 });
 
-
-describe('native backup maintenance confirmations',()=>{
-  test.each([
-    ['en','Delete backup','backup.delete',"Deletes your online and local backup copies and turns off backup. This can't be undone. Your current settings stay on this device."],
-    ['ja','Delete backup','backup.delete',"Deletes your online and local backup copies and turns off backup. This can't be undone. Your current settings stay on this device."],
-    ['en','Turn off & delete backup','backup.disable',"Deletes your online and local backup copies and turns off backup. This can't be undone. Your current settings stay on this device."],
-    ['ja','Turn off & delete backup','backup.disable',"Deletes your online and local backup copies and turns off backup. This can't be undone. Your current settings stay on this device."],
-  ])('preserves the native %s confirmation for %s',async(locale,title,type,message)=>{
-    configurePresentation({locale,textScales:null});
-    const alert=jest.spyOn(Alert,'alert').mockImplementation(()=>{});
-    try {
-      const command=jest.fn(async(_input:AppCommand)=>undefined);
-      const live={account:{signedIn:true},backup:{enablement:backupEnablement(true,true),configured:true,automatic:true,busy:false}} as AppSnapshot;
-      render(<Provider live={live} app={{command} as unknown as AppStore}><AccountScreen/></Provider>);
-      if(type==='backup.disable')fireEvent(screen.getByRole('switch',{name:localized('Enable backup')}),'valueChange',false);
-      else fireEvent.press(screen.getByRole('button',{name:localized(title)}));
-      expect(alert.mock.calls.at(-1)![0]).toBe(localized(title+'?'));
-      expect(alert.mock.calls.at(-1)![1]).toBe(localized(message));
-      expect(command.mock.calls.filter(([input])=>input.type!=='backup.refresh')).toHaveLength(0);
-      const destructive=alert.mock.calls.at(-1)![2]!.find(button=>button.style==='destructive')!;
-      expect(destructive.text).toBe(localized(title));
-      await act(async()=>destructive.onPress!());
-      expect(command.mock.calls.filter(([input])=>input.type!=='backup.refresh')).toHaveLength(1);
-      expect(command).toHaveBeenCalledWith({type});
-    } finally {alert.mockRestore();configurePresentation();}
-  });
-});
 
 describe('network activity pagination',()=>{
   let previousAppState: typeof AppState.currentState;
@@ -2132,70 +2003,6 @@ test.each(['Yearly','Restore Purchase','Manage Subscription'])('the %s action ex
   expect(command.mock.calls.filter(([input])=>kinds.includes(input.type))).toHaveLength(2);
 });
 
-test.each(['Sign in with Apple','Sign in with Google'])('%s cannot queue another provider and can retry after cancelled authentication',async title=>{
-  let reject!:(error:Error)=>void;
-  const command=jest.fn(()=>new Promise<null>((_resolve,fail)=>{reject=fail;}));
-  const alert=jest.spyOn(Alert,'alert').mockImplementation(()=>{});
-  try{
-    const live={account:{signedIn:false,busy:false},backup:{enablement:backupEnablement(false,false),configured:false,busy:false}} as AppSnapshot;
-    render(<Provider live={live} app={{command} as unknown as AppStore}><AccountScreen/></Provider>);
-    const buttons=screen.UNSAFE_getAllByType(ListRow).filter(node=>['Sign in with Apple','Sign in with Google'].includes(node.props.title));
-    act(()=>{buttons.find(node=>node.props.title===title)!.props.onPress();for(const button of buttons)button.props.onPress();});
-    expect(command).toHaveBeenCalledTimes(1);
-    for(const button of buttons)expect(screen.getByRole('button',{name:localized(button.props.title)})).toBeDisabled();
-    await act(async()=>reject(new Error('Authentication cancelled.')));
-    expect(alert).not.toHaveBeenCalled();
-    for(const button of buttons)expect(screen.getByRole('button',{name:localized(button.props.title)})).toBeEnabled();
-    command.mockResolvedValueOnce(null);
-    await act(async()=>fireEvent.press(screen.getByRole('button',{name:localized(title)})));
-    expect(command).toHaveBeenCalledTimes(2);
-  }finally{alert.mockRestore();}
-});
-
-test.each(['Sign in with Apple','Sign in with Google'])('%s reports real failure without adding a status subtitle',async title=>{
-  const command=jest.fn(async()=>{throw new Error('Sign-in unavailable');});
-  const alert=jest.spyOn(Alert,'alert').mockImplementation(()=>{});
-  try{
-    const live={account:{signedIn:false,busy:false},backup:{enablement:backupEnablement(false,false),configured:false,busy:false}} as AppSnapshot;
-    render(<Provider live={live} app={{command} as unknown as AppStore}><AccountScreen/></Provider>);
-    await act(async()=>fireEvent.press(screen.getByRole('button',{name:localized(title)})));
-    expect(alert.mock.calls[0]?.slice(0,2)).toEqual(['Lava','Sign-in unavailable']);
-    expect(screen.getByText('Not signed in')).toBeOnTheScreen();
-    expect(screen.queryByText('Sign-in unavailable')).toBeNull();
-    expect(screen.getByRole('button',{name:localized(title)})).toBeEnabled();
-  }finally{alert.mockRestore();}
-});
-
-test.each(['backup.now','backup.delete','backup.disable'])('%s excludes replayed backup operations before the native busy snapshot',async type=>{
-  let reject!:(error:Error)=>void;
-  const command=jest.fn((input:AppCommand)=>input.type==='backup.refresh'?Promise.resolve(null):new Promise<null>((_resolve,fail)=>{reject=fail;}));
-  const alert=jest.spyOn(Alert,'alert').mockImplementation(()=>{});
-  try{
-    const live={account:{signedIn:true,busy:false},backup:{enablement:backupEnablement(true,true),configured:true,automatic:true,busy:false}} as AppSnapshot;
-    render(<Provider live={live} app={{command} as unknown as AppStore}><AccountScreen/></Provider>);
-    const rows=screen.UNSAFE_getAllByType(ListRow);
-    const now=rows.find(node=>node.props.title==='Back Up Now')!.props.onPress;
-    const actions:Record<string,()=>void>={'backup.now':now};
-    for(const [label,kind] of [['Delete backup','backup.delete'],['Turn off & delete backup','backup.disable']]){
-      if(kind==='backup.disable')fireEvent(screen.getByRole('switch',{name:localized('Enable backup')}),'valueChange',false);
-      else fireEvent.press(screen.getByRole('button',{name:localized(label!)}));
-      const confirm=alert.mock.calls.at(-1)![2]!.find(button=>button.style==='destructive')!.onPress!;
-      actions[kind!]=()=>confirm();
-    }
-    alert.mockClear();
-    act(()=>{actions[type]!();for(const action of Object.values(actions))action();screen.UNSAFE_getAllByType(Toggle).find(node=>node.props.title==='Enable backup')!.props.onChange(false);});
-    expect(command.mock.calls).toEqual([[{type}]]);
-    expect(alert).not.toHaveBeenCalled();
-    for(const label of ['Back Up Now','Delete backup'])expect(screen.getByRole('button',{name:localized(label)})).toBeDisabled();
-    expect(screen.getByRole('switch',{name:localized('Enable backup')})).toBeDisabled();
-    expect(screen.getByRole('switch',{name:localized('Automatic Backup')})).toBeDisabled();
-    await act(async()=>reject(new Error('Authentication cancelled.')));
-    expect(alert).not.toHaveBeenCalled();
-    expect(screen.getByRole('button',{name:localized('Back Up Now')})).toBeEnabled();
-  }finally{alert.mockRestore();}
-});
-
-
 test('pending StoreKit intent survives screen recreation and releases the new view after cancellation',async()=>{
   let finish!:(value:null)=>void;const pending=new Promise<null>(resolve=>{finish=resolve;});
   const command=jest.fn((input:AppCommand)=>input.type==='purchase.buy'?pending:Promise.resolve(null));
@@ -2226,29 +2033,6 @@ test.each(['en','de','ja'])('tappable row metadata and prefix remain accessible 
 });
 
 
-
-test.each(['Sign in with Apple','Sign in with Google'])('%s stays exclusive across recreation until native provider cancellation settles',async title=>{
-  let finish!:(value:null)=>void;
-  const command=jest.fn(()=>new Promise<null>(resolve=>{finish=resolve;}));
-  const app={command} as unknown as AppStore;
-  const live={account:{signedIn:false,busy:false},backup:{enablement:backupEnablement(false,false),configured:false,busy:false}} as AppSnapshot;
-  const first=render(<Provider live={live} app={app}><AccountScreen/></Provider>);
-  fireEvent.press(screen.getByRole('button',{name:localized(title)}));
-  first.unmount();
-  render(<Provider live={live} app={app}><AccountScreen/></Provider>);
-  const rows=screen.UNSAFE_getAllByType(ListRow).filter(node=>['Sign in with Apple','Sign in with Google'].includes(node.props.title));
-  act(()=>rows.forEach(row=>row.props.onPress()));
-  expect(command).toHaveBeenCalledTimes(1);
-  for(const row of rows)expect(screen.getByRole('button',{name:localized(row.props.title)})).toBeDisabled();
-  // Provider cancellation is handled by the controller and resolves normally,
-  // unlike cancellation of the preceding app-settings authentication.
-  await act(async()=>finish(null));
-  expect(command).toHaveBeenCalledTimes(1);
-  for(const row of rows)expect(screen.getByRole('button',{name:localized(row.props.title)})).toBeEnabled();
-  command.mockResolvedValueOnce(null);
-  await act(async()=>fireEvent.press(screen.getByRole('button',{name:localized(title)})));
-  expect(command).toHaveBeenCalledTimes(2);
-});
 
 test('Activity keeps its digest and navigation rows mounted while its first native summary is pending',async()=>{
   Object.defineProperty(AppState,'currentState',{configurable:true,value:'active'});
@@ -2370,9 +2154,88 @@ test.each([LegalScreen])('editable route %p retains native keyboard avoidance',S
 });
 
 
+test.each(['Waiting for network setup','VPN recovering','VPN unconfirmed','DNS slow'])(
+  '%s offers distinct manual retry and stop commands',async title=>{
+  const command=jest.fn().mockResolvedValue(null);
+  const live=guardWithActions({title,mood:'concerned'});
+  render(<Provider app={{command} as unknown as AppStore} live={live}><GuardScreen/></Provider>);
+  await act(async()=>fireEvent.press(screen.getByRole('button',{name:'Reconnect'})));
+  await act(async()=>fireEvent.press(screen.getByRole('button',{name:'Turn off'})));
+  expect(command.mock.calls).toEqual([[{type:'protection.toggle',blockedAction:'reconnect'}],[{type:'protection.toggle',blockedAction:'turnOff'}]]);
+});
+
+function guardWithActions(overrides:Partial<AppSnapshot['protection']>={}):AppSnapshot {
+  return {...editingSnapshot(),protection:{
+    title:'Reconnecting your VPN',subtitle:'Retrying',mood:'retrying',status:2,activity:'',rules:12,
+    actionLayout:'reconnectAndTurnOff',action:'Reconnect',actionTone:'recovery',canPause:false,
+    paused:false,disabled:false,configuring:false,...overrides,
+  }};
+}
+
+test.each(['en','zh-Hant'])('Guard limits the whole panel to one pill or Reconnect then secondary Turn off in %s',locale=>{
+  configurePresentation({locale,textScales:null});
+  try {
+    const panel=(live:AppSnapshot)=><Provider live={live}><GuardScreen/></Provider>;
+    const view=render(panel(guardWithActions({action:localized('Reconnect'),canPause:true})));
+    const buttons=()=>within(screen.getByTestId('guard.panel')).getAllByRole('button');
+    const [primary,stop]=buttons();
+    expect(buttons().map(button=>button.props.accessibilityLabel)).toEqual([localized('Reconnect'),localized('Turn off')]);
+    expect(primary).toHaveStyle({backgroundColor:colors.lavaOrangeSelectedFill});
+    expect(stop).toHaveStyle({backgroundColor:colors.cardBackground});
+    expect(within(screen.getByTestId('guard.pause-menu')).getAllByRole('button')).toEqual([primary]);
+    expect(stop!.props.accessibilityActions).toBeUndefined();
+    expect(screen.getByTestId('guard.action')).toHaveStyle({flexDirection:'column',alignItems:'stretch'});
+    const controls=screen.UNSAFE_getAllByType(LavaActionButton);
+    expect(controls.map(control=>[control.props.role,control.props.stablePill])).toEqual([['primary',true],['secondary',undefined]]);
+    for(const action of ['Turn off','Turn on','Resume now']){
+      // Even an error-toned single action cannot grow a second control.
+      view.rerender(panel(guardWithActions({actionLayout:'single',action:localized(action)})));
+      expect(buttons().map(button=>button.props.accessibilityLabel)).toEqual([localized(action)]);
+      expect(buttons()[0]).toBe(primary);
+    }
+  }finally{configurePresentation();}
+});
+
+test.each([{disabled:true},{configuring:true}])('Guard locks both controls and pause while %j',state=>{
+  const command=jest.fn().mockResolvedValue(null);
+  render(<Provider app={{command} as unknown as AppStore} live={guardWithActions({canPause:true,...state})}><GuardScreen/></Provider>);
+  const buttons=within(screen.getByTestId('guard.panel')).getAllByRole('button');
+  expect(buttons).toHaveLength(2);
+  for(const button of buttons){expect(button).toBeDisabled();fireEvent.press(button);}
+  expect(screen.getByTestId('guard.pause-menu')).toHaveProp('actions',[]);
+  expect(command).not.toHaveBeenCalled();
+});
+
+test('Guard blocks a competing stop while authorization is pending and releases when it completes',async()=>{
+  let release!:()=>void;
+  const command=jest.fn().mockImplementationOnce(()=>new Promise<void>(resolve=>{release=resolve;})).mockResolvedValue(null);
+  render(<Provider app={{command} as unknown as AppStore} live={guardWithActions()}><GuardScreen/></Provider>);
+  const retry=screen.getByRole('button',{name:'Reconnect'});
+  const stop=screen.getByRole('button',{name:'Turn off'});
+  fireEvent.press(retry);
+  fireEvent.press(stop);
+  expect(command.mock.calls).toEqual([[{type:'protection.toggle',blockedAction:'reconnect'}]]);
+  await act(async()=>release());
+  await act(async()=>fireEvent.press(stop));
+  expect(command).toHaveBeenLastCalledWith({type:'protection.toggle',blockedAction:'turnOff'});
+});
+
+test('Guard scopes pause to the primary pill and rejects unoffered durations',async()=>{
+  const command=jest.fn().mockResolvedValue(null);
+  const live=guardWithActions({canPause:true,pauseOptions:[{minutes:10,title:'Pause for 10 minutes'}]});
+  render(<Provider app={{command} as unknown as AppStore} live={live}><GuardScreen/></Provider>);
+  const primary=screen.getByRole('button',{name:'Reconnect'});
+  expect(primary).toHaveProp('accessibilityActions',[{name:'10',label:'Pause for 10 minutes'}]);
+  await act(async()=>{
+    fireEvent(primary,'accessibilityAction',{nativeEvent:{actionName:'5'}});
+    fireEvent(primary,'accessibilityAction',{nativeEvent:{actionName:'10'}});
+  });
+  expect(command.mock.calls).toEqual([[{type:'protection.pause',minutes:10}]]);
+});
+
 test('Guard commands the native tunnel while summaries navigate to their real routes',async()=>{
   const command=jest.fn().mockResolvedValue(null);
-  const live={...editingSnapshot(),protection:{title:'Protected',subtitle:'Protection happens locally on this phone.',action:'Turn off',mood:'awake',rules:12,canPause:true,paused:false,disabled:false,status:3,today:{countsEnabled:true,allowed:83,blocked:17}}} as AppSnapshot;
+  const live={...editingSnapshot(),protection:{title:'Protected',subtitle:'Protection happens locally on this phone.',action:'Turn off',actionLayout:'single',actionTone:'quiet',configuring:false,mood:'awake',rules:12,canPause:true,paused:false,disabled:false,status:3,today:{countsEnabled:true,allowed:83,blocked:17}}} as AppSnapshot;
   render(<Provider app={{command} as unknown as AppStore} live={live}><GuardScreen/></Provider>);
   await act(async()=>fireEvent.press(screen.getByRole('button',{name:'Turn off'})));
   expect(command).toHaveBeenCalledWith({type:'protection.toggle'});
@@ -2623,47 +2486,6 @@ test('reduced motion keeps explicit autoplay and readable captions',async()=>{
 
 
 
-
-
-test('Account shows maintenance directly and keeps failure detail inside the enable row',()=>{
-  const live={account:{signedIn:true},backup:{enablement:backupEnablement(true,true),configured:true,automatic:false,busy:false,title:'Needs attention',summary:'Needs attention',detail:'Upload was not confirmed. Try again.',needsAttention:true}} as AppSnapshot;
-  render(<Provider live={live}><AccountScreen/></Provider>);
-  expect(screen.getByText('Upload was not confirmed. Try again.')).toBeOnTheScreen();
-  expect(screen.queryByRole('button',{name:localized('Backup maintenance')})).toBeNull();
-  expect(screen.getByRole('button',{name:localized('Delete backup')})).toBeOnTheScreen();
-  expect(screen.getByRole('switch',{name:localized('Automatic Backup')})).toBeOnTheScreen();
-  expect(screen.getByText('Upload was not confirmed. Try again.')).toBeOnTheScreen();
-});
-
-test('pending deletion keeps its confirmed native retry reachable after local configuration disappears',async()=>{
-  const command=jest.fn(async()=>undefined);const alert=jest.spyOn(Alert,'alert').mockImplementation(()=>{});
-  const live={account:{signedIn:true},backup:{enablement:backupEnablement(null,true,{state:'deletionPending',canRetryDeletion:true}),configured:false,automatic:false,busy:false,title:'Needs attention',summary:'Needs attention',detail:'Sign in to the original account and try turning off backup again.',needsAttention:true,deletionPending:true}} as AppSnapshot;
-  try{
-    render(<Provider live={live} app={{command} as unknown as AppStore}><AccountScreen/></Provider>);
-    expect(screen.getByText(live.backup.detail!)).toBeOnTheScreen();
-    expect(screen.queryByRole('button',{name:localized('Delete backup')})).toBeNull();
-    fireEvent.press(screen.getByRole('button',{name:localized('Turn off & delete backup')}));
-    expect(command).not.toHaveBeenCalled();
-    const confirmation=alert.mock.calls.at(-1)![2]!.find(button=>button.style==='destructive')!;
-    await act(async()=>confirmation.onPress!());
-    expect(command.mock.calls).toEqual([[{type:'backup.disable'}]]);
-  }finally{alert.mockRestore();}
-});
-
-test('pending local deletion cleanup remains reachable after sign-out',()=>{
-  const live={account:{signedIn:true},backup:{enablement:backupEnablement(null,true,{state:'deletionPending',canRetryDeletion:true}),configured:false,automatic:false,busy:false,deletionPending:true}} as AppSnapshot;
-  const view=render(<Provider live={live}><AccountScreen/></Provider>);
-  expect(screen.getByRole('button',{name:localized('Turn off & delete backup')})).toBeEnabled();
-  view.rerender(<Provider live={{...live,account:{...live.account,signedIn:false}}}><AccountScreen/></Provider>);
-  expect(screen.getByRole('button',{name:localized('Turn off & delete backup')})).toBeEnabled();
-});
-
-test('an unconfigured ordinary setup failure does not expose destructive backup maintenance',()=>{
-  const live={account:{signedIn:true},backup:{enablement:backupEnablement(false,true),configured:false,automatic:false,busy:false,title:'Needs attention',summary:'Needs attention',detail:'Setup could not be completed.',needsAttention:true,deletionPending:false}} as AppSnapshot;
-  render(<Provider live={live}><AccountScreen/></Provider>);
-  expect(screen.getByText(live.backup.detail!)).toBeOnTheScreen();
-  expect(screen.queryByRole('button',{name:localized('Backup maintenance')})).toBeNull();
-});
 
 
 describe('Activity periods and contextual filter summaries',()=>{

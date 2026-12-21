@@ -22,7 +22,6 @@
 		1164B5A62DD31E58E652F98D /* PacketTunnelProvider+ResidentSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A5D4CC362A79DABF6273073 /* PacketTunnelProvider+ResidentSnapshot.swift */; };
 		12C97CA9DF4573AFBB036FBB /* AppViewModel+CatalogSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FD2C3D3D391E30362ABDAE8 /* AppViewModel+CatalogSync.swift */; };
 		181A2764B3873E972BCDED7C /* THIRD-PARTY-NOTICES.txt in Resources */ = {isa = PBXBuildFile; fileRef = 86186BC48D6B5790633DF6CB /* THIRD-PARTY-NOTICES.txt */; };
-		18A7D521C5FFCA77A3957B88 /* AccountAuthService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1684C162C60DB73CD1C5176 /* AccountAuthService.swift */; };
 		19EBDB26B5F1BD7AE6A7B5E3 /* LavaSecKit in Frameworks */ = {isa = PBXBuildFile; productRef = 74D58CE109FD06F7B4865F17 /* LavaSecKit */; };
 		1ACAB4D5B1B447A11F2AA347 /* SwitchFilterShortcut.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08A24FDD6A6735B04A9D3ACC /* SwitchFilterShortcut.swift */; };
 		1BAB439F93C845E61F6EFF18 /* CustomizationController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3243A36B97CE35B1E1CF083 /* CustomizationController.swift */; };
@@ -65,15 +64,12 @@
 		60E6CF21D875196E34046D9F /* AppGroup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D2E7D6B281C23F85D208C16 /* AppGroup.swift */; };
 		6103ABC912091BF30BEA664B /* PacketTunnelProvider+ProtectionPause.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8D331C1071B224C78F8ED0D /* PacketTunnelProvider+ProtectionPause.swift */; };
 		614C36FC754570E68C610DCC /* PacketTunnelProvider+EncryptedBootstrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = E43C49DC97A612C78D7DF956 /* PacketTunnelProvider+EncryptedBootstrap.swift */; };
-		61C16EA9951BCB8DB7FEE549 /* AccountController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BB298B6CD215B94D98BEC40 /* AccountController.swift */; };
 		637653D239E0ADE467FCD34F /* ProtectionShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC96D410038798FB1BC6676C /* ProtectionShortcuts.swift */; };
 		65A2E87E5AE5D387DAB05E7B /* DiagnosticsDateControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = D562C058E40D77AC92192443 /* DiagnosticsDateControls.swift */; };
 		678CDD8A2E0B37CBB4C0E1C7 /* FilterDraftController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FEA0068F8020BC13B83CA85 /* FilterDraftController.swift */; };
 		681F192F6D8F5545D4C57B65 /* SettingsCommon.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8597EB5045B101155CB6F3BC /* SettingsCommon.swift */; };
 		6836A51EF239AD3A95B66BC0 /* LavaSecKit in Frameworks */ = {isa = PBXBuildFile; productRef = 6BB6F883A23829489C020907 /* LavaSecKit */; };
 		69BF9CFD7C2FCC7B530EF075 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = 2698AE790B2EC125F392D467 /* Localizable.xcstrings */; };
-		6BCE45D9FBE8F3288C77B4CF /* BackupSyncService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B2E6D0E367F6E6B19F50B88 /* BackupSyncService.swift */; };
-		6F9B16DDC3BB9C8B8FBC3970 /* GoogleSignIn in Frameworks */ = {isa = PBXBuildFile; productRef = C6267DC77BF4D6DE0036AA16 /* GoogleSignIn */; };
 		70529C0788CE94027FFA55BC /* PacketTunnelProvider+RecoveryProbes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9384B1DCABD5980E606ED9B /* PacketTunnelProvider+RecoveryProbes.swift */; };
 		70FE7A2B60CA1872BDA4B7CD /* LavaSecTunnel.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 942481FBD1187F268A1B17B6 /* LavaSecTunnel.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		7275A7C2305474CE9F34AA4B /* AppViewModel+ReviewPrompt.swift in Sources */ = {isa = PBXBuildFile; fileRef = 98AC6498101F678D1EDDBCE4 /* AppViewModel+ReviewPrompt.swift */; };
@@ -145,7 +141,6 @@
 		D268E9B0E08BB5C5D5434184 /* PacketTunnelProvider+SnapshotCompile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 456CF255AEB7B650C60AF346 /* PacketTunnelProvider+SnapshotCompile.swift */; };
 		D356FC501E68EFFC0CB6DDF3 /* AppViewModel+Onboarding.swift in Sources */ = {isa = PBXBuildFile; fileRef = E132768119AB444F3ECFA7B0 /* AppViewModel+Onboarding.swift */; };
 		D3A2D21AE8C5619706D10EE1 /* PacketTunnelProvider+UpstreamForwarding.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE44015E498A7EB590F89A06 /* PacketTunnelProvider+UpstreamForwarding.swift */; };
-		D4EEDA552641F6ADD42848AE /* BackupKeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E30AAB1BE92F8F1D3EFBFFCB /* BackupKeychainStore.swift */; };
 		D57813C7CC23585D55E78D80 /* AppViewModel+LavaGuardProgress.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BAF1CDBD789295962A81681 /* AppViewModel+LavaGuardProgress.swift */; };
 		D825944D3FAA6FC68E8FB399 /* AccountBackupSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 003EEF4DAC7A68FBB632BC98 /* AccountBackupSettingsView.swift */; };
 		DA2718095C797A9A4CBA899E /* AppViewModel+WarmArtifacts.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9D137631D5D05CA77AD2173 /* AppViewModel+WarmArtifacts.swift */; };
@@ -252,7 +247,6 @@
 		013F073D4FF9EDD9DD8B70B7 /* QALocalDNSBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QALocalDNSBridge.swift; sourceTree = "<group>"; };
 		08A24FDD6A6735B04A9D3ACC /* SwitchFilterShortcut.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwitchFilterShortcut.swift; sourceTree = "<group>"; };
 		0A2E72FD98B7997539338848 /* AppViewModel+ProtectionLifecycle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppViewModel+ProtectionLifecycle.swift"; sourceTree = "<group>"; };
-		0B2E6D0E367F6E6B19F50B88 /* BackupSyncService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupSyncService.swift; sourceTree = "<group>"; };
 		0DB7C47FB0203698017A6DC5 /* BackupSetupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupSetupView.swift; sourceTree = "<group>"; };
 		11C1612667D513D7F02D2E51 /* PacketTunnelProvider+AppMessaging.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PacketTunnelProvider+AppMessaging.swift"; sourceTree = "<group>"; };
 		11F58C8B8DE72A46657CD185 /* FilterReviewFlowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilterReviewFlowView.swift; sourceTree = "<group>"; };
@@ -262,7 +256,6 @@
 		1601B5F46769951F4E81BCDE /* LavaActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LavaActivityAttributes.swift; sourceTree = "<group>"; };
 		19CD120514A7635C3C39F392 /* DiagnosticsNetworkActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsNetworkActivity.swift; sourceTree = "<group>"; };
 		1B1A6669E00C12ACE0BA2022 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
-		1C407EA39CB15606BB33D975 /* rn-flow-modules */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "rn-flow-modules"; path = .; sourceTree = SOURCE_ROOT; };
 		25B71373BA59E880FD0C7AF9 /* ShareableFilterCardSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareableFilterCardSupport.swift; sourceTree = "<group>"; };
 		2698AE790B2EC125F392D467 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		29DC4AAB066C2E50677871E3 /* ActivityViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityViewController.swift; sourceTree = "<group>"; };
@@ -320,6 +313,7 @@
 		7A5CFE7660299ACBDD655E66 /* FilterSharedViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilterSharedViews.swift; sourceTree = "<group>"; };
 		7A9A1E8579A9360795AE2BFE /* TemporaryProtectionPauseController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TemporaryProtectionPauseController.swift; sourceTree = "<group>"; };
 		7ACEFA312B7B6C80A5A69110 /* FocusSwitchEnvironment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusSwitchEnvironment.swift; sourceTree = "<group>"; };
+		7B08571AEA2D97E6D60A8F5C /* ios-localbackup */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "ios-localbackup"; path = .; sourceTree = SOURCE_ROOT; };
 		7C2BF04367698AD931D1CBA3 /* DarwinNotificationObserver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DarwinNotificationObserver.swift; sourceTree = "<group>"; };
 		7D0307F06FDA899480972F17 /* LavaScaffold.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LavaScaffold.swift; sourceTree = "<group>"; };
 		7D88815E2DF25E0B2E3BDB4B /* Lava.QA.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Lava.QA.xcconfig; sourceTree = "<group>"; };
@@ -342,7 +336,6 @@
 		9758F66E43B8E6F2E892B5E3 /* AppIconCherryQuartz.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIconCherryQuartz.icon; sourceTree = "<group>"; };
 		989ABE7F8DA88E49932EFB5C /* DeveloperPreviewViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeveloperPreviewViews.swift; sourceTree = "<group>"; };
 		98AC6498101F678D1EDDBCE4 /* AppViewModel+ReviewPrompt.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppViewModel+ReviewPrompt.swift"; sourceTree = "<group>"; };
-		9BB298B6CD215B94D98BEC40 /* AccountController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountController.swift; sourceTree = "<group>"; };
 		9D2E7D6B281C23F85D208C16 /* AppGroup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppGroup.swift; sourceTree = "<group>"; };
 		9EC13D86F9F6D8EB12B844D9 /* PacketTunnelProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketTunnelProvider.swift; sourceTree = "<group>"; };
 		9EDC8AA02B16B127B3C72DA5 /* PrivacySecuritySettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivacySecuritySettingsView.swift; sourceTree = "<group>"; };
@@ -368,7 +361,6 @@
 		BC96D410038798FB1BC6676C /* ProtectionShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtectionShortcuts.swift; sourceTree = "<group>"; };
 		BCF871A5268C5D150ADBBFC4 /* PacketTunnelProvider+BootstrapBroker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PacketTunnelProvider+BootstrapBroker.swift"; sourceTree = "<group>"; };
 		BE44015E498A7EB590F89A06 /* PacketTunnelProvider+UpstreamForwarding.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PacketTunnelProvider+UpstreamForwarding.swift"; sourceTree = "<group>"; };
-		C1684C162C60DB73CD1C5176 /* AccountAuthService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountAuthService.swift; sourceTree = "<group>"; };
 		C25E0DA62B49EF90671334BE /* ProtectionHapticFeedback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtectionHapticFeedback.swift; sourceTree = "<group>"; };
 		C2F32F65B9225228898449C3 /* LavaAppPlatformServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LavaAppPlatformServices.swift; sourceTree = "<group>"; };
 		C54647A202F520D4AC3E41B8 /* LavaFeedbackCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LavaFeedbackCoordinator.swift; sourceTree = "<group>"; };
@@ -391,7 +383,6 @@
 		E087A7501933A66D56CEC6FE /* AppViewModel+ProtectionPause.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppViewModel+ProtectionPause.swift"; sourceTree = "<group>"; };
 		E132768119AB444F3ECFA7B0 /* AppViewModel+Onboarding.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppViewModel+Onboarding.swift"; sourceTree = "<group>"; };
 		E2CD5D67F59378D1DF3FD348 /* LavaSecurityPlusController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LavaSecurityPlusController.swift; sourceTree = "<group>"; };
-		E30AAB1BE92F8F1D3EFBFFCB /* BackupKeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupKeychainStore.swift; sourceTree = "<group>"; };
 		E3243A36B97CE35B1E1CF083 /* CustomizationController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CustomizationController.swift; sourceTree = "<group>"; };
 		E35E90F37FD03A59436C87C9 /* SoftShieldGuardian.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoftShieldGuardian.swift; sourceTree = "<group>"; };
 		E3859C9AE7FD347C5BF7444F /* FilterLibraryController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilterLibraryController.swift; sourceTree = "<group>"; };
@@ -459,7 +450,6 @@
 				B8C9A0E0056A58C6B07EEE1E /* LavaSecFilterPipeline in Frameworks */,
 				FB4C4CD2E9176B9DD9D3040E /* LavaSecPresentation in Frameworks */,
 				EBDDD7A37787F4DEF1A8C1D7 /* LavaSecAppServices in Frameworks */,
-				6F9B16DDC3BB9C8B8FBC3970 /* GoogleSignIn in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -592,7 +582,7 @@
 		5216389391CED1E31BACF991 /* Packages */ = {
 			isa = PBXGroup;
 			children = (
-				1C407EA39CB15606BB33D975 /* rn-flow-modules */,
+				7B08571AEA2D97E6D60A8F5C /* ios-localbackup */,
 			);
 			name = Packages;
 			sourceTree = "<group>";
@@ -648,9 +638,7 @@
 		B5CC4F02DA219586E7AFA20C /* LavaSecApp */ = {
 			isa = PBXGroup;
 			children = (
-				C1684C162C60DB73CD1C5176 /* AccountAuthService.swift */,
 				003EEF4DAC7A68FBB632BC98 /* AccountBackupSettingsView.swift */,
-				9BB298B6CD215B94D98BEC40 /* AccountController.swift */,
 				3AFC146695FE7F2000BBD1D8 /* AccountSessionKeychainStore.swift */,
 				29DC4AAB066C2E50677871E3 /* ActivityViewController.swift */,
 				44E905933618F39CD5CD5AFD /* AppIcon-QA.icon */,
@@ -665,11 +653,9 @@
 				FEE0C6FB11D872B41CF42592 /* AppViewModel.swift */,
 				D0CDE044D25F392A285CBD9D /* Assets.xcassets */,
 				EDB8449E737843EBEC973745 /* BackupController.swift */,
-				E30AAB1BE92F8F1D3EFBFFCB /* BackupKeychainStore.swift */,
 				5A559FA7CC5717E4982BC8E8 /* BackupPasskeyCoordinator.swift */,
 				35C0532BD8DEB45FFE27E603 /* BackupRestoreView.swift */,
 				0DB7C47FB0203698017A6DC5 /* BackupSetupView.swift */,
-				0B2E6D0E367F6E6B19F50B88 /* BackupSyncService.swift */,
 				6D38863CD5BCC5336F22C696 /* BootstrapHostResolveBroker.swift */,
 				340CE07273C61B71A486EFDB /* CatalogController.swift */,
 				E3243A36B97CE35B1E1CF083 /* CustomizationController.swift */,
@@ -801,7 +787,6 @@
 				F63E139045319BAB98C3FD85 /* LavaSecFilterPipeline */,
 				6C8C3B8AE113C3449D93F20E /* LavaSecPresentation */,
 				ACA065F4092590C43163A768 /* LavaSecAppServices */,
-				C6267DC77BF4D6DE0036AA16 /* GoogleSignIn */,
 			);
 			productName = LavaSec;
 			productReference = 37BCD696A2327F0BEA10D711 /* LavaSec.app */;
@@ -901,7 +886,6 @@
 			mainGroup = 59B72C7F2421EB1BCA806992;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
-				5FC3FD0D52FBFE0D6EB44F21 /* XCRemoteSwiftPackageReference "GoogleSignIn-iOS" */,
 				E888162D1D7C2ECD55F478E9 /* XCLocalSwiftPackageReference "." */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -1031,9 +1015,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				18A7D521C5FFCA77A3957B88 /* AccountAuthService.swift in Sources */,
 				D825944D3FAA6FC68E8FB399 /* AccountBackupSettingsView.swift in Sources */,
-				61C16EA9951BCB8DB7FEE549 /* AccountController.swift in Sources */,
 				55E5A66725DBA15F370FFF40 /* AccountSessionKeychainStore.swift in Sources */,
 				CFD760315F4EF32912450354 /* ActivityViewController.swift in Sources */,
 				CF82CA6A8CE155C0E200C3F4 /* AppGroup.swift in Sources */,
@@ -1066,11 +1048,9 @@
 				AE698E4EE549C3F63972590B /* AppViewModel.swift in Sources */,
 				8388531288A1AF6296EFADD9 /* AppViewModelSupport.swift in Sources */,
 				FFA20501A18536CD3DA27372 /* BackupController.swift in Sources */,
-				D4EEDA552641F6ADD42848AE /* BackupKeychainStore.swift in Sources */,
 				DAE8C1A933296EBA9A20AB30 /* BackupPasskeyCoordinator.swift in Sources */,
 				FC187227032D9EAF98AF7865 /* BackupRestoreView.swift in Sources */,
 				90BB4006A0A359A5B2CABE85 /* BackupSetupView.swift in Sources */,
-				6BCE45D9FBE8F3288C77B4CF /* BackupSyncService.swift in Sources */,
 				FCE5C4BB3AA0CA555484F882 /* BootstrapHostResolveBroker.swift in Sources */,
 				D0E2C1A52DDB3F39239D08D3 /* CatalogController.swift in Sources */,
 				1BAB439F93C845E61F6EFF18 /* CustomizationController.swift in Sources */,
@@ -1245,14 +1225,9 @@
 				INFOPLIST_FILE = LavaSecApp/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LAVA_DISPLAY_NAME = Lava;
-				LAVA_GOOGLE_IOS_CLIENT_ID = "$(inherited)";
-				LAVA_GOOGLE_REVERSED_CLIENT_ID = "$(inherited)";
-				LAVA_GOOGLE_SERVER_CLIENT_ID = "$(inherited)";
 				LAVA_KEYCHAIN_SHARING_GROUP = "com.lavasec.app.chained-upstream";
 				LAVA_KEYCHAIN_SHARING_GROUP_ID = "$(LAVA_KEYCHAIN_SHARING_GROUP_PREFIX).$(LAVA_KEYCHAIN_SHARING_GROUP)";
 				LAVA_KEYCHAIN_SHARING_GROUP_PREFIX = "$(DEVELOPMENT_TEAM)";
-				LAVA_SUPABASE_ANON_KEY = "$(inherited)";
-				LAVA_SUPABASE_URL = "$(inherited)";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -1281,14 +1256,9 @@
 				INFOPLIST_FILE = LavaSecApp/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LAVA_DISPLAY_NAME = Lava;
-				LAVA_GOOGLE_IOS_CLIENT_ID = "$(inherited)";
-				LAVA_GOOGLE_REVERSED_CLIENT_ID = "$(inherited)";
-				LAVA_GOOGLE_SERVER_CLIENT_ID = "$(inherited)";
 				LAVA_KEYCHAIN_SHARING_GROUP = "com.lavasec.app.chained-upstream";
 				LAVA_KEYCHAIN_SHARING_GROUP_ID = "$(LAVA_KEYCHAIN_SHARING_GROUP_PREFIX).$(LAVA_KEYCHAIN_SHARING_GROUP)";
 				LAVA_KEYCHAIN_SHARING_GROUP_PREFIX = "$(DEVELOPMENT_TEAM)";
-				LAVA_SUPABASE_ANON_KEY = "$(inherited)";
-				LAVA_SUPABASE_URL = "$(inherited)";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -1653,14 +1623,9 @@
 				INFOPLIST_FILE = LavaSecApp/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
 				LAVA_DISPLAY_NAME = Lava;
-				LAVA_GOOGLE_IOS_CLIENT_ID = "$(inherited)";
-				LAVA_GOOGLE_REVERSED_CLIENT_ID = "$(inherited)";
-				LAVA_GOOGLE_SERVER_CLIENT_ID = "$(inherited)";
 				LAVA_KEYCHAIN_SHARING_GROUP = "com.lavasec.dev.qa.chained-upstream";
 				LAVA_KEYCHAIN_SHARING_GROUP_ID = "$(LAVA_KEYCHAIN_SHARING_GROUP_PREFIX).$(LAVA_KEYCHAIN_SHARING_GROUP)";
 				LAVA_KEYCHAIN_SHARING_GROUP_PREFIX = "$(DEVELOPMENT_TEAM)";
-				LAVA_SUPABASE_ANON_KEY = "$(inherited)";
-				LAVA_SUPABASE_URL = "$(inherited)";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -1819,17 +1784,6 @@
 		};
 /* End XCLocalSwiftPackageReference section */
 
-/* Begin XCRemoteSwiftPackageReference section */
-		5FC3FD0D52FBFE0D6EB44F21 /* XCRemoteSwiftPackageReference "GoogleSignIn-iOS" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/google/GoogleSignIn-iOS";
-			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 9.1.0;
-			};
-		};
-/* End XCRemoteSwiftPackageReference section */
-
 /* Begin XCSwiftPackageProductDependency section */
 		05BD3F0EC87B1DA85BB90F9C /* LavaSecPresentation */ = {
 			isa = XCSwiftPackageProductDependency;
@@ -1882,11 +1836,6 @@
 		BD86D78D2BB331BEC9B3F3AC /* LavaSecNetworking */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = LavaSecNetworking;
-		};
-		C6267DC77BF4D6DE0036AA16 /* GoogleSignIn */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 5FC3FD0D52FBFE0D6EB44F21 /* XCRemoteSwiftPackageReference "GoogleSignIn-iOS" */;
-			productName = GoogleSignIn;
 		};
 		DA5759B9C632F8B93659775B /* LavaSecNetworking */ = {
 			isa = XCSwiftPackageProductDependency;

@@ -65,6 +65,66 @@ final class DNSPatchInitialDiscoveryPolicyTests: XCTestCase {
         XCTAssertEqual(policy.evaluationCompleted(.wifi, token: wifi, endpointIsAdmitted: true), .none)
     }
 
+    /// Outage of 2026-12-19: Wi-Fi was ready in 6 ms and cellular reported "network is down"
+    /// for minutes. Startup waited on cellular and stayed blocked for 138 s and 436 s.
+    func testADownInterfaceSettlesAtTheDeadlineOnlyBesideAnAdmittedOne() {
+        var policy = DNSPatchInitialDiscoveryPolicy()
+        let wifi = token(policy.pathObserved(.wifi, isSatisfied: true))
+        _ = token(policy.pathObserved(.cellular, isSatisfied: true))
+        XCTAssertEqual(policy.evaluationCompleted(.wifi, token: wifi, endpointIsAdmitted: true), .none,
+            "a down interface still gets the whole budget to come up")
+        XCTAssertEqual(policy.deadlineDidExpire(networkDown: [.cellular]), .complete(.succeeded))
+        XCTAssertEqual(policy.deadlineDidExpire(networkDown: [.cellular]), .none)
+
+        // The same pending evaluation without the system's network-down report still fails.
+        policy = .init()
+        let ready = token(policy.pathObserved(.wifi, isSatisfied: true))
+        _ = token(policy.pathObserved(.cellular, isSatisfied: true))
+        _ = policy.evaluationCompleted(.wifi, token: ready, endpointIsAdmitted: true)
+        XCTAssertEqual(policy.deadlineDidExpire(networkDown: []), .complete(.failed(.timedOut)))
+        // A report about the interface that already settled excuses nothing.
+        policy = .init()
+        let other = token(policy.pathObserved(.wifi, isSatisfied: true))
+        _ = token(policy.pathObserved(.cellular, isSatisfied: true))
+        _ = policy.evaluationCompleted(.wifi, token: other, endpointIsAdmitted: true)
+        XCTAssertEqual(policy.deadlineDidExpire(networkDown: [.wifi]), .complete(.failed(.timedOut)))
+    }
+
+    func testNetworkDownNeverSettlesWithoutAnAdmittedEndpoint() {
+        // The only active interface is down: nothing was admitted, so nothing is known.
+        var policy = DNSPatchInitialDiscoveryPolicy()
+        _ = token(policy.pathObserved(.cellular, isSatisfied: true))
+        policy.pathObserved(.wifi, isSatisfied: false)
+        XCTAssertEqual(policy.deadlineDidExpire(networkDown: [.cellular]), .complete(.failed(.timedOut)))
+
+        // Both down.
+        policy = .init()
+        _ = token(policy.pathObserved(.wifi, isSatisfied: true))
+        _ = token(policy.pathObserved(.cellular, isSatisfied: true))
+        XCTAssertEqual(policy.deadlineDidExpire(networkDown: [.wifi, .cellular]), .complete(.failed(.timedOut)))
+
+        // A monitor that never called back is silence, not a down network.
+        policy = .init()
+        let wifi = token(policy.pathObserved(.wifi, isSatisfied: true))
+        _ = policy.evaluationCompleted(.wifi, token: wifi, endpointIsAdmitted: true)
+        XCTAssertEqual(policy.deadlineDidExpire(networkDown: [.cellular]), .complete(.failed(.timedOut)))
+
+        // An admitted interface whose path was replaced is no longer admitted.
+        policy = .init()
+        let first = token(policy.pathObserved(.wifi, isSatisfied: true))
+        _ = token(policy.pathObserved(.cellular, isSatisfied: true))
+        _ = policy.evaluationCompleted(.wifi, token: first, endpointIsAdmitted: true)
+        _ = token(policy.pathObserved(.wifi, isSatisfied: true))
+        XCTAssertEqual(policy.deadlineDidExpire(networkDown: [.cellular]), .complete(.failed(.timedOut)))
+
+        // The roles are symmetric: cellular admitted, Wi-Fi down.
+        policy = .init()
+        _ = token(policy.pathObserved(.wifi, isSatisfied: true))
+        let cellular = token(policy.pathObserved(.cellular, isSatisfied: true))
+        _ = policy.evaluationCompleted(.cellular, token: cellular, endpointIsAdmitted: true)
+        XCTAssertEqual(policy.deadlineDidExpire(networkDown: [.wifi]), .complete(.succeeded))
+    }
+
     func testFailedOrUnusableReadyEndpointFailsInitialEvaluation() {
         var policy = DNSPatchInitialDiscoveryPolicy()
         let wifi = token(policy.pathObserved(.wifi, isSatisfied: true))

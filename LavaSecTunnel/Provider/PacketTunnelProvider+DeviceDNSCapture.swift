@@ -119,6 +119,7 @@ extension PacketTunnelProvider {
             )
             deviceDNSCaptureProvenance.recordCapture(
                 hasUsableAddresses: !captured.isEmpty, pathEpoch: dnsFallbackPathEpoch,
+                routeEpoch: resolverBackoffPathEpoch,
                 awaitingInitialPath: resolverTierObservedPathKind == nil, now: Date())
 
             // THE `masked` TERM IS THE POINT OF THIS LINE. `capturedCount: 0` alone cannot

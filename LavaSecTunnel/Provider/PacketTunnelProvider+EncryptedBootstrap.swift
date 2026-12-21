@@ -445,7 +445,8 @@ extension PacketTunnelProvider {
     /// pinned: TunnelDataPathLatchSourceTests.testTheTunnelledExecutorRunsThePackageLoopOverThePinnedSocket
     func resolveTunnelledPlainDNS(
         _ query: Data, route: ResolverOrchestrator.TunnelledPlainDNSRoute,
-        lifetime: DNSResolutionLifetime? = nil
+        lifetime: DNSResolutionLifetime? = nil,
+        confirmation: ((TunnelledPlainDNSResolution.Verdict) -> Void)? = nil
     ) -> DNSResolutionResult {
         // THE EVIDENCE IS RECORDED AT EVERY EXIT, never at entry. Resolved decision 3
         // gates the deferred TCP retry on rates, and a rate needs a denominator nothing
@@ -550,6 +551,12 @@ extension PacketTunnelProvider {
                 return self.resolveUDP(
                     cappedQuery, endpoint: endpoint, bindingDecision: bindingDecision, lifetime: lifetime)
             }
+        }
+        // A retired path cannot testify about its replacement, even for the driver.
+        guard lifetime?.runtimeIsCurrent ?? true else { return verdict.result }
+        if let confirmation {
+            confirmation(verdict)
+            return verdict.result
         }
         #if DEBUG || LAVA_QA_TOOLS
         // EXIT 2 — the resolution reached the wire, so its terms are derived from what
@@ -937,7 +944,7 @@ extension PacketTunnelProvider {
     }
 
     func completeForward(
-        cacheKey: DNSCacheKey, resolutionID: UInt64, lifetime: DNSResolutionLifetime,
+        tunnelContext: TunnelDNSContext?, cacheKey: DNSCacheKey, resolutionID: UInt64, lifetime: DNSResolutionLifetime,
         query: Data,
         resolverIdentifier: String,
         resolverGeneration: Int,
@@ -970,7 +977,7 @@ extension PacketTunnelProvider {
         let clientDeadlineExpired = !lifetime.isAdmitted
         // Attempt completion remains evidence after client expiry; it cannot claim late service.
         // pinned: PacketTunnelDNSRuntimeSourceTests.testExpiredCompletionPreservesEvidenceBeforeClientSettlement
-        recordUpstreamResult(result, clientDeadlineExpired: clientDeadlineExpired)
+        recordUpstreamResult(result, clientDeadlineExpired: clientDeadlineExpired, tunnelContext: tunnelContext)
 
         let pendingResponses = inFlightQueryCoalescer.drain(cacheKey, resolutionID: resolutionID)
         guard !pendingResponses.isEmpty else { return }
@@ -994,9 +1001,9 @@ extension PacketTunnelProvider {
         // carries both bars, computed on the rung's own reply at the merge where the rung's
         // answer is still distinguishable from T0's.
         // pinned: ChainedDNSEvidenceCounterSourceTests.testTheForwardingCreditWaitsForTheDeliveryGate
-        if let rung = result.tierOneRung, rung.ladderServed {
+        if let tunnelContext, let rung = result.tierOneRung, rung.ladderServed {
             reportTierOneRungRescue(
-                forLifecycle: rung.originatingLifecycle, latchEpoch: rung.originatingLatchEpoch)
+                forLifecycle: rung.originatingLifecycle, latchEpoch: rung.originatingLatchEpoch, tunnelContext: tunnelContext)
         }
 
         let upstreamResponse = result.response ?? DNSResponseFactory.serverFailure(for: query)
@@ -1010,7 +1017,8 @@ extension PacketTunnelProvider {
             return
         }
         // Validate before classification; malformed replies and unchecked aliases become SERVFAIL.
-        let replyKind = DNSFallbackResponse.classify(upstreamResponse, matching: query).kind
+        let classification = DNSFallbackResponse.classify(upstreamResponse, matching: query)
+        let replyKind = classification.kind
         let isWellFormed = DNSWireMessage.hasWellFormedResourceRecords(upstreamResponse)
             && replyKind != .malformed && replyKind != .mismatched && replyKind != .truncated
         // Full-RCODE validation also rejects protocol-invalid EDNS.
@@ -1038,9 +1046,9 @@ extension PacketTunnelProvider {
         } else {
             failureReason = nil
         }
-        let validatedResponse = isWellFormed && disposition != nil && reachableAliasDomains != nil
-            ? upstreamResponse
-            : DNSResponseFactory.serverFailure(for: query)
+        let canRelay = isWellFormed && disposition != nil && reachableAliasDomains != nil
+        let validatedResponse = canRelay ? upstreamResponse : DNSResponseFactory.serverFailure(for: query)
+        let origin: DNSClientReply = canRelay && result.response != nil ? .upstream(classification) : .localFailure
         guard let validatedResponse else {
             recordUnansweredDNSQuery(
                 reason: "malformed-response-and-no-servfail-template", query: query,
@@ -1088,9 +1096,20 @@ extension PacketTunnelProvider {
                 continue
             }
             let answer = responseForPendingForward(
-                responseToWrite, pending: pending, reachableAliasDomains: reachableAliasDomains ?? [])
+                responseToWrite, pending: pending, origin: origin,
+                reachableAliasDomains: reachableAliasDomains ?? []
+            ) { pendingResponse, isAnsweredByBlock in
+                let response = DNSWireMessage.replacingTransactionID(in: pendingResponse, from: pending.request.dnsPayload)
+                // Failure batches are traced below. Replacement blocks retain their own write trace.
+                return writeDNSResponse(
+                    response,
+                    for: pending.request,
+                    protocolNumber: pending.protocolNumber,
+                    tracesDiscardedAnswer: failureReason == nil || isAnsweredByBlock
+                )
+            }
             let isAnsweredByBlock = answer.isAnsweredByBlock
-            guard let pendingResponse = answer.response else {
+            guard answer.didBuild else {
                 // Nothing is written for this client at all — the block answer could not be built
                 // for a domain we must not relay. It counts under the failure when there is one,
                 // and reports itself below when there is not.
@@ -1101,14 +1120,6 @@ extension PacketTunnelProvider {
             if !isAnsweredByBlock {
                 clientQueriesReachedByTheFailure += 1
             }
-            let response = DNSWireMessage.replacingTransactionID(in: pendingResponse, from: pending.request.dnsPayload)
-            // Failure batches are traced below; replacement blocks retain their own write trace.
-            writeDNSResponse(
-                response,
-                for: pending.request,
-                protocolNumber: pending.protocolNumber,
-                tracesDiscardedAnswer: failureReason == nil || isAnsweredByBlock
-            )
         }
         // Emit once for the clients that actually received the failure.
         if let failureReason {
@@ -1141,28 +1152,39 @@ extension PacketTunnelProvider {
         return DNSWireMessage.cappingCacheableTTLs(in: response, to: maximumAnswerTTL)
     }
 
-    /// Applies current filtering once per client, then records the final decision once.
-    /// Parsing the alias graph is shared by a resolution batch; policy and pause are not.
+    /// Recheck policy per waiter. The synchronous write returns only the packet-flow
+    /// outcome, so recording never retains a response or rereads policy after a pause expires.
+    @discardableResult
     func responseForPendingForward(
         _ response: Data,
         pending: PendingDNSResponse,
-        reachableAliasDomains: [String] = []
-    ) -> (response: Data?, isAnsweredByBlock: Bool) {
+        origin: DNSClientReply,
+        reachableAliasDomains: [String] = [],
+        write: (Data, Bool) -> DNSReplyEvidence.Write
+    ) -> (didBuild: Bool, isAnsweredByBlock: Bool) {
         guard let question = try? DNSMessage.parseQuestion(from: pending.request.dnsPayload) else {
-            return (nil, false)
+            return (false, false)
         }
         let outcome = forwardedDecision(for: question, pending: pending,
                                         reachableAliasDomains: reachableAliasDomains)
-        recordDiagnostic(domain: question.domain, decision: outcome.decision,
+        let decisionTime = Date()
+        let isBlock = outcome.decision.action == .block
+        let payload: Data?
+        if isBlock {
+            // Failure to synthesize the block cannot fall through to the upstream answer.
+            payload = try? DNSMessage.blockedResponse(for: pending.request.dnsPayload,
+                                                       question: question, ttl: blockedTTL,
+                                                       addressMode: blockedAddressModeForQA)
+        } else {
+            payload = responseByApplyingMaximumAnswerTTL(response, maximumAnswerTTL: outcome.maximumAnswerTTL)
+        }
+        let result = payload.map { write($0, isBlock) } ?? .notBuilt
+        let finalReply = isBlock ? DNSClientReply.block : origin
+        recordDiagnostic(domain: question.domain, decision: outcome.decision, decisionTime: decisionTime,
+                         reply: finalReply.evidence(queryType: question.rawRecordType, write: result),
                          failClosedReason: outcome.failClosedReason,
                          isReplayOfARecordedDecision: pending.isReplayOfARecordedDecision)
-        if outcome.decision.action == .block {
-            // Failure to synthesize the block cannot fall through to the upstream answer.
-            return (try? DNSMessage.blockedResponse(for: pending.request.dnsPayload,
-                                                    question: question, ttl: blockedTTL,
-                                                    addressMode: blockedAddressModeForQA), true)
-        }
-        return (responseByApplyingMaximumAnswerTTL(response, maximumAnswerTTL: outcome.maximumAnswerTTL), false)
+        return (payload != nil, isBlock)
     }
 
     func writeParseFailureResponse(for request: any DNSDatagramRequest, protocolNumber: Int) {

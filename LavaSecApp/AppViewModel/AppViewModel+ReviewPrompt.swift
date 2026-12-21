@@ -87,17 +87,6 @@ extension AppViewModel {
         pendingReviewRequest = false
     }
 
-    func scheduleProtectionNotificationIfNeeded() {
-        guard vpnStatus == .connected else {
-            return
-        }
-
-        protectionUserNotifications.scheduleIfNeeded(
-            assessment: protectionConnectivityAssessment,
-            health: tunnelHealth
-        )
-    }
-
     func appendAppNetworkActivity(_ action: NetworkActivityUserAction) {
         appendNetworkActivity(.userAction(action))
     }

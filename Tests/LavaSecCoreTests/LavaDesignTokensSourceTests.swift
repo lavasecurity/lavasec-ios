@@ -148,21 +148,11 @@ final class LavaDesignTokensSourceTests: XCTestCase {
         XCTAssertTrue(try readSource(.reactNativeImportFlow).contains("import.stage.completed"))
     }
 
-    func testBackupSuccessOnlyFollowsConfirmedUploadAndClearsPhrase() throws {
+    func testBackupSuccessOnlyFollowsConfirmedExportAndClearsPhrase() throws {
         let source = try readSource(.backupSetupView)
         let operation = try sourceBlock(in: source, startingAt: "func advance()", endingBefore: "private func ensureRecoveryPhrase()")
-        let confirmed = try XCTUnwrap(operation.range(of: "try await backup.turnOnEncryptedBackup(recoveryPhrase: recoveryPhrase)"))
-        let upload = try XCTUnwrap(operation.range(of: "step = .upload"))
-        XCTAssertLessThan(confirmed.lowerBound, upload.lowerBound)
-        XCTAssertFalse(operation.contains("recoveryPhrase = \"\""))
-        let completion = try sourceBlock(in: source, startingAt: "private func updateUploadProgress()")
-        XCTAssertTrue(sourceContainsInOrder([
-            "backup.isSetupUploadConfirmed(attemptID: setupAttemptID)",
-            "setupComplete = true", "recoveryPhrase = \"\"", "consent.reset()"
-        ], in: completion))
-        XCTAssertTrue(source.contains("backup.isSetupUploadConfirmed(attemptID: setupAttemptID)"))
-        XCTAssertTrue(source.contains("setupComplete = true"))
-        XCTAssertTrue(try readSource(.reactNativeAccountBackupFlow).contains("Your encrypted backup is set up on this device."))
+        XCTAssertTrue(sourceContainsInOrder(["try await backup.export(", "recoveryPhrase = \"\"", "consent.reset()", "setupComplete = true"], in: operation))
+        XCTAssertFalse(operation.contains("upload"))
     }
 
     // MARK: - Helpers

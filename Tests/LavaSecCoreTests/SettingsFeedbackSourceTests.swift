@@ -158,7 +158,7 @@ final class SettingsFeedbackSourceTests: XCTestCase {
 
     func testAccountPageRemovesFreeAccountInfoPanelAndUsesStandardAccountSheetChrome() throws {
         let source = try readSource(.reactNativeAccountBackupFlow)
-        XCTAssertTrue(source.contains("if(s.kind==='account')return <FlowSheet>"))
+        XCTAssertFalse(source.contains("Sign out of all accounts"))
         XCTAssertFalse(try readSource(.accountBackupSettingsView).contains("struct AccountSheet: View"))
     }
 
@@ -167,42 +167,6 @@ final class SettingsFeedbackSourceTests: XCTestCase {
         XCTAssertTrue(adapter.contains("toolbarAction('Cancel','close',cancel)"))
         XCTAssertTrue(adapter.contains("type:'passcode.command',id:state.id,action:'cancel'"))
         XCTAssertFalse(try readSource(.privacySecuritySettingsView).contains("struct SecurityPasscodeSetupView"))
-    }
-
-    func testEncryptedBackupStateRecordsLastUploadAndSchedulesAutomaticBackupAfterChanges() throws {
-        // The backup cluster lives in BackupController since the Phase D1 peel; the hub's
-        // persist funnels still schedule through it (pinned in the app source below).
-        let source = try readSource(.backupController)
-        let appSource = try readAppViewModelSource()
-        // EncryptedBackupState moved to LavaSecCore (its copy + state derivation
-        // are now covered behaviorally by EncryptedBackupStateTests); pin the
-        // synced-case shape and timestamp formatting against the core file.
-        let stateSource = try readSource(.encryptedBackupState)
-        let preferenceBlock = try sourceBlock(
-            in: source,
-            startingAt: "func setAutomaticBackupEnabled",
-            endingBefore: "func loadAutomaticBackupPreference()"
-        )
-        let uploadBlock = try sourceBlock(
-            in: source,
-            startingAt: "private func uploadEncryptedBackup(",
-            endingBefore: "func uploadPendingEncryptedBackupIfPossible()"
-        )
-
-        XCTAssertTrue(stateSource.contains("case synced(estimatedByteSize: Int, uploadedAt: Date)"))
-        XCTAssertTrue(stateSource.contains("LocalLogTimestampFormatter.string(from: uploadedAt)"))
-        XCTAssertTrue(source.contains("@Published private(set) var isAutomaticBackupEnabled"))
-        XCTAssertTrue(source.contains("private var automaticBackupTask: Task<Void, Never>?"))
-        XCTAssertTrue(source.contains("private let automaticBackupDelay: UInt64 = 5 * 60 * 1_000_000_000"))
-        XCTAssertTrue(appSource.contains("backup.scheduleAutomaticBackupAfterConfigurationChange()"))
-        XCTAssertTrue(source.contains("try? await Task.sleep(nanoseconds: automaticBackupDelay)"))
-        XCTAssertTrue(preferenceBlock.contains("UserDefaults.standard.set(isEnabled, forKey: automaticBackupEnabledDefaultsKeyName)"))
-        XCTAssertFalse(preferenceBlock.contains("scheduleAutomaticBackupAfterConfigurationChange()"))
-        // The marker is recorded through the version-checked store helper
-        // (BackupEnvelopeStore.recordUploadIfCurrent — executable in BackupEnvelopeStoreTests
-        // since the Phase D1 peel), so a re-seal during an in-flight upload can't leave a
-        // stale "uploaded" marker for the older envelope.
-        XCTAssertTrue(uploadBlock.contains("backupEnvelopeStore.recordUploadIfCurrent(envelope, at:"))
     }
 
     func testBugReportUsesGenericResolverNameInsteadOfCustomDisplayName() throws {

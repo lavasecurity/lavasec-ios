@@ -53,6 +53,15 @@ public struct ProtectionConnectivityAssessment: Equatable, Sendable {
     }
 }
 
+/// Raw resolver diagnostics can request another measurement. They carry no UI or
+/// restart action. Only ConnectivityHealthSupervisor.decide can grant recovery.
+public struct ResolverHealthAssessment: Equatable, Sendable {
+    /// Classification of the resolver counters, independent of recovery eligibility.
+    public let severity: ProtectionConnectivitySeverity
+    /// Requests an in-place probe of a slow or possibly wedged resolver.
+    public var needsResolverProbe: Bool { severity == .needsReconnect || severity == .dnsSlow }
+}
+
 public enum ProtectionConnectivityPolicy {
     private static let reconnectFailureThreshold = 3
     private static let slowResponseThresholdMilliseconds = 2_500
@@ -89,21 +98,21 @@ public enum ProtectionConnectivityPolicy {
         isConnected: Bool,
         health: TunnelHealthSnapshot,
         now: Date = Date()
-    ) -> ProtectionConnectivityAssessment {
+    ) -> ResolverHealthAssessment {
         guard isConnected else {
             return healthyAssessment
         }
 
         if !health.networkPathIsSatisfied {
-            return ProtectionConnectivityAssessment(severity: .networkUnavailable, primaryAction: .turnOff)
+            return ResolverHealthAssessment(severity: .networkUnavailable)
         }
 
         if hasCurrentRestartWorthyFailure(health, now: now) {
-            return ProtectionConnectivityAssessment(severity: .needsReconnect, primaryAction: .reconnect)
+            return ResolverHealthAssessment(severity: .needsReconnect)
         }
 
         if isUsingDeviceDNSFallback(health) {
-            return ProtectionConnectivityAssessment(severity: .usingDeviceDNSFallback, primaryAction: .turnOff)
+            return ResolverHealthAssessment(severity: .usingDeviceDNSFallback)
         }
 
         // The primary probe is failing (transition staleness) but the encrypted fallback
@@ -111,11 +120,11 @@ public enum ProtectionConnectivityPolicy {
         // counterpart of `.usingDeviceDNSFallback`. The restart was already suppressed for
         // this case in `hasCurrentRestartWorthyFailure`; this only labels it honestly.
         if encryptedFallbackCoversFailedProbe(health, now: now) {
-            return ProtectionConnectivityAssessment(severity: .usingEncryptedFallback, primaryAction: .turnOff)
+            return ResolverHealthAssessment(severity: .usingEncryptedFallback)
         }
 
         if hasCurrentSlowDNS(health) {
-            return ProtectionConnectivityAssessment(severity: .dnsSlow, primaryAction: .reconnect)
+            return ResolverHealthAssessment(severity: .dnsSlow)
         }
 
         // Honesty floor: a current, uncovered smoke-probe failure (below the reconnect
@@ -138,7 +147,7 @@ public enum ProtectionConnectivityPolicy {
         // pinned: ProtectionConnectivityPolicyTests.testFreshNetworkRuntimeResetStaysHealthyBeforeEvidenceArrives
         if hasUncoveredFailedSmokeProbe(health) || (health.lastFailureReason == "http-status-failure"
             && health.consecutiveUpstreamFailureCount > 0) {
-            return ProtectionConnectivityAssessment(severity: .recovering, primaryAction: .turnOff)
+            return ResolverHealthAssessment(severity: .recovering)
         }
 
         return healthyAssessment
@@ -151,8 +160,8 @@ public enum ProtectionConnectivityPolicy {
         return health.lastUpstreamSuccessAt.map { $0 < failure } ?? true
     }
 
-    private static var healthyAssessment: ProtectionConnectivityAssessment {
-        ProtectionConnectivityAssessment(severity: .healthy, primaryAction: .turnOff)
+    private static var healthyAssessment: ResolverHealthAssessment {
+        ResolverHealthAssessment(severity: .healthy)
     }
 
     private static func hasCurrentRestartWorthyFailure(_ health: TunnelHealthSnapshot, now: Date) -> Bool {
@@ -433,7 +442,7 @@ public enum ProtectionConnectivityPolicy {
     /// instead of recomputing the full assessment and string-matching its severity. This forwards to
     /// the single private predicate (also used by `assessment` / `hasCurrentRestartWorthyFailure`),
     /// so the tunnel and the policy can never disagree about coverage. It is the coverage bit ONLY —
-    /// it does NOT imply `primaryAction == .turnOff` or any other assessment branch.
+    /// it cannot authorize a recovery action.
     public static func isEncryptedFallbackCoveringWedge(health: TunnelHealthSnapshot, now: Date = Date()) -> Bool {
         encryptedFallbackCoversFailedProbe(health, now: now)
     }
